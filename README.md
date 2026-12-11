@@ -5,47 +5,20 @@ with whole-invocation delegation to real PowerShell for unsupported source.
 It is not a replacement for `pwsh`, a security sandbox, or a claim of measured
 workload coverage. Development is Windows-first.
 
-## Why use it? Measured performance
+## Why use it? Startup cost
 
 The native path avoids loading .NET for supported invocations. Unsupported
 invocations still start real pwsh, so both native benefit and fallback cost
-matter. Measurements must identify the exact engine revision, oracle, harness,
-case counts and samples; correctness success alone is not a speed result.
+matter. The goal is faster agent commands without changing their supported
+PowerShell behavior.
 
-The latest complete 20-sample run measured the **initial published baseline**
-`5ac4c51998f3dcda8af718fba019eb6694d56f88`, not the current implementation:
+**Current full-suite performance numbers are pending.** The current 302-case
+run qualified correctness with one sample per backend per case; it is not
+enough to characterize latency distributions. The next complete benchmark
+will measure the integrated v1 implementation after builds and tests finish.
+Its results will appear here with native and fallback costs shown separately,
+the measured revision, sample counts and a link to the raw report.
 
-| Execution route | Synthetic cases | Samples per case/backend | native-pwsh | Direct pwsh |
-|---|---:|---:|---:|---:|
-| Native execution | 160 | 20 | 173.7 ms | 1,256.6 ms |
-| Delegated to pwsh | 24 | 20 | 1,890.9 ms | 1,681.4 ms |
-
-Values are equally weighted arithmetic means of per-case median process
-launch-through-completion times, not an observed agent-workload distribution.
-All 184 cases passed exact output/status/fixture comparisons; 3,680 timed
-measurements were recorded per backend. Native cases were 7.23 times faster
-by this aggregate; delegation cost approximately 210 ms more than direct pwsh.
-
-**Historical harness limitation:** that run included an expensive system-wide
-thread lookup before resuming each contained child. The current engine and
-harness use Rust 1.100's direct initial-thread handle instead. A separate
-20-sample encoded-command experiment with the same updated harness reduced
-that case's wrapper-minus-direct-pwsh median from 217 ms to 129 ms; it is not
-a replacement full-suite aggregate. Parallel development also shared the
-machine during part of the full baseline run. Neither result is an idle-host,
-cold-cache, pure-startup or real-agent-coverage claim.
-
-The current 302-case benchmark run was a one-sample-per-case correctness smoke,
-not new latency-distribution evidence. The next complete measurement will
-replace the headline table only after the integrated v1 implementation passes
-qualification and all concurrent builds/tests finish. Results must never be
-silently relabelled as belonging to a newer build.
-
-The oracle was pwsh 7.7.1, .NET 11.0.1, Windows x64, en-US. Fixtures were freshly
-seeded under TEMP for each launch; OS caches were not flushed and persistent
-PowerShell module-analysis-cache reuse was disabled. Setup, snapshots and
-cleanup were outside timing. Both total and explicit timing components are
-recorded by the benchmark. See the commands below to reproduce the experiment.
 Generate an evidence-linked Markdown summary from a completed report with
 `node tools\benchmark-summary.cjs report.json identity.json`. The command
 refuses failed, partial or missing-pair evidence and does not invent an engine
@@ -72,9 +45,7 @@ The current integrated checkpoint passed **199 tests** and **302 paired
 synthetic workloads** (243 required native-only, 59 explicit fallback), including
 composed JSON/regex/type cases and Windows cancellation/descendant cleanup.
 The private-console test explicitly launches its intentionally ignored helper.
-The initial published baseline had 180 tests and 184 workloads; its recorded
-benchmark is a different build and harness, not a timing result for this one.
-Neither count establishes complete cmdlet parameter coverage or an observed
+These counts do not establish complete cmdlet parameter coverage or an observed
 percentage of agent work.
 The [case-linked support matrix](test-support/coverage.json) gives exact forms,
 restrictions and reference case IDs. A native row declares a required route;
@@ -90,7 +61,7 @@ only an actual successful test run is evidence it passes.
 | Other cmdlet parameters | `Sort-Object`, `Measure-Object -Sum`, calculated Select properties, Select-String modes, common parameters and binding combinations. | Pending |
 | Language | Statically bound functions, additional loops/control flow, scopes, indexing/mutation and wider proven coercion domains. | Pending |
 | Streams and lifecycle | Streaming/backpressure, more stream/redirection forms and wider native process composition, without late fallback or lost cancellation. | Pending |
-| Evidence and benchmark UX | Flushed incremental JSONL results implemented; aggregate viewer, wider fault/property tests, controlled host/cache experiments and allocation measurements remain. | Partial |
+| Evidence and benchmark UX | Offline aggregate viewer and flushed incremental JSONL results implemented; wider fault/property tests, controlled host/cache experiments and allocation measurements remain. | Partial |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
 | Distribution and platforms | Signed/versioned binaries, release notices, broader Windows cultures/architectures and portable backends. Private source publication is not a qualified binary release. | Future |
