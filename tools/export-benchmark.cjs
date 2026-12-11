@@ -29,7 +29,7 @@ function portable(report, identity) {
     }
   }
   const metadata = {};
-  for (const key of ["schema", "os", "architecture", "requestedIterationsPerBackend", "timing",
+  for (const key of ["schema", "runId", "os", "architecture", "requestedIterationsPerBackend", "timing",
     "timedLaunchPolicy", "timingComponents", "excludedWork", "fixturePolicy", "cacheRegime",
     "childEnvironmentOverrides", "order", "percentiles", "firstByteTiming", "firstByteTimingReason",
     "cases", "failedCases"]) {

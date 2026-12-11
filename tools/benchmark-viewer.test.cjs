@@ -9,7 +9,7 @@ const html = readFileSync(join(__dirname, "benchmark-viewer.html"), "utf8");
 const source = html.match(/<script id="benchmark-core">([\s\S]*?)<\/script>/)[1];
 const context = { module: { exports: {} } };
 vm.runInNewContext(source, context);
-const { parse, aggregate, measurement } = context.module.exports;
+const { parse, aggregate, measurement, runKey } = context.module.exports;
 const point = (median, samples = 20) => ({ medianLaunchToCompletionMs: median, samples, p95LaunchToCompletionMs: median * 2 });
 const row = (id, route, engine, pwsh, samples = 20) => ({ id, expectedEngineRoute: route, status: "passed", engine: point(engine, samples), pwsh: point(pwsh, samples) });
 const report = cases => ({ schema: "native-pwsh-command-benchmark-v1", cases });
@@ -79,4 +79,13 @@ test("component measurements require actual paired component samples", () => {
   const result = aggregate([sample], "processCreation")[0];
   assert.equal(result.engine, 2);
   assert.equal(result.pwsh, 3);
+});
+
+test("different runs with the same filename remain distinct while JSONL refresh retains its run", () => {
+  assert.notEqual(runKey("report.json", 1, { runId: "first" }), runKey("report.json", 1, { runId: "second" }));
+  assert.equal(runKey("progress.jsonl", 1, { runId: "same" }), runKey("progress.jsonl", 2, { runId: "same" }));
+  assert.notEqual(runKey("old.json", 1, {}), runKey("old.json", 2, {}));
+  const start = { schema: "native-pwsh-benchmark-progress-v1", event: "runStarted", runId: "first" };
+  const finish = { schema: start.schema, event: "runCompleted", report: { ...report([]), runId: "second" } };
+  assert.throws(() => parse([start, finish].map(JSON.stringify).join("\n")));
 });

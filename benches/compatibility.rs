@@ -166,6 +166,13 @@ impl Samples {
 
 fn run() -> Result<bool, Box<dyn Error>> {
     let mut options = options()?;
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
     let mut progress = options
         .progress_jsonl
         .as_deref()
@@ -189,6 +196,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
         log.write(&json!({
             "schema": "native-pwsh-benchmark-progress-v1",
             "event": "runStarted",
+            "runId": run_id,
             "nativeExecutable": options.native,
             "pwshExecutable": options.pwsh,
             "oracleIdentity": oracle_identity,
@@ -276,6 +284,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
     }
     let report = json!({
         "schema": "native-pwsh-command-benchmark-v1",
+        "runId": run_id,
         "nativeExecutable": options.native,
         "pwshExecutable": options.pwsh,
         "oracleIdentity": oracle_identity,
