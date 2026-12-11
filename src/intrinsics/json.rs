@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 use crate::model::*;
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
+use chrono::{Datelike, Local, Offset, TimeZone, Timelike, Utc};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -11,11 +12,16 @@ const TO_PARAMETERS: &[(&str, ParameterKind)] = &[
     ("inputobject", ParameterKind::Value),
     ("compress", ParameterKind::Switch),
     ("depth", ParameterKind::Value),
+    ("asarray", ParameterKind::Switch),
+    ("enumsasstrings", ParameterKind::Switch),
+    ("escapehandling", ParameterKind::Value),
 ];
 const FROM_PARAMETERS: &[(&str, ParameterKind)] = &[
     ("inputobject", ParameterKind::Value),
     ("noenumerate", ParameterKind::Switch),
     ("depth", ParameterKind::Value),
+    ("ashashtable", ParameterKind::Switch),
+    ("datekind", ParameterKind::Value),
 ];
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_NODES: usize = 4096;
@@ -130,6 +136,20 @@ fn depth(args: &BoundArgs, default: usize, maximum: i64) -> Result<usize, Engine
     }
 }
 
+fn date_kind(args: &BoundArgs) -> Result<&str, EngineError> {
+    match args.get("datekind") {
+        None => Ok("default"),
+        Some(Value::String(kind))
+            if ["default", "utc", "local", "offset", "string"]
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(kind)) =>
+        {
+            Ok(kind)
+        }
+        _ => Err(error("Invalid JSON DateKind")),
+    }
+}
+
 fn convert(
     name: &str,
     args: &BoundArgs,
@@ -141,7 +161,19 @@ fn convert(
     }
     let explicit = args.get("inputobject").or_else(|| args.positional.first());
     if name == "convertto-json" {
-        let value = match explicit {
+        let escape = match args.get("escapehandling") {
+            None => "default",
+            Some(Value::String(value))
+                if ["default", "escapenonascii", "escapehtml"]
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(value)) =>
+            {
+                value
+            }
+            _ => return Err(error("Invalid JSON EscapeHandling")),
+        };
+        let mut value = match explicit {
+            Some(Value::NoOutput) => Value::Null,
             Some(value) => value.clone(),
             None => match input {
                 [] => return Ok(Vec::new()),
@@ -149,6 +181,9 @@ fn convert(
                 values => Value::Array(values.to_vec()),
             },
         };
+        if args.flag("asarray") && (explicit.is_some() || input.len() <= 1) {
+            value = Value::Array(vec![value]);
+        }
         let mut nodes = 0;
         check(&value, 0, &mut nodes)?;
         let mut text = String::new();
@@ -157,11 +192,16 @@ fn convert(
             0,
             depth(args, 2, 100)?,
             args.flag("compress"),
+            escape,
             &mut text,
             context,
         )?;
         Ok(vec![Value::String(text)])
     } else {
+        if depth(args, 1024, 1024)? == 0 {
+            return Err(error("JSON depth must be positive"));
+        }
+        date_kind(args)?;
         let source = match explicit {
             Some(value) => std::slice::from_ref(value),
             None => input,
@@ -169,35 +209,113 @@ fn convert(
         if source.is_empty() {
             return Ok(Vec::new());
         }
-        // Multi-record strings may be separate JSON documents or one joined
-        // document in PowerShell. Defer that binding policy, rather than guess.
-        let [Value::String(text)] = source else {
-            return Err(error("ConvertFrom-Json requires one proven string"));
-        };
-        if text.is_empty() || text.len() > MAX_BYTES {
-            return Err(error("JSON empty input or input proof byte limit"));
+        if source.len() > MAX_NODES {
+            return Err(error("JSON input row limit"));
         }
-        let Parsed(value) = serde_json::from_str(text)
-            .map_err(|_| error("JSON syntax, keys, dates or numbers require pwsh"))?;
-        if let Some(context) = context {
-            context.check_cancelled()?;
+        let mut bytes = 0usize;
+        let texts = source
+            .iter()
+            .map(|value| {
+                let text = match value {
+                    Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
+                        std::borrow::Cow::Owned(value.text()?)
+                    }
+                    _ => return Err(error("ConvertFrom-Json requires scalar string input")),
+                };
+                bytes = bytes
+                    .checked_add(text.len())
+                    .and_then(|bytes| bytes.checked_add(1))
+                    .filter(|bytes| *bytes <= MAX_BYTES)
+                    .ok_or_else(|| error("JSON input byte limit"))?;
+                Ok(text)
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let mut remaining = MAX_NODES;
+        if texts.len() > 1 {
+            let first = texts.iter().find(|text| !text.trim().is_empty());
+            if first.is_some_and(|text| {
+                serde_json::from_str::<&serde_json::value::RawValue>(text).is_ok()
+            }) {
+                let mut values = Vec::new();
+                for text in texts {
+                    values.extend(parse_input(&text, args, context, &mut remaining)?);
+                    if values.len() > MAX_NODES {
+                        return Err(error("JSON output node limit"));
+                    }
+                }
+                Ok(values)
+            } else {
+                parse_input(
+                    &texts
+                        .iter()
+                        .map(|text| text.as_ref())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    args,
+                    context,
+                    &mut remaining,
+                )
+            }
+        } else {
+            parse_input(&texts[0], args, context, &mut remaining)
         }
-        let mut nodes = 0;
-        let actual_depth = check(&value, 0, &mut nodes)?;
-        let requested_depth = depth(args, 1024, 1024)?;
-        if requested_depth == 0 || actual_depth > requested_depth {
-            return Err(error("JSON input exceeds requested depth"));
-        }
-        Ok(match value {
-            Value::Array(values) if !args.flag("noenumerate") => values,
-            value => vec![value],
-        })
     }
+}
+
+fn parse_input(
+    text: &str,
+    args: &BoundArgs,
+    context: Option<&Context>,
+    remaining: &mut usize,
+) -> Result<Vec<Value>, EngineError> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if text.len() > MAX_BYTES {
+        return Err(error("JSON input byte limit"));
+    }
+    let date_kind = date_kind(args)?;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = Parsed {
+        as_hashtable: args.flag("ashashtable"),
+        date_kind,
+        level: 0,
+        remaining,
+        context,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|cause| EngineError::new(format!("Invalid JSON: {cause}")))?;
+    deserializer
+        .end()
+        .map_err(|cause| EngineError::new(format!("Invalid JSON: {cause}")))?;
+    if let Some(context) = context {
+        context.check_cancelled()?;
+    }
+    let mut nodes = 0;
+    let actual_depth = check(&value, 0, &mut nodes)?;
+    let requested_depth = depth(args, 1024, 1024)?;
+    if requested_depth == 0 || actual_depth > requested_depth {
+        return Err(error("JSON input exceeds requested depth"));
+    }
+    let mut values = match value {
+        Value::Array(values) if !args.flag("noenumerate") => values,
+        value => vec![value],
+    };
+    for value in &mut values {
+        if let Value::Object(object) = value {
+            object.psobject_wrapped = true;
+        }
+    }
+    Ok(values)
 }
 
 fn check(value: &Value, level: usize, nodes: &mut usize) -> Result<usize, EngineError> {
     *nodes += 1;
-    if level > 32 || *nodes > MAX_NODES {
+    if level > 32
+        || (level == 32 && matches!(value, Value::Array(_) | Value::Record(_) | Value::Object(_)))
+        || *nodes > MAX_NODES
+    {
         return Err(error("JSON nesting or node proof limit"));
     }
     let mut deepest = if matches!(value, Value::Array(_) | Value::Record(_) | Value::Object(_)) {
@@ -217,17 +335,24 @@ fn check(value: &Value, level: usize, nodes: &mut usize) -> Result<usize, Engine
             }
         }
         Value::Object(object)
-            if object.kind == ObjectKind::Selected
-                && matches!(
-                    object.display,
-                    Some(ObjectDisplay::Json { .. } | ObjectDisplay::Selected { .. })
-                ) =>
+            if matches!(
+                object.kind,
+                ObjectKind::Selected | ObjectKind::OrderedHashtable
+            ) && matches!(
+                object.display,
+                Some(ObjectDisplay::Json { .. } | ObjectDisplay::Selected { .. })
+            ) =>
         {
             for value in object.fields.values() {
                 deepest = deepest.max(check(value, level + 1, nodes)?);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Int(_) => {}
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::BigInt(_)
+        | Value::DateTime(_) => {}
         Value::String(text) if text.len() <= MAX_BYTES => {}
         _ => {
             return Err(error(
@@ -238,88 +363,361 @@ fn check(value: &Value, level: usize, nodes: &mut usize) -> Result<usize, Engine
     Ok(deepest)
 }
 
-struct Parsed(Value);
+struct Parsed<'a> {
+    as_hashtable: bool,
+    date_kind: &'a str,
+    level: usize,
+    remaining: &'a mut usize,
+    context: Option<&'a Context>,
+}
 
-impl<'de> Deserialize<'de> for Parsed {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JsonVisitor;
-        impl<'de> Visitor<'de> for JsonVisitor {
-            type Value = Parsed;
+impl Parsed<'_> {
+    fn child(&mut self) -> Parsed<'_> {
+        Parsed {
+            as_hashtable: self.as_hashtable,
+            date_kind: self.date_kind,
+            level: self.level + 1,
+            remaining: self.remaining,
+            context: self.context,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Parsed<'_> {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        if self.level > 32 || *self.remaining == 0 {
+            return Err(de::Error::custom("JSON nesting or node limit"));
+        }
+        *self.remaining -= 1;
+        if let Some(context) = self.context {
+            context.check_cancelled().map_err(de::Error::custom)?;
+        }
+        // Inspect the original number lexeme before serde can round an integer
+        // outside u64 to f64. RawValue also keeps ordered maps out of Value's
+        // default sorted-map representation.
+        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+        let text = raw.get();
+        if self.level == 32 && text.starts_with(['[', '{']) {
+            return Err(de::Error::custom("JSON container nesting limit"));
+        }
+        if text.starts_with(|ch: char| ch == '-' || ch.is_ascii_digit()) {
+            return if !text.contains(['.', 'e', 'E']) {
+                Ok(text
+                    .parse::<i64>()
+                    .map(Value::Int)
+                    .unwrap_or_else(|_| Value::BigInt(text.into())))
+            } else {
+                let value: f64 = text.parse().map_err(de::Error::custom)?;
+                Ok(Value::Float(value))
+            };
+        }
+        struct JsonVisitor<'a>(Parsed<'a>);
+        impl<'de> Visitor<'de> for JsonVisitor<'_> {
+            type Value = Value;
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("qualified JSON")
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Parsed, E> {
-                Ok(Parsed(Value::Null))
+            fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
             }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Parsed, E> {
-                Ok(Parsed(Value::Bool(value)))
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+                Ok(Value::Bool(value))
             }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Parsed, E> {
-                Ok(Parsed(Value::Int(value)))
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+                Ok(Value::Int(value))
             }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Parsed, E> {
-                i64::try_from(value)
-                    .map(|value| Parsed(Value::Int(value)))
-                    .map_err(E::custom)
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+                Ok(i64::try_from(value)
+                    .map(Value::Int)
+                    .unwrap_or_else(|_| Value::BigInt(value.to_string())))
             }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Parsed, E> {
-                let bytes = value.as_bytes();
-                if (bytes.len() >= 5
-                    && bytes[..4].iter().all(u8::is_ascii_digit)
-                    && bytes[4] == b'-')
-                    || value.starts_with("/Date(")
-                {
-                    return Err(E::custom("date-shaped string"));
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+                if value.is_finite() {
+                    Ok(Value::Float(value))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
                 }
-                Ok(Parsed(Value::String(value.into())))
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Parsed, A::Error> {
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+                if !self.0.date_kind.eq_ignore_ascii_case("string") {
+                    if let Some(value) = parse_date(value, self.0.date_kind) {
+                        return Ok(Value::DateTime(value));
+                    }
+                }
+                Ok(Value::String(value.into()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
                 let mut values = Vec::new();
-                while let Some(Parsed(value)) = seq.next_element()? {
+                while let Some(value) = seq.next_element_seed(self.0.child())? {
                     if values.len() >= MAX_NODES {
                         return Err(de::Error::custom("node limit"));
                     }
                     values.push(value);
                 }
-                Ok(Parsed(Value::Array(values)))
+                Ok(Value::Array(values))
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Parsed, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
                 let mut fields = BTreeMap::new();
                 let mut property_order: Vec<String> = Vec::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key.is_empty()
-                        || !key.is_ascii()
-                        || property_order.len() >= MAX_NODES
-                        || property_order
-                            .iter()
-                            .any(|old| old.eq_ignore_ascii_case(&key))
+                    if property_order.len() >= MAX_NODES || (!self.0.as_hashtable && key.is_empty())
                     {
                         return Err(de::Error::custom(
-                            "empty, duplicate, non-ASCII or case-colliding key",
+                            "empty PSCustomObject key or property limit",
                         ));
                     }
-                    let Parsed(value) = map.next_value()?;
+                    if !self.0.as_hashtable
+                        && property_order
+                            .iter()
+                            .any(|old| old != &key && property_name_eq(old, &key))
+                    {
+                        return Err(de::Error::custom("case-colliding PSCustomObject keys"));
+                    }
+                    let value = map.next_value_seed(self.0.child())?;
+                    property_order.retain(|old| old != &key);
                     property_order.push(key.clone());
                     fields.insert(key, value);
                 }
-                Ok(Parsed(Value::Object(
-                    NativeObject::new(ObjectKind::Selected, fields)
-                        .with_display(ObjectDisplay::Json { property_order }),
-                )))
+                Ok(Value::Object(
+                    NativeObject::new(
+                        if self.0.as_hashtable {
+                            ObjectKind::OrderedHashtable
+                        } else {
+                            ObjectKind::Selected
+                        },
+                        fields,
+                    )
+                    .with_display(ObjectDisplay::Json { property_order }),
+                ))
             }
         }
-        deserializer.deserialize_any(JsonVisitor)
+        serde_json::Deserializer::from_str(text)
+            .deserialize_any(JsonVisitor(self))
+            .map_err(de::Error::custom)
     }
 }
 
-fn quoted(text: &str) -> Result<String, EngineError> {
-    serde_json::to_string(text)
-        .map(|text| {
-            text.replace('\u{85}', "\\u0085")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
-        })
-        .map_err(|error| EngineError::new(error.to_string()))
+fn parse_date(text: &str, requested: &str) -> Option<NativeDateTime> {
+    use std::sync::OnceLock;
+    static ISO: OnceLock<regex::Regex> = OnceLock::new();
+    static MICROSOFT: OnceLock<regex::Regex> = OnceLock::new();
+    let iso = ISO.get_or_init(|| regex::Regex::new(
+        r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]{1,7})?(Z|[+-][0-9]{2}(?::?[0-9]{2})?)?$"
+    ).expect("fixed ISO date pattern"));
+    let microsoft = MICROSOFT.get_or_init(|| {
+        regex::Regex::new(r"^/Date\((-?[0-9]+)([+-][0-9]{4})?\)/$")
+            .expect("fixed Microsoft date pattern")
+    });
+    let requested = requested.to_ascii_lowercase();
+    let (wall, source_kind) = if let Some(parts) = iso.captures(text) {
+        let fraction = parts.get(2).map_or("", |part| part.as_str());
+        let wall = if parts[1].ends_with("T24:00:00")
+            && fraction.chars().all(|ch| ch == '.' || ch == '0')
+        {
+            chrono::NaiveDateTime::parse_from_str(
+                &format!("{}T00:00:00", &parts[1][..10]),
+                "%Y-%m-%dT%H:%M:%S",
+            )
+            .ok()?
+            .checked_add_signed(chrono::Duration::days(1))?
+        } else {
+            chrono::NaiveDateTime::parse_from_str(
+                &format!("{}{fraction}", &parts[1]),
+                "%Y-%m-%dT%H:%M:%S%.f",
+            )
+            .ok()?
+        };
+        if !(1..=9999).contains(&wall.year()) || wall.nanosecond() >= 1_000_000_000 {
+            return None;
+        }
+        let zone = parts.get(3).map(|part| part.as_str());
+        (
+            wall,
+            match zone {
+                None => DateTimeKind::Unspecified,
+                Some("Z") => DateTimeKind::Utc,
+                Some(zone) => DateTimeKind::Offset(parse_offset(zone)?),
+            },
+        )
+    } else {
+        let parts = microsoft.captures(text)?;
+        let instant = chrono::DateTime::from_timestamp_millis(parts[1].parse().ok()?)?;
+        if !(1..=9999).contains(&instant.year()) {
+            return None;
+        }
+        if let Some(zone) = parts.get(2) {
+            let offset = parse_offset(zone.as_str())?;
+            if requested == "offset" {
+                (
+                    instant
+                        .naive_utc()
+                        .checked_add_signed(chrono::Duration::seconds(i64::from(offset)))?,
+                    DateTimeKind::Offset(offset),
+                )
+            } else {
+                let local = instant.with_timezone(&Local);
+                (
+                    local.naive_local(),
+                    DateTimeKind::Local(local.offset().fix().local_minus_utc()),
+                )
+            }
+        } else {
+            (instant.naive_utc(), DateTimeKind::Utc)
+        }
+    };
+    let local_offset = |wall: chrono::NaiveDateTime| {
+        Local
+            .from_local_datetime(&wall)
+            .latest()
+            .or_else(|| {
+                wall.checked_sub_signed(chrono::Duration::days(1))
+                    .and_then(|previous| Local.from_local_datetime(&previous).latest())
+            })
+            .map(|date| date.offset().fix().local_minus_utc())
+    };
+    let from_utc = |utc: chrono::NaiveDateTime| {
+        let date = Utc.from_utc_datetime(&utc).with_timezone(&Local);
+        NativeDateTime {
+            wall: date.naive_local(),
+            kind: DateTimeKind::Local(date.offset().fix().local_minus_utc()),
+        }
+    };
+    let value = match source_kind {
+        DateTimeKind::Unspecified => NativeDateTime {
+            wall,
+            kind: match requested.as_str() {
+                "utc" => DateTimeKind::Utc,
+                "local" => DateTimeKind::Local(local_offset(wall)?),
+                "offset" => DateTimeKind::Offset(local_offset(wall)?),
+                _ => DateTimeKind::Unspecified,
+            },
+        },
+        DateTimeKind::Utc => match requested.as_str() {
+            "local" => from_utc(wall),
+            "offset" => NativeDateTime {
+                wall,
+                kind: DateTimeKind::Offset(0),
+            },
+            _ => NativeDateTime {
+                wall,
+                kind: DateTimeKind::Utc,
+            },
+        },
+        DateTimeKind::Offset(offset) | DateTimeKind::Local(offset) => {
+            let utc = wall.checked_sub_signed(chrono::Duration::seconds(i64::from(offset)))?;
+            match requested.as_str() {
+                "utc" => NativeDateTime {
+                    wall: utc,
+                    kind: DateTimeKind::Utc,
+                },
+                "offset" => NativeDateTime {
+                    wall,
+                    kind: DateTimeKind::Offset(offset),
+                },
+                _ => from_utc(utc),
+            }
+        }
+    };
+    (1..=9999).contains(&value.wall.year()).then_some(value)
+}
+
+fn parse_offset(zone: &str) -> Option<i32> {
+    let digits = zone.get(1..)?.replace(':', "");
+    let hours: i32 = digits.get(..2)?.parse().ok()?;
+    let minutes: i32 = digits
+        .get(2..)
+        .filter(|part| !part.is_empty())
+        .unwrap_or("0")
+        .parse()
+        .ok()?;
+    if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+        return None;
+    }
+    Some((hours * 3600 + minutes * 60) * if zone.starts_with('-') { -1 } else { 1 })
+}
+
+fn date_text(value: &NativeDateTime) -> String {
+    let mut text = value.wall.format("%Y-%m-%dT%H:%M:%S").to_string();
+    if value.wall.nanosecond() != 0 {
+        text.push('.');
+        text.push_str(format!("{:09}", value.wall.nanosecond()).trim_end_matches('0'));
+    }
+    match value.kind {
+        DateTimeKind::Unspecified => {}
+        DateTimeKind::Utc => text.push('Z'),
+        DateTimeKind::Local(offset) | DateTimeKind::Offset(offset) => {
+            text.push_str(&format!(
+                "{}{:02}:{:02}",
+                if offset < 0 { '-' } else { '+' },
+                offset.abs() / 3600,
+                offset.abs() % 3600 / 60
+            ));
+        }
+    }
+    text
+}
+
+pub(crate) fn float_text(value: f64, json: bool) -> String {
+    if !value.is_finite() {
+        return if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-∞"
+        } else {
+            "∞"
+        }
+        .into();
+    }
+    if value == 0.0 && !json {
+        return if value.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let scientific = format!("{value:e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("float exponent");
+    let exponent: i32 = exponent.parse().expect("float exponent");
+    if !(-4..17).contains(&exponent) {
+        format!("{mantissa}E{exponent:+03}")
+    } else {
+        let mut text = value.to_string();
+        if json && !text.contains('.') {
+            text.push_str(".0");
+        }
+        text
+    }
+}
+
+fn quoted(text: &str, escape: &str) -> Result<String, EngineError> {
+    let non_ascii = escape.eq_ignore_ascii_case("escapenonascii");
+    let html = escape.eq_ignore_ascii_case("escapehtml");
+    let mut output = String::from("\"");
+    for ch in text.chars() {
+        if (non_ascii && !ch.is_ascii())
+            || (html && matches!(ch, '<' | '>' | '&' | '\'' | '"'))
+            || matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}')
+            || (ch < '\u{20}' && !matches!(ch, '\u{8}' | '\u{c}' | '\n' | '\r' | '\t'))
+        {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                use std::fmt::Write;
+                write!(output, "\\u{unit:04x}").expect("String formatting");
+            }
+        } else {
+            match ch {
+                '"' => output.push_str("\\\""),
+                '\\' => output.push_str("\\\\"),
+                '\u{8}' => output.push_str("\\b"),
+                '\u{c}' => output.push_str("\\f"),
+                '\n' => output.push_str("\\n"),
+                '\r' => output.push_str("\\r"),
+                '\t' => output.push_str("\\t"),
+                _ => output.push(ch),
+            }
+        }
+        if output.len() >= MAX_BYTES {
+            return Err(error("JSON escaped string byte limit"));
+        }
+    }
+    output.push('"');
+    Ok(output)
 }
 
 fn write_json(
@@ -327,6 +725,7 @@ fn write_json(
     level: usize,
     depth: usize,
     compress: bool,
+    escape: &str,
     out: &mut String,
     context: Option<&Context>,
 ) -> Result<(), EngineError> {
@@ -358,7 +757,20 @@ fn write_json(
                 Value::Null => "null".into(),
                 Value::Bool(value) => value.to_string(),
                 Value::Int(value) => value.to_string(),
-                Value::String(value) => quoted(value)?,
+                Value::Float(value) if !value.is_finite() => quoted(
+                    if value.is_nan() {
+                        "NaN"
+                    } else if value.is_sign_negative() {
+                        "-Infinity"
+                    } else {
+                        "Infinity"
+                    },
+                    escape,
+                )?,
+                Value::Float(value) => float_text(*value, true),
+                Value::BigInt(value) => value.clone(),
+                Value::DateTime(value) => quoted(&date_text(value), escape)?,
+                Value::String(value) => quoted(value, escape)?,
                 _ => return Err(error("unsupported JSON scalar")),
             });
             if out.len() > MAX_BYTES {
@@ -381,13 +793,13 @@ fn write_json(
             out.push_str(&"  ".repeat(level + 1));
         }
         if let Some(key) = key {
-            out.push_str(&quoted(key)?);
+            out.push_str(&quoted(key, escape)?);
             out.push(':');
             if !compress {
                 out.push(' ');
             }
         }
-        write_json(value, level + 1, depth, compress, out, context)?;
+        write_json(value, level + 1, depth, compress, escape, out, context)?;
     }
     if !items.is_empty() && !compress {
         out.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
@@ -414,22 +826,65 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lossy_keys_numbers_and_dates_including_nested_values() {
+    fn rejects_invalid_object_keys_and_syntax_before_effects() {
         for text in [
-            r#"{"a":1,"a":2}"#,
             r#"{"a":1,"A":2}"#,
             r#"{"":1}"#,
-            r#"{"雪":1}"#,
-            r#"[{"v":1.0}]"#,
-            "1e2",
-            "-0",
-            "9223372036854775808",
-            r#"{"d":"2026-01-01T00:00:00Z"}"#,
-            r#""/Date(0)/""#,
             r#"{"broken":"#,
+            r#"{"ä":1,"Ä":2}"#,
         ] {
             assert!(prove(&parse_command(text), None).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn empty_input_does_not_skip_parameter_validation() {
+        let mut command = parse_command("");
+        assert!(prove(&command, None).unwrap().is_empty());
+        command.arguments.push(Argument::Named(
+            "datekind".into(),
+            Some(Expr::Literal(Value::String("bogus".into()))),
+        ));
+        assert!(prove(&command, None).is_err());
+        command.arguments.pop();
+        command.arguments.push(Argument::Named(
+            "depth".into(),
+            Some(Expr::Literal(Value::Int(0))),
+        ));
+        assert!(prove(&command, None).is_err());
+    }
+
+    #[test]
+    fn numeric_lexemes_and_dates_retain_their_domains() {
+        let values = prove(
+            &parse_command(r#"[1.0,-0,18446744073709551616,"2026-01-01T00:00:00Z"]"#),
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(values.as_slice(), [Value::Float(value), Value::Int(0), Value::BigInt(integer), Value::DateTime(NativeDateTime { kind: DateTimeKind::Utc, .. })] if *value == 1.0 && integer == "18446744073709551616")
+        );
+    }
+
+    #[test]
+    fn ordered_hashtables_preserve_case_empty_keys_and_last_duplicate_position() {
+        let mut command = parse_command(r#"{"a":1,"A":2,"":3,"a":4}"#);
+        command
+            .arguments
+            .push(Argument::Named("ashashtable".into(), None));
+        let values = prove(&command, None).unwrap();
+        let [Value::Object(object)] = values.as_slice() else {
+            panic!("ordered dictionary required")
+        };
+        assert_eq!(object.kind, ObjectKind::OrderedHashtable);
+        assert_eq!(object.fields["a"], Value::Int(4));
+        assert_eq!(object.fields["A"], Value::Int(2));
+        assert_eq!(
+            object.display,
+            Some(ObjectDisplay::Json {
+                property_order: vec!["A".into(), "".into(), "a".into()]
+            })
+        );
     }
 
     #[test]
@@ -459,6 +914,10 @@ mod tests {
         let text = format!("[{}]", "0,".repeat(MAX_NODES) + "0");
         assert!(prove(&parse_command(&text), None).is_err());
         let text = format!("{}0{}", "[".repeat(34), "]".repeat(34));
+        assert!(prove(&parse_command(&text), None).is_err());
+        let text = format!("{}{}", "[".repeat(32), "]".repeat(32));
+        assert!(prove(&parse_command(&text), None).is_ok());
+        let text = format!("{}{}", "[".repeat(33), "]".repeat(33));
         assert!(prove(&parse_command(&text), None).is_err());
         let text = format!("\"{}\"", "x".repeat(MAX_BYTES));
         assert!(prove(&parse_command(&text), None).is_err());

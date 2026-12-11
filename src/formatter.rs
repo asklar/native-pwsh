@@ -145,12 +145,26 @@ pub fn supports_transition(previous: ObjectKind, next: ObjectKind) -> bool {
 
 pub fn supports_value(value: &Value) -> bool {
     match value {
-        Value::Block(_) => false,
+        Value::Block(_) | Value::DateTime(_) => false,
         Value::Array(values) => values.iter().all(supports_value),
         Value::Record(fields) => fields.values().all(supports_value),
         Value::Object(object) => {
             object.fields.values().all(supports_value)
                 && match object.kind {
+                    ObjectKind::OrderedHashtable => {
+                        matches!(object.display, Some(ObjectDisplay::Json { .. }))
+                            && object.fields.values().all(|value| {
+                                matches!(
+                                    value,
+                                    Value::Null
+                                        | Value::Bool(_)
+                                        | Value::Int(_)
+                                        | Value::Float(_)
+                                        | Value::BigInt(_)
+                                        | Value::String(_)
+                                )
+                            })
+                    }
                     ObjectKind::RegexCaptures => false,
                     ObjectKind::FileSystem => {
                         matches!(object.display, Some(ObjectDisplay::FileSystem { attributes, .. }) if attributes & 0x400 == 0)
@@ -161,7 +175,7 @@ pub fn supports_value(value: &Value) -> bool {
                                 if !property_order.is_empty()
                                 && property_order.iter().all(|name| name.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
                                 && object.fields.values().all(|value|
-                                    matches!(value, Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_))))
+                                    matches!(value, Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) | Value::String(_))))
                     }
                     ObjectKind::Match => {
                         matches!(object.display, Some(ObjectDisplay::Match { .. }))
@@ -349,6 +363,33 @@ impl OutputSession {
         }
         match value {
             Value::Object(object) => match object.kind {
+                ObjectKind::OrderedHashtable => {
+                    let Some(ObjectDisplay::Json { property_order }) = &object.display else {
+                        return Err(EngineError::new("ordered dictionary requires key order"));
+                    };
+                    if property_order.is_empty() {
+                        return Ok(());
+                    }
+                    if self.view != Some(View::Hashtable) {
+                        self.change(View::Hashtable, text)?;
+                        text.push_str(NL);
+                        table_header(
+                            text,
+                            &[
+                                ("Name", 30, false, false),
+                                ("Value", self.columns - 31, false, false),
+                            ],
+                            self.profile.ansi,
+                        );
+                    }
+                    for key in property_order {
+                        text.push_str(&format!(
+                            "{} {}{NL}",
+                            pad(&table_value(key, 30), 30, false),
+                            table_value(&summary(&object.fields[key])?, self.columns - 31)
+                        ));
+                    }
+                }
                 ObjectKind::RegexCaptures => {
                     return Err(EngineError::new("capture-map display is not qualified"))
                 }
@@ -642,14 +683,17 @@ impl OutputSession {
                 .map(|name| {
                     first
                         .and_then(|object| get_field(object, name))
-                        .is_some_and(|value| matches!(value, Value::Int(_)))
+                        .is_some_and(|value| {
+                            matches!(value, Value::Int(_) | Value::Float(_) | Value::BigInt(_))
+                        })
                 })
                 .collect::<Vec<_>>();
             for value in &self.pending {
                 if let Value::Object(object) = value {
                     for (index, name) in names.iter().enumerate() {
                         if let Some(value) = get_field(object, name) {
-                            widths[index] = widths[index].max(display_width(&summary(value)?));
+                            widths[index] =
+                                widths[index].max(display_width(&selected_summary(value)?));
                         }
                     }
                 }
@@ -679,7 +723,7 @@ impl OutputSession {
                             text.push(' ');
                         }
                         let value = get_field(object, name)
-                            .map(summary)
+                            .map(selected_summary)
                             .transpose()?
                             .unwrap_or_default();
                         let value = table_value_aligned(&value, widths[index], numeric[index]);
@@ -706,7 +750,7 @@ impl OutputSession {
 
 fn value_size(value: &Value) -> usize {
     match value {
-        Value::String(value) => value.len(),
+        Value::String(value) | Value::BigInt(value) => value.len(),
         Value::ErrorRecord(error) => error.heap_bytes(),
         Value::Array(values) => values.iter().map(value_size).sum(),
         Value::Object(object) => object
@@ -774,6 +818,13 @@ fn summary(value: &Value) -> Result<String, EngineError> {
             ))
         }
         value => value.text(),
+    }
+}
+
+fn selected_summary(value: &Value) -> Result<String, EngineError> {
+    match value {
+        Value::Float(value) if value.is_finite() => Ok(format!("{value:.2}")),
+        value => summary(value),
     }
 }
 

@@ -237,9 +237,18 @@ pub(crate) fn type_test(
         "int" | "int32" | "system.int32" => 6,
         "pscustomobject" | "system.management.automation.pscustomobject" => 7,
         "scriptblock" | "system.management.automation.scriptblock" => 8,
+        "double" | "system.double" => 9,
+        "bigint" | "system.numerics.biginteger" => 10,
+        "datetime" | "system.datetime" => 11,
+        "datetimeoffset" | "system.datetimeoffset" => 12,
         _ => return Err(EngineError::new("type is outside the closed native model")),
     };
     if matches!(left, Value::NoOutput)
+        || (kind == 7
+            && matches!(
+                left,
+                Value::Float(_) | Value::BigInt(_) | Value::DateTime(_)
+            ))
         || (matches!(kind, 5 | 6)
             && matches!(left, Value::Int(value) if i32::try_from(*value).is_ok()))
         || (kind == 7
@@ -247,7 +256,7 @@ pub(crate) fn type_test(
             && !matches!(
                 left,
                 Value::Object(NativeObject {
-                    kind: ObjectKind::Selected,
+                    kind: ObjectKind::Selected | ObjectKind::OrderedHashtable,
                     display: Some(ObjectDisplay::Json { .. }),
                     ..
                 })
@@ -267,21 +276,46 @@ pub(crate) fn type_test(
                 left,
                 Value::Record(_)
                     | Value::Object(NativeObject {
-                        kind: ObjectKind::RegexCaptures,
+                        kind: ObjectKind::RegexCaptures | ObjectKind::OrderedHashtable,
                         ..
                     })
             ),
             5 => matches!(left, Value::Int(_)),
             6 => false,
-            7 => matches!(
+            7 => {
+                matches!(
+                    left,
+                    Value::Object(NativeObject {
+                        kind: ObjectKind::Selected,
+                        display: Some(ObjectDisplay::Json { .. }),
+                        ..
+                    })
+                ) || matches!(
+                    left,
+                    Value::Object(NativeObject {
+                        kind: ObjectKind::OrderedHashtable,
+                        psobject_wrapped: true,
+                        ..
+                    })
+                )
+            }
+            8 => matches!(left, Value::Block(_)),
+            9 => matches!(left, Value::Float(_)),
+            10 => matches!(left, Value::BigInt(_)),
+            11 => matches!(
                 left,
-                Value::Object(NativeObject {
-                    kind: ObjectKind::Selected,
-                    display: Some(ObjectDisplay::Json { .. }),
+                Value::DateTime(NativeDateTime {
+                    kind: DateTimeKind::Unspecified | DateTimeKind::Utc | DateTimeKind::Local(_),
                     ..
                 })
             ),
-            8 => matches!(left, Value::Block(_)),
+            12 => matches!(
+                left,
+                Value::DateTime(NativeDateTime {
+                    kind: DateTimeKind::Offset(_),
+                    ..
+                })
+            ),
             _ => unreachable!(),
         };
     Ok(Value::Bool(matched != (operator == BinaryOp::IsNot)))
@@ -397,6 +431,10 @@ mod tests {
             type_test(&record, BinaryOp::Is, &pattern("pscustomobject")).unwrap(),
             Value::Bool(false)
         );
-        assert!(type_test(&record, BinaryOp::Is, &pattern("datetime")).is_err());
+        assert_eq!(
+            type_test(&record, BinaryOp::Is, &pattern("datetime")).unwrap(),
+            Value::Bool(false)
+        );
+        assert!(type_test(&Value::Float(1.0), BinaryOp::Is, &pattern("pscustomobject")).is_err());
     }
 }

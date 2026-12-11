@@ -889,6 +889,16 @@ impl Evaluator<'_> {
                         let value = crate::operators::capture_index(object, &index)?;
                         self.clone_value(&value)
                     }
+                    Value::Object(ref object) if object.kind == ObjectKind::OrderedHashtable => {
+                        match &index {
+                            Value::String(key) => {
+                                Ok(object.fields.get(key).cloned().unwrap_or(Value::Null))
+                            }
+                            _ => Err(EngineError::new(
+                                "ordered dictionary indexing requires a string key",
+                            )),
+                        }
+                    }
                     Value::Record(_) => match value.property(&index.text()?) {
                         Some(value) => self.clone_value(value),
                         None => Ok(Value::Null),
@@ -1981,7 +1991,7 @@ pub(crate) fn adapted_membership_property(value: &Value, name: &str) -> Result<V
     }
 }
 
-fn projection_property_name(value: &Value, name: &str) -> String {
+pub(crate) fn projection_property_name(value: &Value, name: &str) -> String {
     let fields = match value {
         Value::Record(fields) | Value::Object(NativeObject { fields, .. }) => Some(fields),
         _ => None,
@@ -1989,7 +1999,12 @@ fn projection_property_name(value: &Value, name: &str) -> String {
     if let Some((actual, _)) = fields.and_then(|fields| {
         fields
             .iter()
-            .find(|(actual, _)| actual.eq_ignore_ascii_case(name))
+            .find(|(actual, _)| actual.as_str() == name)
+            .or_else(|| {
+                fields
+                    .iter()
+                    .find(|(actual, _)| property_name_eq(actual, name))
+            })
     }) {
         return actual.clone();
     }
@@ -2363,6 +2378,9 @@ fn ps_string(value: &Value) -> Result<String, EngineError> {
             .collect::<Result<Vec<_>, _>>()
             .map(|values| values.join(" ")),
         Value::Object(object) => match object.kind {
+            ObjectKind::OrderedHashtable => {
+                Ok("System.Management.Automation.OrderedHashtable".into())
+            }
             ObjectKind::Selected => {
                 let Some(
                     ObjectDisplay::Selected { property_order }
@@ -2529,11 +2547,14 @@ fn enumerate(value: Value) -> Vec<Value> {
     }
 }
 
-fn truth(value: &Value) -> bool {
+pub(crate) fn truth(value: &Value) -> bool {
     match value {
         Value::Null | Value::NoOutput => false,
         Value::Bool(value) => *value,
         Value::Int(value) => *value != 0,
+        Value::Float(value) => *value != 0.0,
+        Value::BigInt(value) => value != "0",
+        Value::DateTime(_) => true,
         Value::String(value) => !value.is_empty(),
         Value::Array(values) => match values.as_slice() {
             [] => false,
@@ -2577,8 +2598,30 @@ fn arithmetic(left: Value, operator: BinaryOp, right: Value) -> Result<Value, En
     }
 }
 
-fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
+pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
     match (value, name.to_ascii_lowercase().as_str()) {
+        (Value::Object(object), "count") if object.kind == ObjectKind::OrderedHashtable => {
+            Ok(Value::Int(object.fields.len() as i64))
+        }
+        (Value::Object(object), "keys" | "values")
+            if object.kind == ObjectKind::OrderedHashtable =>
+        {
+            let Some(ObjectDisplay::Json { property_order }) = &object.display else {
+                return Err(EngineError::new("ordered dictionary requires key order"));
+            };
+            Ok(Value::Array(
+                property_order
+                    .iter()
+                    .map(|key| {
+                        if name.eq_ignore_ascii_case("keys") {
+                            Value::String(key.clone())
+                        } else {
+                            object.fields[key].clone()
+                        }
+                    })
+                    .collect(),
+            ))
+        }
         (Value::Object(object), "count") if object.kind == ObjectKind::RegexCaptures => {
             Ok(Value::Int(object.fields.len() as i64))
         }
@@ -2916,7 +2959,7 @@ fn size(value: &Value, depth: usize) -> Result<(usize, usize), EngineError> {
         Ok(())
     };
     match value {
-        Value::String(text) => {
+        Value::String(text) | Value::BigInt(text) => {
             bytes = bytes
                 .checked_add(text.len())
                 .ok_or_else(|| EngineError::new("value size overflow"))?

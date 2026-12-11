@@ -46,7 +46,17 @@ macro_rules! native {
             source: $source,
             route: ExpectedRoute::Native,
             stdin: None,
-            invocation: None,
+            invocation: if $id.as_bytes().len() >= 5
+                && $id.as_bytes()[0] == b'j'
+                && $id.as_bytes()[1] == b's'
+                && $id.as_bytes()[2] == b'o'
+                && $id.as_bytes()[3] == b'n'
+                && $id.as_bytes()[4] == b'-'
+            {
+                Some(&["-NoLogo", "-nop", "-noni", "-Command", $source])
+            } else {
+                None
+            },
         }
     };
 }
@@ -91,7 +101,7 @@ macro_rules! filesystem_case {
 }
 
 pub fn cases() -> &'static [Case] {
-    &[
+    const CASES: &[Case] = &[
         native!("streams-filter-map-first", "streams:v1", "1,2,3 | Where-Object { $_ -gt 1 } | ForEach-Object { $_ + 2 } | Select-Object -First 1; $?"),
         native!("streams-write-output-first", "streams:v1", "1,2,3 | ForEach-Object { Write-Output $_ } | Select-Object -First 1"),
         native!("streams-interpolation-first", "streams:v1", "'a','b' | ForEach-Object { \"item:$_\" } | Select-Object -First 1"),
@@ -394,15 +404,15 @@ pub fn cases() -> &'static [Case] {
         native!("json-object-projection", "ConvertFrom-Json", r#"'{"z":7,"a":"value"}' | ConvertFrom-Json | Select-Object a,z"#),
         native!("json-object-filter", "ConvertFrom-Json", r#"'[{"Name":"alpha","Enabled":true},{"Name":"beta","Enabled":false}]' | ConvertFrom-Json | Where-Object { $_.Enabled } | Select-Object -ExpandProperty Name"#),
         native!("json-from-empty-pipeline", "ConvertFrom-Json", r#"@() | ConvertFrom-Json"#),
-        fallback!("json-fallback-duplicate-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":1,"a":2}' | ConvertFrom-Json"#),
+        native!("json-duplicate-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"z":1,"a":2,"z":3}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
         fallback!("json-fallback-case-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":1,"A":2}' | ConvertFrom-Json"#),
         fallback!("json-fallback-empty-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"":1}' | ConvertFrom-Json"#),
-        fallback!("json-fallback-unicode-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"雪":1}' | ConvertFrom-Json"#),
-        fallback!("json-fallback-float", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"n":1.5}' | ConvertFrom-Json"#),
-        fallback!("json-fallback-bigint", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '9223372036854775808' | ConvertFrom-Json"#),
-        fallback!("json-fallback-date", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"d":"2026-01-01T00:00:00Z"}' | ConvertFrom-Json"#),
-        fallback!("json-fallback-microsoft-date", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '"/Date(0)/"' | ConvertFrom-Json"#),
-        fallback!("json-fallback-as-hashtable", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"z":1,"a":2}' | ConvertFrom-Json -AsHashtable"#),
+        native!("json-unicode-key", "ConvertFrom-Json", r#"'{"雪":1,"🦀":"snow","a.b":true,"with space":2}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-float", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"n":1.5}' | ConvertFrom-Json"#),
+        native!("json-bigint", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '9223372036854775808' | ConvertFrom-Json"#),
+        native!("json-date", "ConvertFrom-Json", r#"'{"d":"2026-01-01T00:00:00Z"}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-microsoft-date", "ConvertFrom-Json", r#"'"/Date(0)/"' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-as-hashtable", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"z":1,"a":2}' | ConvertFrom-Json -AsHashtable"#),
         fallback!("json-fallback-depth-parse", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":{"b":1}}' | ConvertFrom-Json -Depth 1"#),
         fallback!("json-fallback-malformed", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":' | ConvertFrom-Json"#),
         fallback!("json-fallback-depth-warning", "ConvertTo-Json", r#"'once' >> 'trace.txt'; @{outer=@{inner=7}} | ConvertTo-Json -Depth 0"#),
@@ -411,7 +421,32 @@ pub fn cases() -> &'static [Case] {
         fallback!("json-fallback-nested-write-output", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; $j = '{"outer":{"z":1,"a":2}}' | ConvertFrom-Json; Write-Output $j"#),
         fallback!("json-fallback-depth-zero", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{}' | ConvertFrom-Json -Depth 0"#),
         fallback!("json-fallback-explicit-pipeline", "ConvertTo-Json", r#"'once' >> 'trace.txt'; 1,2 | ConvertTo-Json -InputObject 7"#),
-        fallback!("json-fallback-filtered-proof", "ConvertTo-Json", r#"'once' >> 'trace.txt'; '[1,2]' | ConvertFrom-Json | Where-Object { $_ -eq 1 } | ConvertTo-Json | ConvertFrom-Json"#),
+        native!("json-filtered-proof", "ConvertTo-Json", r#"'once' >> 'trace.txt'; '[1,2]' | ConvertFrom-Json | Where-Object { $_ -eq 1 } | ConvertTo-Json | ConvertFrom-Json"#),
+        native!("json-hashtable-identity", "ConvertFrom-Json", r#"$h='{"z":1,"a":2}' | ConvertFrom-Json -AsHashtable; $h -is [hashtable]; $h -is [pscustomobject]; $h.Count; $h.Keys; $h.Values"#),
+        native!("json-hashtable-case-empty-duplicate", "ConvertFrom-Json", r#"$h='{"a":1,"A":2,"":3,"a":4}' | ConvertFrom-Json -AsHashtable; $h['a']; $h['A']; $h['']; $h['missing']; $h | ConvertTo-Json -Compress"#),
+        native!("json-hashtable-nested", "ConvertFrom-Json", r#"$h='{"z":{"":1,"A":2,"a":3},"a":[{"雪":4}]}' | ConvertFrom-Json -AsHashtable; $h.z['']; $h.z -is [hashtable]; $h.z -is [pscustomobject]; $h | ConvertTo-Json -Depth 4 -Compress"#),
+        native!("json-hashtable-case-members", "ConvertFrom-Json", r#"$h='{"a":1,"A":2,"雪":3,"ä":4,"Ä":5}' | ConvertFrom-Json -AsHashtable; $h.a; $h.A; $h.'雪'; $h.'ä'; $h.'Ä'"#),
+        native!("json-unicode-property", "ConvertFrom-Json", r#"$h='{"雪":1,"ä":2,"ı":3,"I":4,"ſ":5,"S":6,"K":7,"k":8}' | ConvertFrom-Json; $h.'雪'; $h.'Ä'; $h | ConvertTo-Json -Compress"#),
+        native!("json-number-domains", "ConvertFrom-Json", r#"'[1.0,1e2,1e-8,1e16,1e17,1e-4,1e-5,1.2345678901234567,5e-324,1.7976931348623157e308,-0.0,9223372036854775808,18446744073709551616,-18446744073709551616,1e309,-1e309]' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-date-kinds-default", "ConvertFrom-Json", r#"'["2026-01-01","2026-01-01T00:00:00","2026-01-01T00:00:00.1234000Z","2026-01-01T00:00:00+05:30","2026-01-01T00:00:00+0530","/Date(0)/","/Date(0+0500)/","2026-01-01T00:00:00.12345678Z"]' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-date-kinds-utc", "ConvertFrom-Json", r#"'["2026-01-01T00:00:00","2026-07-01T00:00:00-03:00","/Date(0+0500)/"]' | ConvertFrom-Json -DateKind Utc | ConvertTo-Json -Compress"#),
+        native!("json-date-kinds-local", "ConvertFrom-Json", r#"'["2026-01-01T00:00:00","2026-07-01T00:00:00Z","/Date(0)/"]' | ConvertFrom-Json -DateKind Local | ConvertTo-Json -Compress"#),
+        native!("json-date-kinds-offset", "ConvertFrom-Json", r#"'["2026-01-01T00:00:00","2026-07-01T00:00:00.1200Z","2026-01-01T00:00:00+05:30","/Date(0+0500)/"]' | ConvertFrom-Json -DateKind Offset | ConvertTo-Json -Compress"#),
+        native!("json-date-kinds-string", "ConvertFrom-Json", r#"'["2026-01-01T00:00:00.1234000Z","/Date(0)/"]' | ConvertFrom-Json -DateKind String | ConvertTo-Json -Compress"#),
+        native!("json-runtime-file-roundtrip", "ConvertFrom-Json", r#"'{"z":{"雪":1.5},"a":[9223372036854775808,"2026-01-01T00:00:00Z"]}' | Set-Content 'runtime.json'; Get-Content 'runtime.json' -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress"#),
+        native!("json-runtime-variable-roundtrip", "ConvertFrom-Json", r#"'{"z":1,"a":2}' | Set-Content 'runtime.json'; $text=Get-Content 'runtime.json' -Raw; $data=ConvertFrom-Json -InputObject $text -AsHashtable; ConvertTo-Json -InputObject $data -Depth 32 -Compress"#),
+        native!("json-filtered-objects-serialization", "ConvertTo-Json", r#"'[{"n":1},{"n":2}]' | ConvertFrom-Json | Where-Object { $_.n -gt 1 } | ConvertTo-Json -Compress"#),
+        native!("json-callback-serialization", "ConvertTo-Json", r#"'[{"n":1},{"n":2}]' | ConvertFrom-Json | ForEach-Object { $_.n } | ConvertTo-Json -Compress"#),
+        native!("json-projection-serialization", "ConvertTo-Json", r#"'{"z":1,"a":2}' | ConvertFrom-Json | Select-Object a,z | ConvertTo-Json -Compress"#),
+        native!("json-expand-serialization", "ConvertTo-Json", r#"'{"z":{"b":1,"a":2}}' | ConvertFrom-Json | Select-Object -ExpandProperty z | ConvertTo-Json -Compress"#),
+        native!("json-asarray-single", "ConvertTo-Json", r#"7 | ConvertTo-Json -AsArray -Compress"#),
+        native!("json-asarray-pipeline", "ConvertTo-Json", r#"1,2 | ConvertTo-Json -AsArray -Compress"#),
+        native!("json-asarray-explicit-array", "ConvertTo-Json", r#"ConvertTo-Json -InputObject @(1,2) -AsArray -Compress"#),
+        native!("json-enumsasstrings-data", "ConvertTo-Json", r#"'{"s":"value","n":7}' | ConvertFrom-Json | ConvertTo-Json -EnumsAsStrings -Compress"#),
+        native!("json-escape-nonascii", "ConvertTo-Json", r#"'{"雪":"🦀\n<>&\"\u0085"}' | ConvertFrom-Json | ConvertTo-Json -EscapeHandling EscapeNonAscii -Compress"#),
+        native!("json-escape-html", "ConvertTo-Json", r#"'{"雪":"🦀\n<>&\"\u0085"}' | ConvertFrom-Json | ConvertTo-Json -EscapeHandling EscapeHtml -Compress"#),
+        native!("json-multiline-source", "ConvertFrom-Json", r#"'{"z":1,','"a":2}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-multiple-documents", "ConvertFrom-Json", r#"'1','[2,3]','{"z":4}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
         native!("variables-case-insensitive", "language:variables", "$Word='ready'; $wORD; $count=7; $COUNT + 2"),
         native!("environment-child-only", "language:environment", "$env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE='changed'; $env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE=$null; $null -eq $env:NATIVE_PWSH_CASE_STATE"),
         native!("environment-empty-unicode", "language:environment", "$env:NATIVE_PWSH_CASE_STATE=''; $env:NATIVE_PWSH_CASE_STATE -eq ''; $env:NATIVE_PWSH_CASE_STATE='雪-café'; $env:NATIVE_PWSH_CASE_STATE"),
@@ -554,7 +589,8 @@ pub fn cases() -> &'static [Case] {
         filesystem_case!(Fallback, "fallback-filesystem-include-attributes", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Include '*.txt' -File }; 'done'"),
         filesystem_case!(Fallback, "fallback-filesystem-include-wildcard-object", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\\*' -Include '*.txt' }; 'done'"),
         fallback!("fallback-filesystem-follow-symlink", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Recurse -FollowSymlink }; 'done'"),
-    ]
+    ];
+    CASES
 }
 
 #[derive(Clone, Copy, Debug)]

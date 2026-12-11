@@ -8,6 +8,7 @@ mod catalog;
 
 use catalog::{cases, compare, Backend, ExpectedRoute, Sandbox};
 use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn json_catalog_matches_oracle_including_route_bytes_status_and_filesystem() {
@@ -26,6 +27,7 @@ fn json_catalog_matches_oracle_including_route_bytes_status_and_filesystem() {
                 case.id
             );
         }
+
         let actual = sandbox.run(native, case, Backend::Native).unwrap();
         let expected = sandbox
             .run(Path::new(&oracle), case, Backend::Pwsh)
@@ -51,4 +53,82 @@ fn json_catalog_matches_oracle_including_route_bytes_status_and_filesystem() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn runtime_json_errors_do_not_replay_and_unknown_consumers_reject_before_effects() {
+    struct Owned(std::path::PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let owner = Owned(std::env::current_dir().unwrap().join(format!(
+            ".json-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+    std::fs::create_dir(&owner.0).unwrap();
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin PWSH_TEST_ORACLE");
+    let source = "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress";
+    for mode in ["native-only", "auto"] {
+        for invalid in [
+            r#"{"a":"#,
+            r#"{"a":1,"A":2}"#,
+            r#"{"":1}"#,
+            &format!("{}0{}", "[".repeat(34), "]".repeat(34)),
+        ] {
+            let slot = owner.0.join("slot");
+            std::fs::create_dir(&slot).unwrap();
+            std::fs::write(slot.join("input.json"), invalid).unwrap();
+            let context =
+                native_pwsh::Context::from_snapshot(slot.clone(), std::env::vars_os().collect());
+            assert!(
+                native_pwsh::plan(source, &context).is_ok(),
+                "runtime input must not be a preflight syntax/capability decision"
+            );
+            let output = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+                .current_dir(&slot)
+                .env("TEMP", &slot)
+                .env("TMP", &slot)
+                .env("PSModuleAnalysisCachePath", slot.join("NUL"))
+                .env("POWERSHELL_UPDATECHECK", "Off")
+                .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+                .args(["--mode", mode, "--fallback-pwsh"])
+                .arg(&oracle)
+                .args(["-nop", "-noni", "-Command", source])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(!output.stderr.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("Unsupported"));
+            assert_eq!(std::fs::read(slot.join("trace.txt")).unwrap(), b"once\r\n");
+            std::fs::remove_dir_all(slot).unwrap();
+        }
+    }
+    for source in [
+                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json",
+                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json",
+                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json -DateKind Bogus | ConvertTo-Json -Depth 32",
+            ] {
+                let slot = owner.0.join("slot");
+                std::fs::create_dir(&slot).unwrap();
+                std::fs::write(slot.join("input.json"), "{}").unwrap();
+                let output = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+                    .current_dir(&slot)
+                    .env("TEMP", &slot)
+                    .env("TMP", &slot)
+                    .env("PSModuleAnalysisCachePath", slot.join("NUL"))
+                    .env("POWERSHELL_UPDATECHECK", "Off")
+                    .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+                    .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+                    .output().unwrap();
+                assert_eq!(output.status.code(), Some(65), "{output:?}");
+                assert!(!slot.join("trace.txt").exists());
+                std::fs::remove_dir_all(slot).unwrap();
+            }
 }

@@ -1334,8 +1334,13 @@ impl Parser {
         };
         loop {
             if self.eat(&TokenKind::Dot) {
-                let TokenKind::Word(member) = self.next() else {
-                    return Err(self.error("expected property name"));
+                let member = match self.next() {
+                    TokenKind::Value(Expr::Literal(Value::String(member))) => {
+                        left = Expr::Member(Box::new(left), member);
+                        continue;
+                    }
+                    TokenKind::Word(member) => member,
+                    _ => return Err(self.error("expected property name")),
                 };
                 for member in member.split('.') {
                     if !valid_identifier(member) {
@@ -1479,6 +1484,7 @@ enum Shape {
     ErrorRecord,
     Mixed(u8),
     Block,
+    JsonData,
     Unknown,
 }
 
@@ -1487,8 +1493,8 @@ fn combine(left: Shape, right: Shape) -> Shape {
         Shape::SelectedStrings(left & right)
     } else if left == right {
         left
-    } else if matches!(left, Shape::Block | Shape::Unknown)
-        || matches!(right, Shape::Block | Shape::Unknown)
+    } else if matches!(left, Shape::Block | Shape::Unknown | Shape::JsonData)
+        || matches!(right, Shape::Block | Shape::Unknown | Shape::JsonData)
     {
         Shape::Unknown
     } else {
@@ -2639,7 +2645,7 @@ impl Validator<'_> {
                     }
                     let shape = self.expr(value)?;
                     flat &= shape == Shape::Scalar;
-                    supported &= !matches!(shape, Shape::Unknown | Shape::Block);
+                    supported &= !matches!(shape, Shape::Unknown | Shape::Block | Shape::JsonData);
                 }
                 if !supported {
                     Shape::Unknown
@@ -2695,12 +2701,21 @@ impl Validator<'_> {
                             value_shape(base.property(name).unwrap())
                         }
                         Value::Object(object)
-                            if object
-                                .fields
-                                .keys()
-                                .any(|key| key.eq_ignore_ascii_case(name)) =>
+                            if object.fields.keys().any(|key| property_name_eq(key, name)) =>
                         {
                             value_shape(base.property(name).unwrap())
+                        }
+                        Value::Object(object)
+                            if object.kind == ObjectKind::OrderedHashtable
+                                && matches!(
+                                    name.to_ascii_lowercase().as_str(),
+                                    "count" | "keys" | "values"
+                                ) =>
+                        {
+                            value_shape(
+                                &crate::eval::member(&base, name)
+                                    .map_err(|error| Unsupported::new(error.message))?,
+                            )
                         }
                         Value::Object(_) if record_property(base_shape, name) => Shape::Scalar,
                         Value::Record(_)
@@ -2764,6 +2779,8 @@ impl Validator<'_> {
                             if text.encode_utf16().count() == text.chars().count() => {}
                         (Value::Array(_), Value::Int(_)) | (Value::Record(_), Value::String(_)) => {
                         }
+                        (Value::Object(object), Value::String(_))
+                            if object.kind == ObjectKind::OrderedHashtable => {}
                         _ => {
                             return Err(Unsupported::new(
                                 "unsupported collection or supplementary Unicode indexing",
@@ -2986,20 +3003,28 @@ impl Validator<'_> {
                     shape
                 }
             };
-            if matches!(stage, Stage::Command(command) if crate::intrinsics::canonical(&command.name) == "where-object")
-            {
-                exact_input = false;
-            }
             proven_input = match stage {
                 Stage::Expression(expr) => constant_expr(expr, &self.constants),
                 Stage::Command(command)
                     if crate::intrinsics::canonical(&command.name) == "where-object" =>
                 {
-                    proof_arguments(command, &self.constants)
+                    let input = proof_arguments(command, &self.constants)
                         .ok()
                         .and_then(|args| args.get("inputobject").cloned())
                         .map(|value| Value::Array(vec![value]))
-                        .or(proven_input)
+                        .or(proven_input);
+                    if exact_input {
+                        if let Some(value) = input.as_ref().and_then(|input| {
+                            constant_pipeline_stage(command, input, &self.constants)
+                        }) {
+                            Some(value)
+                        } else {
+                            exact_input = false;
+                            input
+                        }
+                    } else {
+                        input
+                    }
                 }
                 Stage::Command(command)
                     if matches!(
@@ -3053,11 +3078,13 @@ impl Validator<'_> {
                         &crate::intrinsics::canonical(&command.name),
                         &self.constants,
                     )?;
-                    Some(Value::Array(crate::intrinsics::json::prove(
-                        &command,
-                        proven_input.as_ref(),
-                    )?))
+                    crate::intrinsics::json::prove(&command, proven_input.as_ref())
+                        .ok()
+                        .map(Value::Array)
                 }
+                Stage::Command(command) if exact_input => proven_input
+                    .as_ref()
+                    .and_then(|input| constant_pipeline_stage(command, input, &self.constants)),
                 _ => None,
             };
             if let Some(value) = &proven_input {
@@ -3141,7 +3168,7 @@ impl Validator<'_> {
         if shape == Shape::Scalar {
             return Ok(());
         }
-        if matches!(shape, Shape::Block | Shape::Unknown) {
+        if matches!(shape, Shape::Block | Shape::Unknown | Shape::JsonData) {
             return Err(Unsupported::new("unsupported automatic output value shape"));
         }
         if !crate::formatter::supports_profile(&self.context.rendering) {
@@ -3477,10 +3504,72 @@ impl Validator<'_> {
             self.filesystem_changed = true;
         }
         if matches!(name.as_str(), "convertto-json" | "convertfrom-json") {
+            let source = args
+                .named
+                .get("inputobject")
+                .copied()
+                .or_else(|| args.positional.first().copied());
+            let runtime_input = if piped {
+                proven_input.is_none()
+                    && match name.as_str() {
+                        "convertfrom-json" => input == Shape::Scalar,
+                        _ => input == Shape::JsonData,
+                    }
+            } else if let Some(source) = source {
+                constant_expr(source, &self.constants).is_none()
+                    && match name.as_str() {
+                        "convertfrom-json" => self.expr(source)? == Shape::Scalar,
+                        _ => self.expr(source)? == Shape::JsonData,
+                    }
+            } else {
+                false
+            };
+            if runtime_input {
+                if piped && source.is_some() {
+                    return Err(Unsupported::new(
+                        "JSON pipeline and explicit InputObject binding requires pwsh",
+                    ));
+                }
+                if name == "convertto-json" {
+                    let minimum_depth = if args.literal_flag("asarray") { 33 } else { 32 };
+                    if !matches!(args.named.get("depth").and_then(|expr| constant_expr(expr, &self.constants)), Some(Value::Int(depth)) if depth >= minimum_depth)
+                    {
+                        return Err(Unsupported::new("runtime JSON serialization requires Depth 32 (33 with AsArray) to rule out truncation warnings"));
+                    }
+                }
+                let mut probe = Command {
+                    name: name.clone(),
+                    arguments: Vec::new(),
+                };
+                for (key, expr) in &args.named {
+                    let value = if *key == "inputobject" {
+                        Value::String("null".into())
+                    } else {
+                        constant_expr(expr, &self.constants).ok_or_else(|| {
+                            Unsupported::new("runtime JSON options must be proven constants")
+                        })?
+                    };
+                    probe
+                        .arguments
+                        .push(Argument::Named(key.clone(), Some(Expr::Literal(value))));
+                }
+                if !args.positional.is_empty() {
+                    probe
+                        .arguments
+                        .push(Argument::Positional(Expr::Literal(Value::String(
+                            "null".into(),
+                        ))));
+                }
+                let placeholder = Value::String("null".into());
+                crate::intrinsics::json::prove(&probe, piped.then_some(&placeholder))?;
+                return Ok(if name == "convertfrom-json" {
+                    Shape::JsonData
+                } else {
+                    Shape::Scalar
+                });
+            }
             if piped && proven_input.is_none() {
-                return Err(Unsupported::new(
-                    "JSON pipeline input must be statically proven",
-                ));
+                return Err(Unsupported::new("JSON pipeline data domain is not proven"));
             }
             let values = crate::intrinsics::json::prove(
                 &validation_command,
@@ -3669,8 +3758,13 @@ impl Validator<'_> {
                 }
                 let property = static_string(args.named["expandproperty"])
                     .ok_or_else(|| Unsupported::new("projection property must be static"))?;
-                if !valid_identifier(&property) {
+                if property.is_empty() || property.contains(['*', '?', '[']) {
                     return Err(Unsupported::new("unsupported projection property"));
+                }
+                if let Some(value) = proven_input
+                    .and_then(|input| constant_pipeline_stage(command, input, &self.constants))
+                {
+                    return Ok(value_shape(&value));
                 }
                 if !proven_property(input, proven_input, &property) {
                     return Err(Unsupported::new(
@@ -3692,10 +3786,20 @@ impl Validator<'_> {
                         Value::Array(values) => values,
                         value => vec![value],
                     };
+                    let mut seen_properties: Vec<String> = Vec::new();
                     for property in properties {
                         let Value::String(property) = property else {
                             return Err(Unsupported::new("projection property must be a name"));
                         };
+                        if seen_properties
+                            .iter()
+                            .any(|old| property_name_eq(old, &property))
+                        {
+                            return Err(Unsupported::new(
+                                "case-colliding projection properties require pwsh diagnostics",
+                            ));
+                        }
+                        seen_properties.push(property.clone());
                         if !proven_property(input, proven_input, &property) {
                             return Err(Unsupported::new(
                                 "projected property is not an implemented data field",
@@ -3787,6 +3891,7 @@ impl Validator<'_> {
 
 fn value_shape(value: &Value) -> Shape {
     match value {
+        Value::DateTime(_) => Shape::Unknown,
         Value::ErrorRecord(_) => Shape::ErrorRecord,
         Value::Object(object)
             if matches!(object.display, Some(ObjectDisplay::Json { .. }))
@@ -3814,6 +3919,7 @@ fn value_shape(value: &Value) -> Shape {
             ObjectKind::Measure => Shape::MeasureRecord,
             ObjectKind::Match => Shape::MatchRecord,
             ObjectKind::RegexCaptures => Shape::Unknown,
+            ObjectKind::OrderedHashtable => Shape::FlatRecord,
         },
         Value::Record(fields) => {
             if fields
@@ -3987,6 +4093,10 @@ fn adapted_property_is_proven(value: &Value, name: &str) -> bool {
                 | "equalitycomparer"
         ),
         Value::Object(object) if object.kind == ObjectKind::Selected => true,
+        Value::Object(object) if object.kind == ObjectKind::OrderedHashtable => matches!(
+            name.to_ascii_lowercase().as_str(),
+            "count" | "keys" | "values" | "length"
+        ),
         Value::Object(_) => record_property(value_shape(value), name),
         Value::String(_) => !name.eq_ignore_ascii_case("chars"),
         Value::Array(_) => matches!(name.to_ascii_lowercase().as_str(), "count" | "length"),
@@ -4681,7 +4791,7 @@ fn proof_value_cost(value: &Value, limit: usize, depth: usize) -> Option<usize> 
         Some(())
     };
     match value {
-        Value::String(text) => add(text.len())?,
+        Value::String(text) | Value::BigInt(text) => add(text.len())?,
         Value::ErrorRecord(error) => {
             add(error.command.len())?;
             add(error.message.len())?;
@@ -4869,6 +4979,146 @@ fn proof_expr_cost(
     Some(used)
 }
 
+fn constant_pipeline_stage(
+    command: &Command,
+    input: &Value,
+    constants: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    let name = crate::intrinsics::canonical(&command.name);
+    if !matches!(
+        name.as_str(),
+        "where-object" | "foreach-object" | "select-object"
+    ) {
+        return None;
+    }
+    let args = bind(command, crate::eval::spec(&name)?).ok()?;
+    let Value::Array(rows) = input else {
+        return None;
+    };
+    let mut output = Vec::new();
+    let mut used = PROOF_NODE_BYTES;
+    let mut append = |value: Value| {
+        used = used.checked_add(proof_value_cost(
+            &value,
+            MAX_PROOF_VALUE.checked_sub(used)?,
+            0,
+        )?)?;
+        output.push(value);
+        Some(())
+    };
+    let argument = |expr: Option<&Expr>| -> Option<Option<Value>> {
+        match expr {
+            None => Some(None),
+            Some(expr) => Some(Some(constant_expr(expr, constants)?)),
+        }
+    };
+    if name == "select-object" {
+        let first = argument(args.named.get("first").copied())?;
+        let limit = match first {
+            None => usize::MAX,
+            Some(Value::Int(value)) => usize::try_from(value).ok()?,
+            _ => return None,
+        };
+        let property = args
+            .named
+            .get("property")
+            .copied()
+            .or_else(|| args.positional.first().copied());
+        let names = match argument(property)? {
+            None => Vec::new(),
+            Some(Value::String(name)) => vec![name],
+            Some(Value::Array(values)) => values
+                .into_iter()
+                .map(|value| match value {
+                    Value::String(name) => Some(name),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        let expand = match argument(args.named.get("expandproperty").copied())? {
+            None => None,
+            Some(Value::String(name)) => Some(name),
+            _ => return None,
+        };
+        for row in rows
+            .iter()
+            .filter(|row| !matches!(row, Value::Null | Value::NoOutput))
+            .take(limit)
+        {
+            if let Some(name) = &expand {
+                match crate::eval::adapted_membership_property(row, name).ok()? {
+                    Value::Null | Value::NoOutput => {}
+                    Value::Array(values) => {
+                        for value in values {
+                            if !matches!(value, Value::Null | Value::NoOutput) {
+                                append(value)?;
+                            }
+                        }
+                    }
+                    value => append(value)?,
+                }
+            } else if names.is_empty() {
+                append(row.clone())?;
+            } else {
+                let mut fields = BTreeMap::new();
+                let mut order = Vec::new();
+                for name in &names {
+                    let resolved = crate::eval::projection_property_name(row, name);
+                    fields.insert(
+                        resolved.clone(),
+                        crate::eval::adapted_membership_property(row, name).ok()?,
+                    );
+                    order.push(resolved);
+                }
+                append(Value::Object(
+                    NativeObject::new(ObjectKind::Selected, fields).with_display(
+                        ObjectDisplay::Selected {
+                            property_order: order,
+                        },
+                    ),
+                ))?;
+            }
+        }
+    } else {
+        let parameter = if name == "where-object" {
+            "filterscript"
+        } else {
+            "process"
+        };
+        let Expr::Block(block) = args
+            .named
+            .get(parameter)
+            .copied()
+            .or_else(|| args.positional.first().copied())?
+        else {
+            return None;
+        };
+        let mut row_constants = constants.clone();
+        for row in rows {
+            row_constants.insert("_".into(), row.clone());
+            row_constants.insert("psitem".into(), row.clone());
+            let value = constant_script(block, &row_constants)?;
+            if name == "where-object" {
+                if crate::eval::truth(&value) {
+                    append(row.clone())?;
+                }
+            } else {
+                match value {
+                    Value::NoOutput => {}
+                    Value::Array(values) => {
+                        for value in values {
+                            append(value)?;
+                        }
+                    }
+                    value => append(value)?,
+                }
+            }
+        }
+    }
+    Some(Value::Array(output))
+}
+
 fn constant_script(script: &Script, constants: &BTreeMap<String, Value>) -> Option<Value> {
     proof_script_cost(script, constants, MAX_PROOF_VALUE, 0)?;
     let mut values = Vec::new();
@@ -5018,6 +5268,10 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             if let Some(value) = value.property(name) {
                 return Some(value.clone());
             }
+            if matches!(&value, Value::Object(object) if object.kind == ObjectKind::OrderedHashtable)
+            {
+                return crate::eval::member(&value, name).ok();
+            }
             match (value, name.to_ascii_lowercase().as_str()) {
                 (Value::Array(items), "count" | "length") => {
                     Some(Value::Int(items.len().try_into().ok()?))
@@ -5034,6 +5288,11 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
         Expr::Index(value, index) => {
             let value = constant_expr(value, constants)?;
             let index = constant_expr(index, constants)?;
+            if let (Value::Object(object), Value::String(key)) = (&value, &index) {
+                if object.kind == ObjectKind::OrderedHashtable {
+                    return Some(object.fields.get(key).cloned().unwrap_or(Value::Null));
+                }
+            }
             if let Value::Record(_) = value {
                 return Some(
                     value

@@ -17,12 +17,29 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
+    BigInt(String),
+    DateTime(NativeDateTime),
     String(String),
     Array(Vec<Value>),
     Record(BTreeMap<String, Value>),
     Object(NativeObject),
     ErrorRecord(NativeErrorRecord),
     Block(Script),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeDateTime {
+    pub wall: chrono::NaiveDateTime,
+    pub kind: DateTimeKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DateTimeKind {
+    Unspecified,
+    Utc,
+    Local(i32),
+    Offset(i32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +71,7 @@ pub enum ObjectKind {
     Measure,
     Match,
     RegexCaptures,
+    OrderedHashtable,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +79,7 @@ pub struct NativeObject {
     pub kind: ObjectKind,
     pub fields: BTreeMap<String, Value>,
     pub display: Option<ObjectDisplay>,
+    pub psobject_wrapped: bool,
 }
 
 impl NativeObject {
@@ -69,6 +88,7 @@ impl NativeObject {
             kind,
             fields,
             display: None,
+            psobject_wrapped: false,
         }
     }
 
@@ -126,6 +146,9 @@ impl Value {
             Self::NoOutput | Self::Null => Ok(String::new()),
             Self::Bool(value) => Ok(if *value { "True" } else { "False" }.into()),
             Self::Int(value) => Ok(value.to_string()),
+            Self::Float(value) => Ok(crate::intrinsics::json::float_text(*value, false)),
+            Self::BigInt(value) => Ok(value.clone()),
+            Self::DateTime(value) => Ok(value.wall.format("%m/%d/%Y %H:%M:%S").to_string()),
             Self::String(value) => Ok(value.clone()),
             Self::ErrorRecord(error) => Ok(error.message.clone()),
             Self::Array(values) => values
@@ -147,9 +170,59 @@ impl Value {
         };
         fields
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .find(|(key, _)| key.as_str() == name)
+            .or_else(|| fields.iter().find(|(key, _)| property_name_eq(key, name)))
             .map(|(_, value)| value)
     }
+}
+
+/// PowerShell's adapted property lookup uses ordinal, rather than linguistic,
+/// case folding. In particular, expanding Unicode uppercase mappings are not
+/// equivalent to a single character.
+pub(crate) fn property_name_eq(left: &str, right: &str) -> bool {
+    let mut right = right.chars();
+    left.chars().all(|left| {
+        let Some(right) = right.next() else {
+            return false;
+        };
+        if left == right {
+            return true;
+        }
+        if left.is_ascii() != right.is_ascii() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CompareStringOrdinal(
+                    left: *const u16,
+                    left_len: i32,
+                    right: *const u16,
+                    right_len: i32,
+                    ignore_case: i32,
+                ) -> i32;
+            }
+            let (mut l, mut r) = ([0; 2], [0; 2]);
+            let l = left.encode_utf16(&mut l);
+            let r = right.encode_utf16(&mut r);
+            // SAFETY: both UTF-16 slices are initialized and contain at most two units.
+            (unsafe {
+                CompareStringOrdinal(l.as_ptr(), l.len() as i32, r.as_ptr(), r.len() as i32, 1)
+            }) == 2
+        }
+        #[cfg(not(windows))]
+        {
+            let mut l = left.to_uppercase();
+            let mut r = right.to_uppercase();
+            let (first_l, first_r) = (l.next(), r.next());
+            if l.next().is_none() && r.next().is_none() {
+                first_l == first_r
+            } else {
+                left.to_lowercase().eq(right.to_lowercase())
+            }
+        }
+    }) && right.next().is_none()
 }
 
 #[derive(Clone, Debug, PartialEq)]
