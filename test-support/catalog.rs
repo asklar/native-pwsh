@@ -80,6 +80,14 @@ macro_rules! cli {
 
 pub fn cases() -> &'static [Case] {
     &[
+        native!("pipe-newline-continuation", "language:pipeline-grammar", "'once' >> 'trace.txt'; 'first','second' |\n Select-Object -First 1"),
+        native!("pipe-comment-continuation", "language:pipeline-grammar", "'once' >> 'trace.txt'; 'first','second' | # continued\r\n # another comment\r\n Select-Object -First 1"),
+        fallback!("pipe-empty-end", "language:pipeline-grammar", "'once' >> 'trace.txt'; Write-Output 'ready' |"),
+        fallback!("pipe-empty-end-comment", "language:pipeline-grammar", "'once' >> 'trace.txt'; Write-Output 'ready' | # incomplete"),
+        fallback!("pipe-empty-semicolon", "language:pipeline-grammar", "'once' >> 'trace.txt'; Write-Output 'ready' |; Select-Object -First 1"),
+        fallback!("pipe-empty-comment-semicolon", "language:pipeline-grammar", "'once' >> 'trace.txt'; Write-Output 'ready' | # incomplete\n; Select-Object -First 1"),
+        fallback!("pipe-empty-dead-branch", "language:pipeline-grammar", "'once' >> 'trace.txt'; if ($false) { Write-Output 'ready' |; Select-Object -First 1 }; 'after'"),
+        fallback!("pipe-explicit-write-output", "language:pipeline-grammar", "'once' >> 'trace.txt'; 'ready' |\n Write-Output 'after'"),
         native!("integration-json-types", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o -is [pscustomobject]; $o -is [hashtable]; $o -isnot [pscustomobject]; $null -is [pscustomobject]"),
         native!("integration-json-regex-captures", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o.Name -cmatch '^(?<Service>a)(pi)$'; $Matches['Service']; $Matches[1]"),
         native!("integration-json-where-regex", "integration:parity", "ConvertFrom-Json -InputObject '[{\"Name\":\"api\"},{\"Name\":\"web\"}]' | Where-Object Name -Match '^a' | Select-Object -ExpandProperty Name"),

@@ -44,6 +44,7 @@ struct Token {
     start: usize,
     end: usize,
     bare_dot: bool,
+    semicolon: bool,
 }
 
 fn unsupported(reason: &str, offset: usize) -> Unsupported {
@@ -487,6 +488,7 @@ impl<'a> Lexer<'a> {
                 start,
                 end: self.offset,
                 bare_dot,
+                semicolon: self.source.as_bytes().get(start) == Some(&b';'),
             });
         }
         tokens.push(Token {
@@ -494,6 +496,7 @@ impl<'a> Lexer<'a> {
             start: self.offset,
             end: self.offset,
             bare_dot: false,
+            semicolon: false,
         });
         Ok(tokens)
     }
@@ -703,6 +706,11 @@ impl Parser {
     fn separators(&mut self) {
         while self.eat(&TokenKind::Separator) {}
     }
+    fn newlines(&mut self) {
+        while self.kind() == &TokenKind::Separator && !self.tokens[self.cursor].semicolon {
+            self.next();
+        }
+    }
     fn keyword(&self, name: &str) -> bool {
         matches!(self.kind(), TokenKind::Word(word) if word.eq_ignore_ascii_case(name))
     }
@@ -861,7 +869,7 @@ impl Parser {
                 if !redirections.is_empty() {
                     return Err(self.error("per-stage redirection is not implemented"));
                 }
-                self.separators();
+                self.newlines();
                 stages.push(self.stage(false)?);
             } else if let TokenKind::Redirect(stream, append, merge) = self.kind().clone() {
                 self.next();
@@ -2741,6 +2749,14 @@ impl Validator<'_> {
         };
         let args = bind(command, spec)?;
         validate_binding(&name, &args)?;
+        if name == "write-output"
+            && piped
+            && (!args.positional.is_empty() || args.named.contains_key("inputobject"))
+        {
+            return Err(Unsupported::new(
+                "Write-Output with both pipeline input and explicit InputObject requires pwsh binding diagnostics",
+            ));
+        }
         if name == "sort-object" || (name == "measure-object" && args.literal_flag("sum")) {
             return Err(Unsupported::new(
                 "sorting and sums require a future statically proven input-domain plan",
