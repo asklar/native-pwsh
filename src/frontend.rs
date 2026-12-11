@@ -405,7 +405,13 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Not
                 }
-                '.' if !self.starts(".\\") && !self.starts("./") => {
+                '.' if !self.starts(".\\")
+                    && !self.starts("./")
+                    && !self.source[self.offset + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_digit()) =>
+                {
                     self.bump();
                     TokenKind::Dot
                 }
@@ -424,7 +430,12 @@ impl<'a> Lexer<'a> {
                 _ => {
                     let mut word = String::new();
                     while let Some(ch) = self.peek() {
-                        if ch.is_whitespace() || "(){}[],;|&=+!\"'$<>@".contains(ch) {
+                        if ch.is_whitespace()
+                            || "(){}[],;|&=+!\"'$<>@".contains(ch)
+                                && !(ch == '+'
+                                    && word.ends_with(['e', 'E'])
+                                    && word.starts_with(|ch: char| ch.is_ascii_digit()))
+                        {
                             break;
                         }
                         if ch == '`' {
@@ -542,6 +553,21 @@ fn valid_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn numeric_literal(text: &str) -> Option<Value> {
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(Value::Int(value));
+    }
+    if !text.contains(['.', 'e', 'E'])
+        || !text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
+    {
+        return None;
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(Value::Float)
 }
 
 fn predicate_parameter(operator: BinaryOp) -> Option<&'static str> {
@@ -1095,7 +1121,9 @@ impl Parser {
             return self.command(name);
         }
         if let TokenKind::Word(name) = self.kind().clone() {
-            if !name.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
+            if !name.bytes().next().is_some_and(|c| c.is_ascii_digit())
+                && numeric_literal(&name).is_none()
+            {
                 if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "function"
@@ -1295,8 +1323,8 @@ impl Parser {
         }
         if let TokenKind::Word(word) = self.kind().clone() {
             self.next();
-            if let Ok(number) = word.parse::<i64>() {
-                return Ok(Expr::Literal(Value::Int(number)));
+            if let Some(number) = numeric_literal(&word) {
+                return Ok(Expr::Literal(number));
             }
             if word.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 return Err(self.error("unsupported numeric argument"));
@@ -1395,10 +1423,9 @@ impl Parser {
         match self.next() {
             TokenKind::Value(expr) => Ok(expr),
             TokenKind::Variable(variable) => Ok(Expr::Variable(variable)),
-            TokenKind::Word(word) => word
-                .parse::<i64>()
-                .map(|n| Expr::Literal(Value::Int(n)))
-                .map_err(|_| self.error("expected an expression")),
+            TokenKind::Word(word) => numeric_literal(&word)
+                .map(Expr::Literal)
+                .ok_or_else(|| self.error("expected an expression")),
             TokenKind::Open => {
                 self.separators();
                 let mut pipeline = self.pipeline()?;
@@ -1474,6 +1501,7 @@ enum Shape {
     Scalar,
     Text,
     Integer,
+    Float,
     Boolean,
     FlatRecord,
     ProfileRecord,
@@ -1538,7 +1566,7 @@ fn text_shape(shape: Shape) -> bool {
 fn scalar_shape(shape: Shape) -> bool {
     matches!(
         shape,
-        Shape::Scalar | Shape::Text | Shape::Integer | Shape::Boolean
+        Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean
     )
 }
 
@@ -2871,6 +2899,13 @@ impl Validator<'_> {
                     }
                     let left = constant_expr(left, &self.constants)
                         .or_else(|| self.integer_expr(left).then_some(Value::Int(0)))
+                        .or_else(|| match left_shape {
+                            Shape::Float => Some(Value::Float(0.0)),
+                            Shape::Integer => Some(Value::Int(0)),
+                            Shape::Text => Some(Value::String(String::new())),
+                            Shape::Boolean => Some(Value::Bool(false)),
+                            _ => None,
+                        })
                         .ok_or_else(|| Unsupported::new("type input must be statically proven"))?;
                     let right = constant_expr(right, &self.constants).ok_or_else(|| {
                         Unsupported::new("type name must be statically recognized")
@@ -3605,14 +3640,16 @@ impl Validator<'_> {
             let runtime_input = if piped {
                 proven_input.is_none()
                     && match name.as_str() {
-                        "convertfrom-json" => input == Shape::Scalar,
-                        _ => matches!(input, Shape::JsonData | Shape::Scalar),
+                        "convertfrom-json" => matches!(input, Shape::Scalar | Shape::Text),
+                        _ => matches!(input, Shape::JsonData | Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean),
                     }
             } else if let Some(source) = source {
                 constant_expr(source, &self.constants).is_none()
                     && match name.as_str() {
-                        "convertfrom-json" => self.expr(source)? == Shape::Scalar,
-                        _ => matches!(self.expr(source)?, Shape::JsonData | Shape::Scalar),
+                        "convertfrom-json" => {
+                            matches!(self.expr(source)?, Shape::Scalar | Shape::Text)
+                        }
+                        _ => matches!(self.expr(source)?, Shape::JsonData | Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean),
                     }
             } else {
                 false
@@ -3783,9 +3820,16 @@ impl Validator<'_> {
         match name.as_str() {
             "sort-object" | "measure-object"
                 if name == "sort-object"
-                    || ["sum", "minimum", "maximum", "average"]
-                        .iter()
-                        .any(|key| args.literal_flag(key)) =>
+                    || [
+                        "sum",
+                        "minimum",
+                        "maximum",
+                        "average",
+                        "standarddeviation",
+                        "allstats",
+                    ]
+                    .iter()
+                    .any(|key| args.literal_flag(key)) =>
             {
                 if proven_input.is_none() && piped {
                     validate_runtime_transform(command, input, self.context, &self.constants)?;
@@ -4023,6 +4067,7 @@ impl Validator<'_> {
 fn value_shape(value: &Value) -> Shape {
     match value {
         Value::DateTime(_) => Shape::JsonData,
+        Value::Float(_) => Shape::Float,
         Value::ErrorRecord(_) => Shape::ErrorRecord,
         Value::Object(object)
             if matches!(object.display, Some(ObjectDisplay::Json { .. }))
@@ -4117,7 +4162,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
         Shape::PathRecord => matches!(name.as_str(), "path" | "providerpath"),
         Shape::MeasureRecord => matches!(
             name.as_str(),
-            "count" | "sum" | "average" | "maximum" | "minimum"
+            "count" | "sum" | "average" | "maximum" | "minimum" | "standarddeviation"
         ),
         Shape::MatchRecord => matches!(name.as_str(), "line" | "linenumber" | "path"),
         _ => false,
@@ -4517,8 +4562,8 @@ fn validate_runtime_transform(
                 crate::intrinsics::filesystem::ordering_keys(&[], context)
                     .map_err(|error| Unsupported::new(error.message))?;
             }
-            ("sort-object", Some(Shape::Integer | Shape::Boolean)) => {}
-            ("measure-object", Some(Shape::Integer | Shape::Boolean)) => {}
+            ("sort-object", Some(Shape::Integer | Shape::Float | Shape::Boolean)) => {}
+            ("measure-object", Some(Shape::Integer | Shape::Float | Shape::Boolean)) => {}
             _ => return Err(Unsupported::new("runtime transform requires closed homogeneous scalar fields; coercion needs a value proof")),
         }
     }
@@ -4534,6 +4579,9 @@ fn runtime_property(input: Shape, name: &str) -> Option<Shape> {
         (Shape::FileRecord | Shape::ProfileRecord | Shape::Text, "length")
         | (Shape::MeasureRecord, "count")
         | (Shape::MatchRecord, "linenumber") => Some(Shape::Integer),
+        (Shape::MeasureRecord, "sum" | "average" | "minimum" | "maximum" | "standarddeviation") => {
+            Some(Shape::Float)
+        }
         (Shape::FileRecord | Shape::ProfileRecord, "psiscontainer") => Some(Shape::Boolean),
         (Shape::SelectedStrings(mask), _) if mask & selected_field(&name) != 0 => Some(Shape::Text),
         _ => None,
@@ -4550,6 +4598,7 @@ fn runtime_calculation(
             return match value {
                 Value::String(_) => Some(Shape::Text),
                 Value::Int(_) => Some(Shape::Integer),
+                Value::Float(_) => Some(Shape::Float),
                 Value::Bool(_) => Some(Shape::Boolean),
                 Value::Null | Value::NoOutput => Some(Shape::Scalar),
                 _ => None,
@@ -4573,6 +4622,8 @@ fn runtime_calculation(
                     kind(right, input, constants)?,
                 ) {
                     (Shape::Integer, Shape::Integer) => Some(Shape::Integer),
+                    (Shape::Integer | Shape::Float, Shape::Float)
+                    | (Shape::Float, Shape::Integer) => Some(Shape::Float),
                     (Shape::Text, right) if *op == BinaryOp::Add && scalar_shape(right) => {
                         Some(Shape::Text)
                     }
@@ -5483,6 +5534,7 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             .map(Value::Record),
         Expr::Unary(UnaryOp::Negate, value) => match constant_expr(value, constants)? {
             Value::Int(value) => value.checked_neg().map(Value::Int),
+            Value::Float(value) if value.is_finite() => Some(Value::Float(-value)),
             _ => None,
         },
         Expr::Binary(left, op @ (BinaryOp::Add | BinaryOp::Subtract), right) => {
@@ -5618,6 +5670,10 @@ fn constant_arithmetic(left: Value, op: BinaryOp, right: Value) -> Option<Value>
     let left_cost = proof_value_cost(&left, MAX_PROOF_VALUE, 0)?;
     proof_value_cost(&right, MAX_PROOF_VALUE.checked_sub(left_cost)?, 0)?;
     match (left, right) {
+        (left @ Value::Float(_), right @ (Value::Int(_) | Value::Float(_)))
+        | (left @ Value::Int(_), right @ Value::Float(_)) => {
+            crate::eval::arithmetic(left, op, right).ok()
+        }
         (Value::Int(left), Value::Int(right)) => if op == BinaryOp::Add {
             left.checked_add(right)
         } else {
@@ -6607,7 +6663,7 @@ mod tests {
             "'café' -eq 'cafe'",
             "$env:UNKNOWN_STRING -gt 'x'",
             "1,'two' | Sort-Object",
-            "1,2 | Measure-Object -Average",
+            "1,'bad' | Measure-Object -Sum",
             "1,2 | ForEach-Object { Write-Output $_; 'effect' >> 'trace.txt' } | Select-Object -First 1",
             "$x=0; 1,2 | ForEach-Object { $x+=1 }; $x",
             "Get-Content 'not-read' | Measure-Object -Sum",

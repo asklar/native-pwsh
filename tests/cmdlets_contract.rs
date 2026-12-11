@@ -12,8 +12,8 @@ use std::process::Command;
 fn unsupported_cmdlet_domains_reject_the_whole_source_before_effects() {
     for tail in [
         "1,'two' | Sort-Object",
-        "1,2 | Measure-Object -Average",
-        "2147483647,1 | Measure-Object -Sum",
+        "1,'bad' | Measure-Object -Sum",
+        "ConvertFrom-Json '[1e308,1e308]' | Measure-Object -Sum",
         "'a' | Select-String '(?=a)'",
         "if ($false) { 'a' | Select-String '(?=a)' }",
         "1 | Select-Object @{n='X';e={ 'effect' >> 'calculation.txt'; $_ }}",
@@ -121,6 +121,30 @@ fn runtime_sources_do_not_need_content_snapshots_and_faults_never_replay() {
         std::fs::read(fixture.path().join("trace.txt")).unwrap(),
         b"once\r\n"
     );
+}
+
+#[test]
+fn runtime_statistic_overflow_fails_natively_without_replay() {
+    let fixture = support::FreshWorkingDirectory::new().unwrap();
+    std::fs::write(fixture.path().join("input.txt"), b"first\r\nsecond\r\n").unwrap();
+    let source = "'once' >> 'trace.txt'; Get-Content 'input.txt' | ForEach-Object {1e308} | Measure-Object -Sum; 'unreachable' >> 'suffix.txt'";
+    let actual = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+        .current_dir(fixture.path())
+        .env("TEMP", fixture.path())
+        .env("TMP", fixture.path())
+        .args(["--mode", "auto", "-nop", "-noni", "-Command", source])
+        .output()
+        .unwrap();
+    assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+    assert!(
+        String::from_utf8_lossy(&actual.stderr).contains("finite Double sum limit"),
+        "{actual:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+        b"once\r\n"
+    );
+    assert!(!fixture.path().join("suffix.txt").exists());
 }
 
 #[test]

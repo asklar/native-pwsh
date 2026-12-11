@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 554, "native": 486, "fallback": 68 },
+  "counts": { "total": 574, "native": 505, "fallback": 69 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -195,7 +195,7 @@
       { "command": "ForEach-Object", "referenceParameterSets": 3, "missing": ["ArgumentList", "AsJob", "Begin", "End", "InputObject", "MemberName", "Parallel", "RemainingScripts", "ThrottleLimit", "TimeoutSeconds", "UseNewRunspace"], "restriction": "Qualified Process blocks only; no member invocation, parallelism, or runspace semantics." },
       { "command": "Select-Object", "referenceParameterSets": 4, "missing": ["CaseInsensitive", "ExcludeProperty", "Index", "Last", "Skip", "SkipIndex", "SkipLast", "Unique", "Wait"], "restriction": "Qualified Property/ExpandProperty/First, literal pure calculated projections and standalone bounded InputObject; effectful early-stop inputs remain gated." },
       { "command": "Sort-Object", "referenceParameterSets": 3, "missing": ["Bottom", "CaseSensitive", "Culture", "Top"], "restriction": "Homogeneous primitive keys per column; scalar/property/multiple-property Stable, Descending and Unique ordering use pinned en-US ICU string keys. Runtime typed text/integer/bool and filesystem/property streams do not require content snapshots. Observable property ties require Stable or Unique. Scalar standalone InputObject is qualified; unorderable array keys delegate." },
-      { "command": "Measure-Object", "referenceParameterSets": 2, "missing": ["AllStats", "Character", "IgnoreWhiteSpace", "Line", "StandardDeviation", "Word"], "restriction": "Count plus Sum/Minimum/Maximum and integral Average over bounded primitive integral/decimal-text/bool values with Int32-bounded inputs and running sums. Runtime typed integer/bool fields need no content snapshots; string numeric coercion still needs a value proof. Standalone bounded InputObject preserves singleton array semantics. Fractional/large statistics remain guarded at runtime for typed inputs and delegate upfront for known unsupported constants." },
+      { "command": "Measure-Object", "referenceParameterSets": 2, "missing": ["Character", "IgnoreWhiteSpace", "Line", "Word"], "restriction": "Finite Double Sum/Average/Minimum/Maximum/StandardDeviation/AllStats, including fractional literals/JSON/numeric-text values. Runtime closed numeric fields need no content snapshots; value-sensitive string coercions retain upfront proofs. Count remains integral. Nonfinite/overflow domains and rich-object extrema are excluded." },
       { "command": "Write-Output", "referenceParameterSets": 1, "missing": [], "restriction": "InputObject/NoEnumerate names present does not imply arbitrary object conversion or every pipeline/cardinality form is admitted/tested." },
       { "command": "Write-Error", "referenceParameterSets": 3, "missing": ["Category", "CategoryActivity", "CategoryReason", "CategoryTargetName", "CategoryTargetType", "ErrorId", "ErrorRecord", "Exception", "RecommendedAction", "TargetObject"], "restriction": "Message plus qualified ErrorAction/errors/status/redirection, not exception/error-record construction or all three sets." },
       { "command": "Out-File", "referenceParameterSets": 2, "missing": ["Force", "NoClobber", "Width"], "restriction": "Qualified content/formatting/append/encoding forms; not width/overwrite policy parity." },
@@ -209,6 +209,7 @@
     ]
   },
   "features": [
+    { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {
       "feature": "language:v1",
       "nativeCases": ["language-function-parameters", "language-function-default-scope", "language-function-dynamic-scope", "language-function-return-stream", "language-function-return-cardinality", "language-function-composition", "language-function-nested-argument", "language-function-filesystem", "language-for-continue", "language-while-composition", "language-do-while", "language-do-until", "language-loop-zero-and-once", "language-nested-loop-boundaries", "language-foreach-local-control", "language-function-loop-return", "language-loop-output-capture", "language-loop-effects-order", "language-integer-branch-proof", "language-function-unused", "language-function-status-binding", "language-function-callback", "language-function-exit-boundary", "language-foreach-runtime-content", "language-foreach-runtime-files", "language-runtime-array-index", "language-empty-loop-capture"],
@@ -275,7 +276,7 @@
       "nativeCases": ["like-star", "like-question", "like-range-and-set", "like-backtick-escapes", "like-case-default", "like-case-insensitive", "like-case-sensitive", "like-null-and-empty", "like-string-collection", "like-collection-case-sensitive", "like-empty-collection"],
       "fallbackCases": ["fallback-like-invalid-bracket", "fallback-like-invalid-range"]
     },
-    { "feature": "Measure-Object", "nativeCases": ["measure-object-count", "measure-object-projection", "measure-sum-known-limitation", "v1-measure-options", "v1-measure-coercion", "v1-measure-bools", "v1-measure-null-property", "v1-measure-empty", "v1-measure-content", "v1-measure-files", "v1-measure-inputobject", "v1-measure-array-inputobject", "v1-runtime-measure-wrapper", "v1-runtime-measure-callback"], "fallbackCases": ["v1-measure-fractional-fallback", "v1-explicit-pipeline-fallback"] },
+    { "feature": "Measure-Object", "nativeCases": ["measure-object-count", "measure-object-projection", "measure-sum-known-limitation", "v1-measure-options", "v1-measure-coercion", "v1-measure-bools", "v1-measure-null-property", "v1-measure-empty", "v1-measure-content", "v1-measure-files", "v1-measure-inputobject", "v1-measure-array-inputobject", "v1-runtime-measure-wrapper", "v1-runtime-measure-callback", "v1-measure-fractional-fallback"], "fallbackCases": ["v1-explicit-pipeline-fallback"] },
     { "feature": "Move-Item", "nativeCases": ["move-item"], "fallbackCases": [] },
     { "feature": "New-Item", "nativeCases": ["new-item-file", "new-item-directory"], "fallbackCases": [] },
     { "feature": "Out-File", "nativeCases": ["out-file", "out-file-append"], "fallbackCases": [] },
@@ -308,6 +309,7 @@
     }
   ],
   "unsupportedGaps": [
+    { "feature": "finite numeric statistic domains", "reason": "Finite primitive Double statistics use shared PowerShell G15 display versus JSON roundtrip formatting. Known invalid numeric strings and nonfinite/overflow inputs delegate before effects; overflow or changed-source runtime faults remain native and never replay. Arbitrary CLR conversion and rich-object extrema are not claimed.", "specification": ["src\\eval.rs", "src\\frontend.rs", "src\\intrinsics\\json.rs", "tests\\cmdlets_contract.rs"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {
       "feature": "effectful early-stop and end-to-end streaming",
       "reason": "Effectful interruption inside a callback is not implemented: ForEach { $_; 'unreachable' >> 'trace.txt' } must stop before that append when downstream First accepts $_. Native callbacks still collect one body's output before delivery, so eagerly executing the append would be incorrect. Both explicit gap cases verify oracle trace bytes contain only the whole-source prefix once. Get-Content line mode now pulls on demand; Raw/other sources, each callback and selected-object formatting remain bounded batch boundaries. Unsupported/dynamic tail bindings retain that path rather than retrying execution.",
@@ -346,9 +348,9 @@
     },
     {
       "feature": "Measure-Object",
-      "reason": "Sum/Minimum/Maximum and integral Average are qualified over primitive numeric inputs, integral decimal text and bools; inputs and running sums stay within Int32 to preserve exact Double display and avoid unsupported numeric type-provenance claims. Fractional/large/floating-point domains, text statistics, and explicit InputObject combined with pipeline input remain gaps.",
+      "reason": "Finite Double Sum/Average/Minimum/Maximum/StandardDeviation/AllStats include fractional and large numeric values, with nullable extrema and zero-input behavior. Text statistics, rich-object extrema, unsupported conversion domains and explicit InputObject combined with pipeline input remain gaps.",
       "specification": ["src\\frontend.rs"],
-      "fallbackCases": ["v1-measure-fractional-fallback", "v1-explicit-pipeline-fallback"]
+      "fallbackCases": ["v1-explicit-pipeline-fallback"]
     },
     {
       "feature": "numeric pipeline callbacks",

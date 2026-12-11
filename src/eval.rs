@@ -6,7 +6,7 @@
 //! delivering one object's bounded output before requesting the next object.
 //! Top-level statements flush before the next starts.
 //! Resource budgets count cumulative work, including intermediate object copies.
-//! Numeric aggregation is exact-integer-only; object display is delegated to the
+//! Numeric aggregation uses bounded finite Double statistics; display is delegated to the
 //! per-invocation formatter without changing internal pipeline values.
 
 use crate::model::*;
@@ -89,6 +89,8 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("minimum", Switch),
                     ("maximum", Switch),
                     ("average", Switch),
+                    ("standarddeviation", Switch),
+                    ("allstats", Switch),
                     ("inputobject", Value),
                 ],
                 1,
@@ -980,6 +982,13 @@ impl Evaluator<'_> {
                 let value = self.expression(expression)?;
                 match operator {
                     UnaryOp::Not => Ok(Value::Bool(!truth(&value))),
+                    UnaryOp::Negate if matches!(value, Value::Float(number) if number.is_finite()) =>
+                    {
+                        let Value::Float(number) = value else {
+                            unreachable!()
+                        };
+                        Ok(Value::Float(-number))
+                    }
                     UnaryOp::Negate => integer(&value)?
                         .checked_neg()
                         .map(Value::Int)
@@ -1754,9 +1763,11 @@ impl Evaluator<'_> {
                     return Err(EngineError::new("only one measure property is supported"));
                 }
                 let mut count = 0i64;
-                let mut sum = 0i64;
+                let mut sum = 0.0;
                 let mut minimum = None;
                 let mut maximum = None;
+                let mut variance = 0.0;
+                let requested = |name| args.flag(name) || args.flag("allstats");
                 for item in input {
                     self.step()?;
                     let value = if let Some(property) = properties.first() {
@@ -1773,42 +1784,53 @@ impl Evaluator<'_> {
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| EngineError::new("count overflow"))?;
-                    if args.flag("sum")
-                        || args.flag("minimum")
-                        || args.flag("maximum")
-                        || args.flag("average")
+                    if ["sum", "minimum", "maximum", "average", "standarddeviation"]
+                        .iter()
+                        .any(|name| requested(name))
                     {
-                        if matches!(value, Value::Null | Value::NoOutput) {
-                            continue;
-                        }
-                        // Keep this profile integer-only rather than silently round a Double.
-                        let number = match &value {
-                            Value::Int(number) => *number,
-                            Value::Bool(value) => i64::from(*value),
-                            Value::String(text) => integral_text(text)?.ok_or_else(|| {
-                                EngineError::new("measure input requires integral decimal text")
-                            })?,
-                            _ => {
+                        let number = measure_number(&value)?;
+                        let previous = sum;
+                        if requested("sum")
+                            || requested("average")
+                            || requested("standarddeviation")
+                        {
+                            sum += number;
+                            if !sum.is_finite() {
                                 return Err(EngineError::new(
-                                    "measure input requires primitive integral numbers",
-                                ))
+                                    "measure finite Double sum limit exceeded",
+                                ));
                             }
-                        };
-                        if i32::try_from(number).is_err() {
-                            return Err(EngineError::new(
-                                "measure input exceeds the qualified Int32-exact Double domain",
-                            ));
                         }
-                        sum = sum
-                            .checked_add(number)
-                            .ok_or_else(|| EngineError::new("sum overflow"))?;
-                        if i32::try_from(sum).is_err() {
-                            return Err(EngineError::new(
-                                "measure sum exceeds the qualified Int32-exact Double domain",
-                            ));
+                        if requested("standarddeviation") && count > 1 {
+                            let count = count as f64;
+                            let delta = number - previous / (count - 1.0);
+                            variance *= (count - 2.0) / (count - 1.0);
+                            variance += delta * delta / count;
+                            if !variance.is_finite() {
+                                return Err(EngineError::new(
+                                    "measure finite Double variance limit exceeded",
+                                ));
+                            }
                         }
-                        minimum = Some(minimum.map_or(number, |old: i64| old.min(number)));
-                        maximum = Some(maximum.map_or(number, |old: i64| old.max(number)));
+                        if matches!(value, Value::Null | Value::NoOutput) {
+                            minimum = minimum.filter(|old| *old <= 0.0);
+                            maximum = maximum.filter(|old| *old >= 0.0);
+                        } else {
+                            minimum = Some(minimum.map_or(number, |old: f64| {
+                                if number < old {
+                                    number
+                                } else {
+                                    old
+                                }
+                            }));
+                            maximum = Some(maximum.map_or(number, |old: f64| {
+                                if number > old {
+                                    number
+                                } else {
+                                    old
+                                }
+                            }));
+                        }
                     }
                 }
                 if !properties.is_empty() && count == 0 {
@@ -1821,21 +1843,16 @@ impl Evaluator<'_> {
                 }
                 fields.insert(
                     "Sum".into(),
-                    if args.flag("sum") {
-                        Value::Int(sum)
+                    if requested("sum") {
+                        Value::Float(sum)
                     } else {
                         Value::Null
                     },
                 );
-                if args.flag("average") && count != 0 && sum % count != 0 {
-                    return Err(EngineError::new(
-                        "fractional averages require a floating-point value model",
-                    ));
-                }
                 fields.insert(
                     "Average".into(),
-                    if args.flag("average") && count != 0 {
-                        Value::Int(sum / count)
+                    if requested("average") && count != 0 {
+                        Value::Float(sum / count as f64)
                     } else {
                         Value::Null
                     },
@@ -1843,18 +1860,25 @@ impl Evaluator<'_> {
                 fields.insert(
                     "Maximum".into(),
                     maximum
-                        .filter(|_| args.flag("maximum"))
-                        .map(Value::Int)
+                        .filter(|_| requested("maximum"))
+                        .map(Value::Float)
                         .unwrap_or(Value::Null),
                 );
                 fields.insert(
                     "Minimum".into(),
                     minimum
-                        .filter(|_| args.flag("minimum"))
-                        .map(Value::Int)
+                        .filter(|_| requested("minimum"))
+                        .map(Value::Float)
                         .unwrap_or(Value::Null),
                 );
-                fields.insert("StandardDeviation".into(), Value::Null);
+                fields.insert(
+                    "StandardDeviation".into(),
+                    if requested("standarddeviation") {
+                        Value::Float(variance.sqrt())
+                    } else {
+                        Value::Null
+                    },
+                );
                 fields.insert(
                     "Property".into(),
                     properties
@@ -2146,6 +2170,63 @@ fn integral_text(text: &str) -> Result<Option<i64>, EngineError> {
         ));
     }
     Ok(None)
+}
+
+fn measure_number(value: &Value) -> Result<f64, EngineError> {
+    let number = match value {
+        Value::Null | Value::NoOutput => 0.0,
+        Value::Int(value) => *value as f64,
+        Value::Float(value) => *value,
+        Value::Bool(value) => f64::from(u8::from(*value)),
+        Value::String(value) => {
+            let text = value.trim_matches(|ch: char| ch.is_ascii_whitespace());
+            if text.is_empty() {
+                return Ok(0.0);
+            }
+            if text.len() > 1024 || !text.is_ascii() {
+                return Err(EngineError::new(
+                    "measure numeric text requires the bounded ASCII conversion domain",
+                ));
+            }
+            let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if let Some(hex) = unsigned
+                .strip_prefix("0x")
+                .or_else(|| unsigned.strip_prefix("0X"))
+            {
+                let integer = i64::from_str_radix(hex, 16).map_err(|_| {
+                    EngineError::new(
+                        "measure hexadecimal text is outside the qualified Int64 range",
+                    )
+                })?;
+                let value = integer as f64;
+                return Ok(if text.starts_with('-') { -value } else { value });
+            }
+            if !text.bytes().all(|byte| b"0123456789+-.eE,".contains(&byte))
+                || !unsigned
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+            {
+                return Err(EngineError::new("measure requires finite numeric input"));
+            }
+            if let Some(index) = text.find(',') {
+                let integer = text.split(['.', 'e', 'E']).next().unwrap_or(text);
+                if index >= integer.len() || integer.split(',').any(str::is_empty) {
+                    return Err(EngineError::new(
+                        "measure numeric grouping is outside the qualified domain",
+                    ));
+                }
+            }
+            text.replace(',', "")
+                .parse::<f64>()
+                .map_err(|_| EngineError::new("measure requires finite numeric input"))?
+        }
+        _ => return Err(EngineError::new("measure requires primitive numeric input")),
+    };
+    if !number.is_finite() {
+        return Err(EngineError::new("measure requires finite numeric input"));
+    }
+    Ok(number)
 }
 
 fn primitive_text(value: &Value) -> Result<Cow<'_, str>, EngineError> {
@@ -2675,8 +2756,26 @@ fn integer(value: &Value) -> Result<i64, EngineError> {
     }
 }
 
-fn arithmetic(left: Value, operator: BinaryOp, right: Value) -> Result<Value, EngineError> {
+pub(crate) fn arithmetic(
+    left: Value,
+    operator: BinaryOp,
+    right: Value,
+) -> Result<Value, EngineError> {
     match (left, right) {
+        (left @ Value::Float(_), right @ (Value::Int(_) | Value::Float(_)))
+        | (left @ Value::Int(_), right @ Value::Float(_)) => {
+            let left = measure_number(&left)?;
+            let right = measure_number(&right)?;
+            let value = if operator == BinaryOp::Add {
+                left + right
+            } else {
+                left - right
+            };
+            if !value.is_finite() {
+                return Err(EngineError::new("finite Double arithmetic limit exceeded"));
+            }
+            Ok(Value::Float(value))
+        }
         (Value::Int(left), Value::Int(right)) => {
             let value = if operator == BinaryOp::Add {
                 left.checked_add(right)
@@ -2807,6 +2906,7 @@ fn ordered_values(
     enum Key {
         Null,
         Integer(i64),
+        Float(u64),
         Boolean(bool),
         Text(Vec<u8>),
     }
@@ -2837,13 +2937,23 @@ fn ordered_values(
                 None => Ok((*row).clone()),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let floating = values.iter().any(|value| matches!(value, Value::Float(_)));
+        let float_key = |value: f64| {
+            let bits = if value == 0.0 { 0.0 } else { value }.to_bits();
+            Key::Float(if bits >> 63 == 0 {
+                bits ^ (1u64 << 63)
+            } else {
+                !bits
+            })
+        };
         let mut kind = None;
         let mut texts = Vec::new();
         for value in &values {
             context.check_cancelled()?;
             let next = match value {
                 Value::Null | Value::NoOutput => continue,
-                Value::Int(_) => 0,
+                Value::Int(number) if !floating || number.unsigned_abs() <= 1u64 << 53 => 0,
+                Value::Float(number) if number.is_finite() => 0,
                 Value::Bool(_) => 1,
                 Value::String(text) => {
                     texts.push(text.clone());
@@ -2871,7 +2981,9 @@ fn ordered_values(
         for (row, value) in values.into_iter().enumerate() {
             keys[row].push(match value {
                 Value::Null | Value::NoOutput => Key::Null,
+                Value::Int(value) if floating => float_key(value as f64),
                 Value::Int(value) => Key::Integer(value),
+                Value::Float(value) => float_key(value),
                 Value::Bool(value) => Key::Boolean(value),
                 Value::String(_) => Key::Text(text_keys.next().expect("one key per text")),
                 _ => unreachable!(),
@@ -4724,7 +4836,7 @@ mod tests {
             panic!("expected Measure object")
         };
         assert_eq!(measured.fields.get("Count"), Some(&Value::Int(2)));
-        assert_eq!(measured.fields.get("Sum"), Some(&Value::Int(2)));
+        assert_eq!(measured.fields.get("Sum"), Some(&Value::Float(2.0)));
     }
 
     #[test]

@@ -443,6 +443,7 @@ impl OutputSession {
                     self.match_info(object, text)?;
                 }
                 ObjectKind::Measure => {
+                    let leading = self.view != Some(View::Measure);
                     self.change(View::Measure, text)?;
                     let names = [
                         "Count",
@@ -462,11 +463,12 @@ impl OutputSession {
                             )
                         })
                         .collect::<Vec<_>>();
-                    list(
+                    list_fields(
                         text,
                         &values,
                         self.profile.ansi,
                         self.columns,
+                        leading,
                         self.limit.saturating_sub(self.bytes),
                     )?;
                 }

@@ -976,13 +976,25 @@ pub(crate) fn float_text(value: f64, json: bool) -> String {
     if value == 0.0 && !json {
         return if value.is_sign_negative() { "-0" } else { "0" }.into();
     }
-    let scientific = format!("{value:e}");
+    let scientific = if json {
+        format!("{value:e}")
+    } else {
+        format!("{value:.14e}")
+    };
     let (mantissa, exponent) = scientific.split_once('e').expect("float exponent");
     let exponent: i32 = exponent.parse().expect("float exponent");
-    if !(-4..17).contains(&exponent) {
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    if !(-4..if json { 17 } else { 15 }).contains(&exponent) {
         format!("{mantissa}E{exponent:+03}")
     } else {
-        let mut text = value.to_string();
+        let mut text = if json {
+            value.to_string()
+        } else {
+            scientific
+                .parse::<f64>()
+                .expect("formatted finite number")
+                .to_string()
+        };
         if json && !text.contains('.') {
             text.push_str(".0");
         }
