@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 const fs = require("node:fs");
-const { basename, win32 } = require("node:path");
+const { basename, win32, join } = require("node:path");
 const { summarize } = require("./benchmark-summary.cjs");
 
 function portable(report, identity) {
@@ -63,15 +63,22 @@ function portable(report, identity) {
   return copy;
 }
 
+function bundledViewer(report) {
+  const template = fs.readFileSync(join(__dirname, "benchmark-viewer.html"), "utf8");
+  const data = JSON.stringify(report).replace(/</g, "\\u003c");
+  return template.replace("<body>", `<body>\n<script type="application/json" id="benchmark-report">${data}</script>`);
+}
+
 if (require.main === module) {
   try {
     const [reportPath, identityPath, outputPath, ...extra] = process.argv.slice(2);
     if (!reportPath || !identityPath || !outputPath || extra.length)
-      throw new Error("Usage: node tools\\export-benchmark.cjs report.json identity.json new-output.json");
+      throw new Error("Usage: node tools\\export-benchmark.cjs report.json identity.json new-output.json|html");
     const read = path => JSON.parse(fs.readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
     const output = portable(read(reportPath), read(identityPath));
-    fs.writeFileSync(outputPath, JSON.stringify(output, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    const text = outputPath.toLowerCase().endsWith(".html") ? bundledViewer(output) : JSON.stringify(output, null, 2) + "\n";
+    fs.writeFileSync(outputPath, text, { encoding: "utf8", flag: "wx" });
     console.log(`Created ${basename(outputPath)}; existing evidence is never overwritten.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { portable };
+module.exports = { portable, bundledViewer };

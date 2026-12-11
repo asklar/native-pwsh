@@ -44,6 +44,8 @@ to prepare portable per-case evidence with raw measurements and input hashes,
 but without local executable paths, PSHOME or device/account identifiers.
 It refuses changed/missing input identities and never overwrites an existing
 report. Only the fixed synthetic catalog belongs in published evidence.
+Use a `.html` output name with the same export command for a self-contained
+viewer with the report already loaded; `.json` keeps the machine-readable form.
 
 ## Project contract and implementation plan
 

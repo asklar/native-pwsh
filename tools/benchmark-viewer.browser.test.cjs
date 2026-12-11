@@ -2,11 +2,12 @@
 // Licensed under the MIT License.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync } = require("node:fs");
+const { writeFileSync, existsSync, mkdtempSync, rmSync } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { pathToFileURL } = require("node:url");
 const { spawnSync } = require("node:child_process");
+const { bundledViewer } = require("./export-benchmark.cjs");
 
 const browser = process.env.BENCHMARK_VIEWER_BROWSER ||
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -14,7 +15,6 @@ test("offline report import, route filters and untrusted text render in a real b
   { skip: !existsSync(browser) }, () => {
     const root = mkdtempSync(join(tmpdir(), "native-pwsh-viewer-browser-"));
     try {
-      const html = readFileSync(join(__dirname, "benchmark-viewer.html"), "utf8");
       const point = value => ({ samples: 20, medianLaunchToCompletionMs: value, p95LaunchToCompletionMs: value + 1 });
       const row = (id, route, a, b) => ({
         id, feature: "fixture", expectedEngineRoute: route, status: "passed", engine: point(a), pwsh: point(b)
@@ -23,10 +23,12 @@ test("offline report import, route filters and untrusted text render in a real b
         row("<img src=x onerror=alert(1)>", "native", 10, 100),
         row("fallback-fixture", "fallback", 120, 100)
       ] };
+      const html = bundledViewer(report);
       const script = `
 <script>
 (async () => {
   try {
+    if(document.querySelectorAll("#rows tr").length!==2) throw Error("bundled report did not load");
     const input = document.getElementById("files");
     const transfer = new DataTransfer();
     transfer.items.add(new File([${JSON.stringify(JSON.stringify(report))}], "fixture.json"));

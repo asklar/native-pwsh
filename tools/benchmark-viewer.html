@@ -286,6 +286,16 @@ details { margin-top: 12px; } summary { cursor: pointer; font-weight: 600; }
   $("drop").addEventListener("dragover", event => { event.preventDefault(); $("drop").classList.add("over"); });
   $("drop").addEventListener("dragleave", () => $("drop").classList.remove("over"));
   $("drop").addEventListener("drop", event => { event.preventDefault(); $("drop").classList.remove("over"); load(event.dataTransfer.files); });
+  const bundled = $("benchmark-report");
+  if (bundled) {
+    try {
+      const loaded = parse(bundled.textContent);
+      runs.set("bundled", loaded);
+      const option = element("option", "Bundled benchmark report");
+      option.value = "bundled"; $("run").append(option); $("run").value = "bundled";
+      render();
+    } catch (error) { $("errors").textContent = `Bundled report: ${error.message}`; }
+  }
 })();
 </script>
 </body>

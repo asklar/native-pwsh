@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { portable } = require("./export-benchmark.cjs");
+const { portable, bundledViewer } = require("./export-benchmark.cjs");
 const hash = "a".repeat(64), revision = "b".repeat(40);
 const measurement = { samples: 20, medianLaunchToCompletionMs: 1, rawLaunchToCompletionMs: Array(20).fill(1) };
 const report = {
@@ -41,4 +41,12 @@ test("changed or missing hashes cannot be exported as a fixed-build run", () => 
 test("cannot export incomplete raw samples under a larger sample-count label", () => {
   const invalid = { ...report, cases: [{ ...report.cases[0], engine: { ...measurement, rawLaunchToCompletionMs: [1] } }] };
   assert.throws(() => portable(invalid, identity));
+});
+test("self-contained viewer embeds data without allowing a source string to close its script", () => {
+  const input = { ...report, cases: [{ ...report.cases[0], source: "</script><img src=x onerror=alert(1)>" }] };
+  const html = bundledViewer(portable(input, identity));
+  const raw = html.match(/<script type="application\/json" id="benchmark-report">([\s\S]*?)<\/script>/)[1];
+  assert(!raw.includes("<"));
+  assert.equal(JSON.parse(raw).cases[0].source, input.cases[0].source);
+  assert(html.includes('const bundled = $("benchmark-report")'));
 });
