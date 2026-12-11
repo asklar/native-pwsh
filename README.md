@@ -12,12 +12,27 @@ invocations still start real pwsh, so both native benefit and fallback cost
 matter. The goal is faster agent commands without changing their supported
 PowerShell behavior.
 
-**Current full-suite performance numbers are pending.** The current 302-case
-run qualified correctness with one sample per backend per case; it is not
-enough to characterize latency distributions. The next complete benchmark
-will measure the integrated v1 implementation after builds and tests finish.
-Its results will appear here with native and fallback costs shown separately,
-the measured revision, sample counts and a link to the raw report.
+### Latest completed full benchmark
+
+| Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
+|---|---:|---:|---:|---:|
+| Native execution | 160 | 20 | 173.7 ms | 1,256.6 ms |
+| Fallback to pwsh | 24 | 20 | 1,890.9 ms | 1,681.4 ms |
+
+Native cases were **7.23 times faster** by this aggregate. Values are equally
+weighted means of per-case median launch-through-completion times, including
+harness overhead. All 184 cases passed; 3,680 timed samples per backend.
+
+Measured revision: [`5ac4c51`](https://github.com/asklar/native-pwsh/commit/5ac4c51998f3dcda8af718fba019eb6694d56f88).
+Oracle: pwsh 7.7.1, Windows x64, en-US; freshly seeded TEMP fixtures, warm OS
+caches and persistent module-analysis-cache reuse disabled. Parallel
+development shared the host during part of this run. These are synthetic
+command measurements, not real-agent workload weights or pure startup times.
+
+The current implementation is newer than this measured revision. Its
+302-case one-sample run qualifies correctness, not latency distributions.
+The next full benchmark will replace this table after the integrated v1
+implementation passes qualification and builds/tests finish.
 
 Generate an evidence-linked Markdown summary from a completed report with
 `node tools\benchmark-summary.cjs report.json identity.json`. The command
