@@ -846,6 +846,17 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    pub fn with_cache_seed(seed: Option<&[u8]>) -> io::Result<Self> {
+        let sandbox = Self::with_module_cache(seed.is_some())?;
+        if let Some(seed) = seed {
+            if seed.is_empty() || seed.len() > 16 * 1024 * 1024 {
+                return Err(io::Error::other("invalid module-cache seed size"));
+            }
+            fs::write(sandbox.module_cache.as_ref().unwrap(), seed)?;
+        }
+        Ok(sandbox)
+    }
+
     fn verify_owner(&self) -> io::Result<()> {
         if self.root.canonicalize()? != self.root
             || is_link(&fs::symlink_metadata(&self.root)?)
@@ -1068,13 +1079,12 @@ mod module_cache_tests {
     fn reusable_cache_is_owned_survives_workspace_reset_and_is_removed_with_fixture() {
         use super::*;
 
-        let mut fixture = Sandbox::with_module_cache(true).unwrap();
+        let mut fixture = Sandbox::with_cache_seed(Some(b"owned cache fixture")).unwrap();
         let root = fixture.root.clone();
         let cache = fixture.module_cache.clone().unwrap();
         assert!(cache.starts_with(&root));
         assert!(!cache.starts_with(root.join("slot")));
         let before = snapshot(&root.join("slot")).unwrap();
-        fs::write(&cache, b"owned cache fixture").unwrap();
         fixture.reset().unwrap();
         assert_eq!(fs::read(&cache).unwrap(), b"owned cache fixture");
         assert_eq!(snapshot(&root.join("slot")).unwrap(), before);
@@ -1090,6 +1100,35 @@ mod module_cache_tests {
         assert!(!root.exists());
         assert!(Sandbox::new().unwrap().module_cache.is_none());
     }
+}
+
+#[allow(dead_code)]
+pub fn module_cache_seed(executable: &Path) -> io::Result<Vec<u8>> {
+    // PowerShell queues cache serialization after ten seconds plus a three-
+    // second quiet period. Ordinary short command warmups need not persist it.
+    const SOURCE: &str = "Get-Command -Name Get-ChildItem,Get-Content,Select-String,Sort-Object,Measure-Object,ConvertFrom-Json,ConvertTo-Json | Out-Null; Start-Sleep -Seconds 15";
+    let sandbox = Sandbox::with_module_cache(true)?;
+    let mut command = sandbox.command(executable);
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        SOURCE,
+    ]);
+    let output = bounded_output(command, None)?;
+    if output.exit_code != Some(0) || !output.stdout.is_empty() || !output.stderr.is_empty() {
+        return Err(io::Error::other("module-cache preparation failed"));
+    }
+    let seed = fs::read(sandbox.module_cache.as_ref().unwrap()).map_err(|error| {
+        io::Error::other(format!(
+            "module-cache preparation did not persist a cache: {error}"
+        ))
+    })?;
+    if seed.is_empty() || seed.len() > 16 * 1024 * 1024 {
+        return Err(io::Error::other("invalid prepared module-cache size"));
+    }
+    Ok(seed)
 }
 
 pub fn oracle_identity(executable: &Path) -> io::Result<Value> {

@@ -201,6 +201,11 @@ fn run() -> Result<bool, Box<dyn Error>> {
     // Set before the runner creates threads, in this standalone benchmark only.
     // This also pins the executable used by explicitly labelled fallback cases.
     std::env::set_var("PWSH_TEST_ORACLE", &options.pwsh);
+    let cache_seed = if options.warm_module_cache {
+        Some(catalog::module_cache_seed(&options.pwsh)?)
+    } else {
+        None
+    };
     if let Some(log) = &mut progress {
         log.write(&json!({
             "schema": "native-pwsh-benchmark-progress-v1",
@@ -211,7 +216,8 @@ fn run() -> Result<bool, Box<dyn Error>> {
             "oracleIdentity": oracle_identity,
             "requestedIterationsPerBackend": options.iterations,
             "filter": options.filter,
-            "moduleCache": if options.warm_module_cache { "owned reusable cache, warmed by untimed validation" } else { "persistent cache reuse disabled" },
+            "moduleCache": if options.warm_module_cache { "owned reusable cache, seeded by untimed standard-command discovery and confirmed persisted" } else { "persistent cache reuse disabled" },
+            "moduleCacheSeedBytes": cache_seed.as_ref().map(Vec::len),
             "timing": "harnessed process creation through captured output and exit completion",
             "interpretation": "Completed-case records are preliminary subsets, not full-catalog aggregates. Native and fallback routes must remain separate."
         }))?;
@@ -224,7 +230,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
             .as_ref()
             .is_none_or(|filter| case.id.contains(filter))
     }) {
-        let mut fixture = Sandbox::with_module_cache(options.warm_module_cache)?;
+        let mut fixture = Sandbox::with_cache_seed(cache_seed.as_deref())?;
         let warm_native = fixture.run(&options.native, case, Backend::Native)?;
         let warm_pwsh = fixture.run(&options.pwsh, case, Backend::Pwsh)?;
         let mut mismatch = catalog::compare(case, &warm_native, &warm_pwsh).err();
@@ -307,7 +313,8 @@ fn run() -> Result<bool, Box<dyn Error>> {
         "excludedWork": "fixture/reset, job creation, fallback preflight, filesystem snapshots, comparison, and subsequent cleanup",
         "fixturePolicy": "fresh owned temporary fixture for every backend invocation; setup, cleanup and validation excluded from timing",
         "cacheRegime": "fixture files just seeded; filesystem cache not flushed; not a cold-cache experiment",
-        "moduleCache": if options.warm_module_cache { "owned reusable per-case cache, shared by both backends and warmed by untimed validation; never a user cache" } else { "persistent cache reuse disabled" },
+        "moduleCache": if options.warm_module_cache { "owned reusable per-case cache, seeded by untimed standard-command discovery with persisted cache confirmed, then shared by both backends; never a user cache" } else { "persistent cache reuse disabled" },
+        "moduleCacheSeedBytes": cache_seed.as_ref().map(Vec::len),
         "childEnvironmentOverrides": {
             "TEMP": "<fresh owned slot>",
             "TMP": "<fresh owned slot>",
