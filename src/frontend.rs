@@ -1507,6 +1507,7 @@ enum DisplayClass {
     Hashtable,
     Object(ObjectKind),
     ErrorRecord,
+    Json,
 }
 
 fn display_mask(shape: Shape) -> u8 {
@@ -2666,6 +2667,18 @@ impl Validator<'_> {
             }
             Expr::Member(value, name) => {
                 let base_shape = self.expr(value)?;
+                if base_shape == Shape::JsonData {
+                    if name.eq_ignore_ascii_case("datetime")
+                        && !crate::formatter::supports_profile(&self.context.rendering)
+                    {
+                        return Err(Unsupported::new("runtime DateTime ScriptProperty requires the qualified culture/rendering profile"));
+                    }
+                    if !crate::intrinsics::json::supports_runtime_member(name) {
+                        return Err(Unsupported::new("runtime JSON member requires CLR method, enum, TimeSpan, indexer or intrinsic adaptation outside the JSON data model"));
+                    }
+                    self.depth -= 1;
+                    return Ok(Shape::JsonData);
+                }
                 if matches!(ungroup(value), Expr::Variable(Variable::Local(name)) if name == "matches")
                 {
                     if !matches!(name.to_ascii_lowercase().as_str(), "count" | "length") {
@@ -2757,6 +2770,9 @@ impl Validator<'_> {
             Expr::Index(value, index) => {
                 let shape = self.expr(value)?;
                 self.expr(index)?;
+                if shape == Shape::JsonData {
+                    return Err(Unsupported::new("runtime JSON indexing can require UTF-16 code-unit and index-binding adaptation outside the JSON member model; use member access or ExpandProperty"));
+                }
                 if matches!(ungroup(value), Expr::Variable(Variable::Local(name)) if name == "matches")
                 {
                     if !matches!(constant_expr(index, &self.constants), Some(Value::Int(_)))
@@ -2983,6 +2999,7 @@ impl Validator<'_> {
                 }
                 Stage::Command(command) => {
                     if !exact_input
+                        && shape != Shape::JsonData
                         && matches!(
                             crate::intrinsics::canonical(&command.name).as_str(),
                             "convertto-json" | "convertfrom-json"
@@ -3001,7 +3018,16 @@ impl Validator<'_> {
                         final_external
                             && pipeline.stages.len() == 1
                             && pipeline.redirections.is_empty(),
-                        proven_input.as_ref(),
+                        if exact_input
+                            || !matches!(
+                                crate::intrinsics::canonical(&command.name).as_str(),
+                                "convertto-json" | "convertfrom-json"
+                            )
+                        {
+                            proven_input.as_ref()
+                        } else {
+                            None
+                        },
                         merged_write_error,
                     )?;
                     // Proven pipeline input is an over-approximation after
@@ -3087,9 +3113,16 @@ impl Validator<'_> {
                         &crate::intrinsics::canonical(&command.name),
                         &self.constants,
                     )?;
-                    crate::intrinsics::json::prove(&command, proven_input.as_ref())
-                        .ok()
-                        .map(Value::Array)
+                    crate::intrinsics::json::prove(
+                        &command,
+                        if exact_input {
+                            proven_input.as_ref()
+                        } else {
+                            None
+                        },
+                    )
+                    .ok()
+                    .map(Value::Array)
                 }
                 Stage::Command(command) if exact_input => proven_input
                     .as_ref()
@@ -3177,7 +3210,27 @@ impl Validator<'_> {
         if shape == Shape::Scalar {
             return Ok(());
         }
-        if matches!(shape, Shape::Block | Shape::Unknown | Shape::JsonData) {
+        if shape == Shape::JsonData {
+            if !crate::formatter::supports_profile(&self.context.rendering) {
+                return Err(Unsupported::new(
+                    "runtime JSON display requires the qualified rendering profile",
+                ));
+            }
+            if self
+                .display_classes
+                .iter()
+                .any(|class| *class != DisplayClass::Json)
+            {
+                return Err(Unsupported::new(
+                    "runtime JSON mixed with non-JSON object views requires a cross-view plan",
+                ));
+            }
+            if !self.display_classes.contains(&DisplayClass::Json) {
+                self.display_classes.push(DisplayClass::Json);
+            }
+            return Ok(());
+        }
+        if matches!(shape, Shape::Block | Shape::Unknown) {
             return Err(Unsupported::new("unsupported automatic output value shape"));
         }
         if !crate::formatter::supports_profile(&self.context.rendering) {
@@ -3546,13 +3599,13 @@ impl Validator<'_> {
                 proven_input.is_none()
                     && match name.as_str() {
                         "convertfrom-json" => input == Shape::Scalar,
-                        _ => input == Shape::JsonData,
+                        _ => matches!(input, Shape::JsonData | Shape::Scalar),
                     }
             } else if let Some(source) = source {
                 constant_expr(source, &self.constants).is_none()
                     && match name.as_str() {
                         "convertfrom-json" => self.expr(source)? == Shape::Scalar,
-                        _ => self.expr(source)? == Shape::JsonData,
+                        _ => matches!(self.expr(source)?, Shape::JsonData | Shape::Scalar),
                     }
             } else {
                 false
@@ -3562,13 +3615,6 @@ impl Validator<'_> {
                     return Err(Unsupported::new(
                         "JSON pipeline and explicit InputObject binding requires pwsh",
                     ));
-                }
-                if name == "convertto-json" {
-                    let minimum_depth = if args.literal_flag("asarray") { 33 } else { 32 };
-                    if !matches!(args.named.get("depth").and_then(|expr| constant_expr(expr, &self.constants)), Some(Value::Int(depth)) if depth >= minimum_depth)
-                    {
-                        return Err(Unsupported::new("runtime JSON serialization requires Depth 32 (33 with AsArray) to rule out truncation warnings"));
-                    }
                 }
                 let mut probe = Command {
                     name: name.clone(),
@@ -3618,7 +3664,12 @@ impl Validator<'_> {
                 )
                 .filter(|bytes| *bytes <= MAX_PROOF_POOL)
                 .ok_or_else(|| Unsupported::new("JSON aggregate proof budget exceeded"))?;
-            return Ok(value_shape(&value));
+            let shape = value_shape(&value);
+            return Ok(if name == "convertfrom-json" && shape == Shape::Unknown {
+                Shape::JsonData
+            } else {
+                shape
+            });
         }
         if name == "out-file" {
             if piped {
@@ -3794,6 +3845,17 @@ impl Validator<'_> {
                 if property.is_empty() || property.contains(['*', '?', '[']) {
                     return Err(Unsupported::new("unsupported projection property"));
                 }
+                if input == Shape::JsonData {
+                    if !crate::intrinsics::json::supports_runtime_member(&property)
+                        || (property.eq_ignore_ascii_case("datetime")
+                            && !crate::formatter::supports_profile(&self.context.rendering))
+                    {
+                        return Err(Unsupported::new(
+                            "runtime JSON projection requires unsupported CLR adaptation",
+                        ));
+                    }
+                    return Ok(Shape::JsonData);
+                }
                 if let Some(value) = proven_input
                     .and_then(|input| constant_pipeline_stage(command, input, &self.constants))
                 {
@@ -3833,13 +3895,23 @@ impl Validator<'_> {
                             ));
                         }
                         seen_properties.push(property.clone());
+                        if input == Shape::JsonData
+                            && crate::intrinsics::json::supports_runtime_member(&property)
+                            && (!property.eq_ignore_ascii_case("datetime")
+                                || crate::formatter::supports_profile(&self.context.rendering))
+                        {
+                            continue;
+                        }
                         if !proven_property(input, proven_input, &property) {
                             return Err(Unsupported::new(
                                 "projected property is not an implemented data field",
                             ));
                         }
                     }
-                    if properties_are_strings(property, input, proven_input, &self.constants) {
+                    if input == Shape::JsonData {
+                        Ok(Shape::JsonData)
+                    } else if properties_are_strings(property, input, proven_input, &self.constants)
+                    {
                         let mask = selected_property_mask(property, &self.constants);
                         Ok(Shape::SelectedStrings(mask))
                     } else {
@@ -3927,7 +3999,7 @@ impl Validator<'_> {
 
 fn value_shape(value: &Value) -> Shape {
     match value {
-        Value::DateTime(_) => Shape::Unknown,
+        Value::DateTime(_) => Shape::JsonData,
         Value::ErrorRecord(_) => Shape::ErrorRecord,
         Value::Object(object)
             if matches!(object.display, Some(ObjectDisplay::Json { .. }))
@@ -4756,15 +4828,23 @@ fn expr_mutates_bindings(value: &Expr) -> bool {
 }
 
 fn expr_has_regex(value: &Expr) -> bool {
-    fn script(value: &Script) -> bool {
+    expr_has_effect(value, false)
+}
+
+fn expr_may_warn(value: &Expr) -> bool {
+    expr_has_effect(value, true)
+}
+
+fn expr_has_effect(value: &Expr, warning: bool) -> bool {
+    fn script(value: &Script, warning: bool) -> bool {
         value.statements.iter().any(|statement| match statement {
             Statement::Function {
                 parameters, body, ..
             } => {
                 parameters
                     .iter()
-                    .any(|(_, value)| value.as_ref().is_some_and(expr_has_regex))
-                    || script(body)
+                    .any(|(_, value)| value.as_ref().is_some_and(|value| expr_has_effect(value, warning)))
+                    || script(body, warning)
             }
             Statement::Loop {
                 initial,
@@ -4772,47 +4852,56 @@ fn expr_has_regex(value: &Expr) -> bool {
                 body,
                 repeat,
                 ..
-            } => script(initial) || expr_has_regex(condition) || script(body) || script(repeat),
+            } => script(initial, warning) || expr_has_effect(condition, warning) || script(body, warning) || script(repeat, warning),
             Statement::Break | Statement::Continue => false,
-            Statement::Pipeline(value) => pipeline(value),
-            Statement::Assignment { value, .. } => script(value),
+            Statement::Pipeline(value) => pipeline(value, warning),
+            Statement::Assignment { value, .. } => script(value, warning),
             Statement::If {
                 branches,
                 otherwise,
             } => {
-                branches
-                    .iter()
-                    .any(|(condition, body)| expr_has_regex(condition) || script(body))
-                    || script(otherwise)
+                branches.iter().any(|(condition, body)| {
+                    expr_has_effect(condition, warning) || script(body, warning)
+                }) || script(otherwise, warning)
             }
-            Statement::Foreach { iterable, body, .. } => expr_has_regex(iterable) || script(body),
-            Statement::Return(value) => value.as_ref().is_some_and(|value| pipeline(value)),
-            Statement::Exit(value) => value.as_ref().is_some_and(expr_has_regex),
+            Statement::Foreach { iterable, body, .. } => {
+                expr_has_effect(iterable, warning) || script(body, warning)
+            }
+            Statement::Return(value) => {
+                value.as_ref().is_some_and(|value| pipeline(value, warning))
+            }
+            Statement::Exit(value) => value
+                .as_ref()
+                .is_some_and(|value| expr_has_effect(value, warning)),
         })
     }
-    fn pipeline(value: &Pipeline) -> bool {
+    fn pipeline(value: &Pipeline, warning: bool) -> bool {
         value.stages.iter().any(|stage| match stage {
-            Stage::Expression(value) => expr_has_regex(value),
-            Stage::Block(value) => script(value),
-            Stage::Command(command) => command.arguments.iter().any(|argument| match argument {
-                Argument::Positional(value) | Argument::Named(_, Some(value)) => expr_has_regex(value),
+            Stage::Expression(value) => expr_has_effect(value, warning),
+            Stage::Block(value) => script(value, warning),
+            Stage::Command(command) => (warning && crate::intrinsics::canonical(&command.name) == "convertto-json") || command.arguments.iter().any(|argument| match argument {
+                Argument::Positional(value) | Argument::Named(_, Some(value)) => expr_has_effect(value, warning),
                 _ => false,
             }),
         }) || value.redirections.iter().any(|redirect|
-            matches!(&redirect.target, RedirectTarget::File(value) if expr_has_regex(value)))
+            matches!(&redirect.target, RedirectTarget::File(value) if expr_has_effect(value, warning)))
     }
     match value {
-        Expr::Binary(_, operator, _) if crate::operators::is_regex(*operator) => true,
+        Expr::Binary(_, operator, _) if !warning && crate::operators::is_regex(*operator) => true,
         Expr::Binary(left, _, right) | Expr::Index(left, right) => {
-            expr_has_regex(left) || expr_has_regex(right)
+            expr_has_effect(left, warning) || expr_has_effect(right, warning)
         }
-        Expr::Member(value, _) | Expr::Unary(_, value) => expr_has_regex(value),
-        Expr::Array(values) => values.iter().any(expr_has_regex),
-        Expr::Hashtable(values) => values.iter().any(|(_, value)| expr_has_regex(value)),
-        Expr::Interpolated(parts) => parts
+        Expr::Member(value, _) | Expr::Unary(_, value) => expr_has_effect(value, warning),
+        Expr::Array(values) => values.iter().any(|value| expr_has_effect(value, warning)),
+        Expr::Hashtable(values) => values
             .iter()
-            .any(|part| matches!(part, StringPart::Expression(value) if expr_has_regex(value))),
-        Expr::Subexpression(value) | Expr::Collect(value) | Expr::Block(value) => script(value),
+            .any(|(_, value)| expr_has_effect(value, warning)),
+        Expr::Interpolated(parts) => parts.iter().any(
+            |part| matches!(part, StringPart::Expression(value) if expr_has_effect(value, warning)),
+        ),
+        Expr::Subexpression(value) | Expr::Collect(value) | Expr::Block(value) => {
+            script(value, warning)
+        }
         _ => false,
     }
 }
@@ -5462,6 +5551,7 @@ fn comparison_kind(
 fn stage_is_effect_free(stage: &Stage, constants: &BTreeMap<String, Value>) -> bool {
     let safe_expr = |expr: &Expr| {
         !expr_has_regex(expr)
+            && !expr_may_warn(expr)
             && (matches!(expr, Expr::Variable(_)) || constant_expr(expr, constants).is_some())
     };
     match stage {
@@ -5475,6 +5565,7 @@ fn stage_is_effect_free(stage: &Stage, constants: &BTreeMap<String, Value>) -> b
                     | "resolve-path"
                     | "test-path"
                     | "get-content"
+                    | "convertfrom-json"
                     | "write-output"
                     | "select-object"
                     | "measure-object"

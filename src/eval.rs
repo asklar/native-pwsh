@@ -329,6 +329,22 @@ impl Evaluator<'_> {
     fn property(&mut self, value: &Value, name: &str) -> Result<Value, EngineError> {
         if let Some(property) = value.property(name) {
             self.clone_value(property)
+        } else if let Value::Array(values) = value {
+            if let Some(property) = crate::intrinsics::json::adapted_scalar_property(value, name) {
+                return Ok(property);
+            }
+            if matches!(name.to_ascii_lowercase().as_str(), "count" | "length") {
+                return member(value, name);
+            }
+            let mut output = Vec::new();
+            for value in values {
+                self.step()?;
+                match self.property(value, name)? {
+                    Value::Array(values) => output.extend(values),
+                    value => output.push(value),
+                }
+            }
+            Ok(Value::Array(output))
         } else {
             member(value, name)
         }
@@ -343,6 +359,9 @@ impl Evaluator<'_> {
         // singleton Count/Length members.
         if let Some(property) = value.property(name) {
             return self.clone_value(property).map(Some);
+        }
+        if let Some(property) = crate::intrinsics::json::adapted_scalar_property(value, name) {
+            return Ok(Some(property));
         }
         let actual = matches!(
             (value, name.to_ascii_lowercase().as_str()),
@@ -1157,6 +1176,7 @@ impl Evaluator<'_> {
                     }
                     CommandOutput {
                         values: child.values,
+                        warnings: Vec::new(),
                         errors: Vec::new(),
                         error_records: child.errors,
                         native_exit: None,
@@ -1234,6 +1254,13 @@ impl Evaluator<'_> {
                     }
                 }
             };
+            for warning in &command_output.warnings {
+                // Stream-3 redirection is rejected by preflight; host warnings
+                // bypass this pipeline's success/error destinations.
+                self.context.check_cancelled()?;
+                let bytes = crate::formatter::render_warning(warning, &self.context.rendering)?;
+                self.output.write(Stream::Output, &bytes)?;
+            }
             for value in &command_output.values {
                 self.account(value)?;
             }
@@ -2432,7 +2459,7 @@ impl Glob {
     }
 }
 
-fn selected_field_text(value: &Value) -> Result<String, EngineError> {
+pub(crate) fn selected_field_text(value: &Value) -> Result<String, EngineError> {
     match value {
         Value::Array(_) => Ok("System.Object[]".into()),
         Value::Record(_) => Ok("System.Collections.Hashtable".into()),
@@ -2441,7 +2468,7 @@ fn selected_field_text(value: &Value) -> Result<String, EngineError> {
     }
 }
 
-fn ps_string(value: &Value) -> Result<String, EngineError> {
+pub(crate) fn ps_string(value: &Value) -> Result<String, EngineError> {
     match value {
         Value::Record(_) => Ok("System.Collections.Hashtable".into()),
         Value::Array(values) => values
@@ -2671,6 +2698,9 @@ fn arithmetic(left: Value, operator: BinaryOp, right: Value) -> Result<Value, En
 }
 
 pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
+    if let Some(value) = crate::intrinsics::json::adapted_scalar_property(value, name) {
+        return Ok(value);
+    }
     match (value, name.to_ascii_lowercase().as_str()) {
         (Value::Object(object), "count") if object.kind == ObjectKind::OrderedHashtable => {
             Ok(Value::Int(object.fields.len() as i64))
@@ -2706,15 +2736,36 @@ pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
         (Value::Record(_), "length")
         | (Value::Object(_), "count" | "length")
         | (Value::ErrorRecord(_), "count" | "length")
-        | (Value::Bool(_) | Value::Int(_), "count" | "length")
+        | (
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::BigInt(_)
+            | Value::DateTime(_),
+            "count" | "length",
+        )
         | (Value::String(_), "count") => Ok(Value::Int(1)),
         (Value::String(value), "length") => i64::try_from(value.encode_utf16().count())
             .map(Value::Int)
             .map_err(|_| EngineError::new("string is too long")),
         (Value::Null | Value::NoOutput, "count") => Ok(Value::Int(0)),
-        (Value::Record(_) | Value::Object(_), _) | (Value::Null | Value::NoOutput, _) => {
-            Ok(Value::Null)
+        (Value::Object(object), "isreadonly" | "isfixedsize" | "issynchronized")
+            if object.kind == ObjectKind::OrderedHashtable =>
+        {
+            Ok(Value::Bool(false))
         }
+        (Value::Record(_) | Value::Object(_), _)
+        | (
+            Value::Null
+            | Value::NoOutput
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::BigInt(_)
+            | Value::String(_)
+            | Value::DateTime(_),
+            _,
+        ) => Ok(Value::Null),
         _ => Err(EngineError::new(format!("unsupported property: {name}"))),
     }
 }

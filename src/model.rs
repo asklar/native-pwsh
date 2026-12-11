@@ -148,7 +148,18 @@ impl Value {
             Self::Int(value) => Ok(value.to_string()),
             Self::Float(value) => Ok(crate::intrinsics::json::float_text(*value, false)),
             Self::BigInt(value) => Ok(value.clone()),
-            Self::DateTime(value) => Ok(value.wall.format("%m/%d/%Y %H:%M:%S").to_string()),
+            Self::DateTime(value) => {
+                let mut text = value.wall.format("%m/%d/%Y %H:%M:%S").to_string();
+                if let DateTimeKind::Offset(offset) = value.kind {
+                    text.push_str(&format!(
+                        " {}{:02}:{:02}",
+                        if offset < 0 { '-' } else { '+' },
+                        offset.abs() / 3600,
+                        offset.abs() % 3600 / 60
+                    ));
+                }
+                Ok(text)
+            }
             Self::String(value) => Ok(value.clone()),
             Self::ErrorRecord(error) => Ok(error.message.clone()),
             Self::Array(values) => values
@@ -613,6 +624,8 @@ pub struct CommandSpec {
 #[derive(Default)]
 pub struct CommandOutput {
     pub values: Vec<Value>,
+    /// Host warning records, not success values or stream-1 redirection data.
+    pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub error_records: Vec<NativeErrorRecord>,
     pub native_exit: Option<i32>,

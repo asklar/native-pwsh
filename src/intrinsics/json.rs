@@ -26,6 +26,287 @@ const FROM_PARAMETERS: &[(&str, ParameterKind)] = &[
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_NODES: usize = 4096;
 
+pub(crate) fn supports_runtime_member(name: &str) -> bool {
+    // Unknown JSON receivers must not leak CLR methods, indexers, Enum or
+    // TimeSpan objects through a data-only member proof.
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "psobject"
+            | "psbase"
+            | "psadapted"
+            | "psextended"
+            | "pstypenames"
+            | "gettype"
+            | "tostring"
+            | "getenumerator"
+            | "clone"
+            | "containskey"
+            | "containsvalue"
+            | "equals"
+            | "gethashcode"
+            | "compareto"
+            | "substring"
+            | "replace"
+            | "split"
+            | "trim"
+            | "toupper"
+            | "tolower"
+            | "startswith"
+            | "endswith"
+            | "indexof"
+            | "add"
+            | "remove"
+            | "clear"
+            | "chars"
+            | "kind"
+            | "dayofweek"
+            | "timeofday"
+            | "offset"
+            | "syncroot"
+            | "ispoweroftwo"
+            | "totaloffsetminutes"
+            | "item"
+            | "comparer"
+            | "equalitycomparer"
+            | "psstandardmembers"
+            | "adddays"
+            | "addhours"
+            | "addmicroseconds"
+            | "addmilliseconds"
+            | "addminutes"
+            | "addmonths"
+            | "address"
+            | "addseconds"
+            | "addticks"
+            | "addyears"
+            | "contains"
+            | "copyto"
+            | "deconstruct"
+            | "enumeraterunes"
+            | "equalsexact"
+            | "get"
+            | "getbitlength"
+            | "getbytecount"
+            | "getdatetimeformats"
+            | "getlength"
+            | "getlonglength"
+            | "getlowerbound"
+            | "getobjectdata"
+            | "getpinnablereference"
+            | "gettypecode"
+            | "getupperbound"
+            | "getvalue"
+            | "indexofany"
+            | "initialize"
+            | "insert"
+            | "isdaylightsavingtime"
+            | "isnormalized"
+            | "lastindexof"
+            | "lastindexofany"
+            | "normalize"
+            | "ondeserialization"
+            | "padleft"
+            | "padright"
+            | "replacelineendings"
+            | "set"
+            | "setvalue"
+            | "subtract"
+            | "tobinary"
+            | "tobytearray"
+            | "tochararray"
+            | "tofiletime"
+            | "tofiletimeutc"
+            | "tolocaltime"
+            | "tolongdatestring"
+            | "tolongtimestring"
+            | "tolowerinvariant"
+            | "tolowerordinal"
+            | "tooadate"
+            | "tooffset"
+            | "toshortdatestring"
+            | "toshorttimestring"
+            | "touniversaltime"
+            | "tounixtimemilliseconds"
+            | "tounixtimeseconds"
+            | "toupperinvariant"
+            | "toupperordinal"
+            | "trimend"
+            | "trimstart"
+            | "trycopyto"
+            | "tryformat"
+            | "trywritebytes"
+            | "get_chars"
+            | "get_count"
+            | "get_date"
+            | "get_datetime"
+            | "get_day"
+            | "get_dayofweek"
+            | "get_dayofyear"
+            | "get_hour"
+            | "get_iseven"
+            | "get_isfixedsize"
+            | "get_isone"
+            | "get_ispoweroftwo"
+            | "get_isreadonly"
+            | "get_issynchronized"
+            | "get_iszero"
+            | "get_item"
+            | "get_keys"
+            | "get_kind"
+            | "get_length"
+            | "get_localdatetime"
+            | "get_longlength"
+            | "get_microsecond"
+            | "get_millisecond"
+            | "get_minute"
+            | "get_month"
+            | "get_nanosecond"
+            | "get_offset"
+            | "get_rank"
+            | "get_second"
+            | "get_sign"
+            | "get_syncroot"
+            | "get_ticks"
+            | "get_timeofday"
+            | "get_totaloffsetminutes"
+            | "get_utcdatetime"
+            | "get_utcticks"
+            | "get_values"
+            | "get_year"
+            | "set_item"
+    )
+}
+
+pub(crate) fn adapted_scalar_property(value: &Value, name: &str) -> Option<Value> {
+    let name = name.to_ascii_lowercase();
+    if let Value::Array(values) = value {
+        return Some(match name.as_str() {
+            "count" | "length" | "longlength" => Value::Int(values.len() as i64),
+            "rank" => Value::Int(1),
+            "isreadonly" | "issynchronized" => Value::Bool(false),
+            "isfixedsize" => Value::Bool(true),
+            _ => return None,
+        });
+    }
+    if let Value::Object(object) = value {
+        if object.kind == ObjectKind::OrderedHashtable {
+            return Some(match name.as_str() {
+                "count" => Value::Int(object.fields.len() as i64),
+                "keys" | "values" => {
+                    let Some(ObjectDisplay::Json { property_order }) = &object.display else {
+                        return None;
+                    };
+                    Value::Array(
+                        property_order
+                            .iter()
+                            .map(|key| {
+                                if name == "keys" {
+                                    Value::String(key.clone())
+                                } else {
+                                    object.fields[key].clone()
+                                }
+                            })
+                            .collect(),
+                    )
+                }
+                "isreadonly" | "isfixedsize" | "issynchronized" => Value::Bool(false),
+                _ => return None,
+            });
+        }
+    }
+    if let Value::BigInt(text) = value {
+        return Some(match name.as_str() {
+            "sign" => Value::Int(if text == "0" {
+                0
+            } else if text.starts_with('-') {
+                -1
+            } else {
+                1
+            }),
+            "iszero" => Value::Bool(text == "0"),
+            "isone" => Value::Bool(text == "1"),
+            "iseven" => Value::Bool(
+                text.as_bytes()
+                    .last()
+                    .is_some_and(|byte| (byte - b'0').is_multiple_of(2)),
+            ),
+            _ => return None,
+        });
+    }
+    let Value::DateTime(value) = value else {
+        return None;
+    };
+    let wall = value.wall;
+    let ticks = || {
+        wall.and_utc().timestamp() * 10_000_000
+            + i64::from(wall.nanosecond() / 100)
+            + 621_355_968_000_000_000
+    };
+    Some(match name.as_str() {
+        "year" => Value::Int(i64::from(wall.year())),
+        "month" => Value::Int(i64::from(wall.month())),
+        "day" => Value::Int(i64::from(wall.day())),
+        "dayofyear" => Value::Int(i64::from(wall.ordinal())),
+        "hour" => Value::Int(i64::from(wall.hour())),
+        "minute" => Value::Int(i64::from(wall.minute())),
+        "second" => Value::Int(i64::from(wall.second())),
+        "millisecond" => Value::Int(i64::from(wall.nanosecond() / 1_000_000)),
+        "microsecond" => Value::Int(i64::from(wall.nanosecond() / 1_000 % 1_000)),
+        "nanosecond" => Value::Int(i64::from(wall.nanosecond() % 1_000)),
+        "ticks" => Value::Int(ticks()),
+        "date" => {
+            let wall = wall.date().and_hms_opt(0, 0, 0)?;
+            let kind = match value.kind {
+                DateTimeKind::Offset(_) => DateTimeKind::Unspecified,
+                DateTimeKind::Local(_) => DateTimeKind::Local(
+                    Local
+                        .from_local_datetime(&wall)
+                        .latest()?
+                        .offset()
+                        .fix()
+                        .local_minus_utc(),
+                ),
+                kind => kind,
+            };
+            Value::DateTime(NativeDateTime { wall, kind })
+        }
+        "datetime" if !matches!(value.kind, DateTimeKind::Offset(_)) => {
+            Value::String(wall.format("%A, %B %-d, %Y %-I:%M:%S %p").to_string())
+        }
+        "datetime" if matches!(value.kind, DateTimeKind::Offset(_)) => {
+            Value::DateTime(NativeDateTime {
+                wall,
+                kind: DateTimeKind::Unspecified,
+            })
+        }
+        "utcticks" if matches!(value.kind, DateTimeKind::Offset(_)) => {
+            let DateTimeKind::Offset(offset) = value.kind else {
+                unreachable!()
+            };
+            Value::Int(ticks() - i64::from(offset) * 10_000_000)
+        }
+        "utcdatetime" | "localdatetime" if matches!(value.kind, DateTimeKind::Offset(_)) => {
+            let DateTimeKind::Offset(offset) = value.kind else {
+                unreachable!()
+            };
+            let utc = wall.checked_sub_signed(chrono::Duration::seconds(i64::from(offset)))?;
+            if name == "utcdatetime" {
+                Value::DateTime(NativeDateTime {
+                    wall: utc,
+                    kind: DateTimeKind::Utc,
+                })
+            } else {
+                let local = Utc.from_utc_datetime(&utc).with_timezone(&Local);
+                Value::DateTime(NativeDateTime {
+                    wall: local.naive_local(),
+                    kind: DateTimeKind::Local(local.offset().fix().local_minus_utc()),
+                })
+            }
+        }
+        _ => return None,
+    })
+}
+
 pub fn spec(name: &str) -> Option<CommandSpec> {
     Some(CommandSpec {
         parameters: match name {
@@ -118,8 +399,18 @@ pub fn execute(
     input: &[Value],
     context: &mut Context,
 ) -> Result<CommandOutput, EngineError> {
+    let mut truncated = false;
+    let values = convert_inner(name, args, input, Some(context), &mut truncated)?;
     Ok(CommandOutput {
-        values: convert(name, args, input, Some(context))?,
+        values,
+        warnings: if truncated {
+            vec![format!(
+                "Resulting JSON is truncated as serialization has exceeded the set depth of {}.",
+                depth(args, 2, 100)?
+            )]
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     })
 }
@@ -156,6 +447,16 @@ fn convert(
     input: &[Value],
     context: Option<&Context>,
 ) -> Result<Vec<Value>, EngineError> {
+    convert_inner(name, args, input, context, &mut false)
+}
+
+fn convert_inner(
+    name: &str,
+    args: &BoundArgs,
+    input: &[Value],
+    context: Option<&Context>,
+    truncated: &mut bool,
+) -> Result<Vec<Value>, EngineError> {
     if let Some(context) = context {
         context.check_cancelled()?;
     }
@@ -190,11 +491,14 @@ fn convert(
         write_json(
             &value,
             0,
-            depth(args, 2, 100)?,
-            args.flag("compress"),
-            escape,
+            &JsonOptions {
+                depth: depth(args, 2, 100)?,
+                compress: args.flag("compress"),
+                escape,
+                context,
+            },
             &mut text,
-            context,
+            truncated,
         )?;
         Ok(vec![Value::String(text)])
     } else {
@@ -720,17 +1024,45 @@ fn quoted(text: &str, escape: &str) -> Result<String, EngineError> {
     Ok(output)
 }
 
+struct JsonOptions<'a> {
+    depth: usize,
+    compress: bool,
+    escape: &'a str,
+    context: Option<&'a Context>,
+}
+
 fn write_json(
     value: &Value,
     level: usize,
-    depth: usize,
-    compress: bool,
-    escape: &str,
+    options: &JsonOptions<'_>,
     out: &mut String,
-    context: Option<&Context>,
+    truncated: &mut bool,
 ) -> Result<(), EngineError> {
+    let JsonOptions {
+        depth,
+        compress,
+        escape,
+        context,
+    } = options;
     if let Some(context) = context {
         context.check_cancelled()?;
+    }
+    if level > *depth && matches!(value, Value::Array(_) | Value::Record(_) | Value::Object(_)) {
+        *truncated = true;
+        let text = if let Value::Array(values) = value {
+            values
+                .iter()
+                .map(crate::eval::selected_field_text)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(" ")
+        } else {
+            crate::eval::ps_string(value)?
+        };
+        out.push_str(&quoted(&text, escape)?);
+        if out.len() > MAX_BYTES {
+            return Err(error("JSON output proof byte limit"));
+        }
+        return Ok(());
     }
     let fields;
     let items: Vec<(Option<&str>, &Value)> = match value {
@@ -779,29 +1111,26 @@ fn write_json(
             return Ok(());
         }
     };
-    if level > depth {
-        return Err(error("JSON depth truncation and warnings require pwsh"));
-    }
     let array = matches!(value, Value::Array(_));
     out.push(if array { '[' } else { '{' });
     for (index, (key, value)) in items.iter().enumerate() {
         if index != 0 {
             out.push(',');
         }
-        if !compress {
+        if !*compress {
             out.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
             out.push_str(&"  ".repeat(level + 1));
         }
         if let Some(key) = key {
             out.push_str(&quoted(key, escape)?);
             out.push(':');
-            if !compress {
+            if !*compress {
                 out.push(' ');
             }
         }
-        write_json(value, level + 1, depth, compress, escape, out, context)?;
+        write_json(value, level + 1, options, out, truncated)?;
     }
-    if !items.is_empty() && !compress {
+    if !items.is_empty() && !*compress {
         out.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         out.push_str(&"  ".repeat(level));
     }
@@ -926,6 +1255,36 @@ mod tests {
             ..Default::default()
         };
         assert!(convert("convertto-json", &args, &[], None).is_err());
+    }
+
+    #[test]
+    fn truncation_warning_is_not_a_success_value() {
+        let value = prove(&parse_command(r#"{"z":{"a":1}}"#), None)
+            .unwrap()
+            .remove(0);
+        let args = BoundArgs {
+            positional: vec![value],
+            named: [
+                ("depth".into(), Value::Int(0)),
+                ("compress".into(), Value::Bool(true)),
+            ]
+            .into(),
+        };
+        let output = execute(
+            "convertto-json",
+            &args,
+            &[],
+            &mut Context::current().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.values,
+            vec![Value::String(r#"{"z":"@{a=1}"}"#.into())]
+        );
+        assert_eq!(
+            output.warnings,
+            vec!["Resulting JSON is truncated as serialization has exceeded the set depth of 0."]
+        );
     }
 
     #[test]

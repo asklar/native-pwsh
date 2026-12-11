@@ -73,7 +73,7 @@ fn runtime_json_errors_do_not_replay_and_unknown_consumers_reject_before_effects
         )));
     std::fs::create_dir(&owner.0).unwrap();
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin PWSH_TEST_ORACLE");
-    let source = "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json -Depth 32 -Compress";
+    let source = "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json -Compress";
     for mode in ["native-only", "auto"] {
         for invalid in [
             r#"{"a":"#,
@@ -111,8 +111,13 @@ fn runtime_json_errors_do_not_replay_and_unknown_consumers_reject_before_effects
         }
     }
     for source in [
-                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json",
-                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json",
+                "'once' >> 'trace.txt'; $config=Get-Content 'input.json' -Raw | ConvertFrom-Json; $config.PSObject",
+                "'once' >> 'trace.txt'; $config=Get-Content 'input.json' -Raw | ConvertFrom-Json; $config.TimeOfDay",
+                "'once' >> 'trace.txt'; $config=Get-Content 'input.json' -Raw | ConvertFrom-Json; $config.ToBinary",
+                "'once' >> 'trace.txt'; $config=Get-Content 'input.json' -Raw | ConvertFrom-Json; $config.get_Length",
+                "'once' >> 'trace.txt'; $config=Get-Content 'input.json' -Raw | ConvertFrom-Json; $config[0]",
+                "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json | ConvertTo-Json 3> 'warning.txt'",
+                "'once' >> 'trace.txt'; Write-Output ('{\"z\":{\"a\":1}}' | ConvertFrom-Json | ConvertTo-Json -Depth 0 -Compress) | Select-Object -First 0",
                 "'once' >> 'trace.txt'; Get-Content 'input.json' -Raw | ConvertFrom-Json -DateKind Bogus | ConvertTo-Json -Depth 32",
             ] {
                 let slot = owner.0.join("slot");

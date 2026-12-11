@@ -145,7 +145,7 @@ pub fn supports_transition(previous: ObjectKind, next: ObjectKind) -> bool {
 
 pub fn supports_value(value: &Value) -> bool {
     match value {
-        Value::Block(_) | Value::DateTime(_) => false,
+        Value::Block(_) => false,
         Value::Array(values) => values.iter().all(supports_value),
         Value::Record(fields) => fields.values().all(supports_value),
         Value::Object(object) => {
@@ -153,17 +153,6 @@ pub fn supports_value(value: &Value) -> bool {
                 && match object.kind {
                     ObjectKind::OrderedHashtable => {
                         matches!(object.display, Some(ObjectDisplay::Json { .. }))
-                            && object.fields.values().all(|value| {
-                                matches!(
-                                    value,
-                                    Value::Null
-                                        | Value::Bool(_)
-                                        | Value::Int(_)
-                                        | Value::Float(_)
-                                        | Value::BigInt(_)
-                                        | Value::String(_)
-                                )
-                            })
                     }
                     ObjectKind::RegexCaptures => false,
                     ObjectKind::FileSystem => {
@@ -171,11 +160,7 @@ pub fn supports_value(value: &Value) -> bool {
                     }
                     ObjectKind::Selected => {
                         matches!(object.display, Some(ObjectDisplay::Selected { .. }))
-                            || matches!(&object.display, Some(ObjectDisplay::Json { property_order })
-                                if !property_order.is_empty()
-                                && property_order.iter().all(|name| name.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
-                                && object.fields.values().all(|value|
-                                    matches!(value, Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) | Value::String(_))))
+                            || matches!(&object.display, Some(ObjectDisplay::Json { .. }))
                     }
                     ObjectKind::Match => {
                         matches!(object.display, Some(ObjectDisplay::Match { .. }))
@@ -201,6 +186,20 @@ pub fn render_error(
     checked(text, limit)
 }
 
+pub(crate) fn render_warning(
+    message: &str,
+    profile: &RenderingProfile,
+) -> Result<Vec<u8>, EngineError> {
+    checked(
+        if profile.ansi {
+            format!("\x1b[33;1mWARNING: {message}{RESET}{NL}")
+        } else {
+            format!("WARNING: {message}{NL}")
+        },
+        256 * 1024,
+    )
+}
+
 fn checked(text: String, limit: usize) -> Result<Vec<u8>, EngineError> {
     if text.len() > limit {
         return Err(EngineError::new("Formatted output byte limit exceeded"));
@@ -216,6 +215,8 @@ enum View {
     Measure,
     Selected(Vec<String>),
     Hashtable,
+    DateTime,
+    DateTimeOffset,
 }
 
 pub struct OutputSession {
@@ -229,6 +230,7 @@ pub struct OutputSession {
     file_length_custom: Option<bool>,
     pending: Vec<Value>,
     pending_bytes: usize,
+    selected_started: bool,
 }
 
 impl OutputSession {
@@ -252,6 +254,7 @@ impl OutputSession {
             file_length_custom: None,
             pending: Vec::new(),
             pending_bytes: 0,
+            selected_started: false,
         }
     }
 
@@ -305,13 +308,14 @@ impl OutputSession {
         self.flush_selected(&mut text)?;
         if matches!(
             self.view,
-            Some(View::FileSystem(_) | View::Path | View::Match | View::Hashtable)
+            Some(View::FileSystem(_) | View::Path | View::Match | View::Hashtable | View::DateTime)
         ) || matches!(&self.view,Some(View::Selected(names)) if names.len() <=4)
         {
             text.push_str(NL);
         }
         self.view = None;
         self.file_length_custom = None;
+        self.selected_started = false;
         self.account(text)
     }
 
@@ -352,6 +356,34 @@ impl OutputSession {
             return Err(EngineError::new("Unsupported native rendering profile"));
         }
         if matches!(self.view, Some(View::Selected(_))) {
+            if let Value::Object(object) = value {
+                if object.kind == ObjectKind::OrderedHashtable {
+                    let Some(ObjectDisplay::Json { property_order }) = &object.display else {
+                        return Err(EngineError::new("ordered dictionary requires key order"));
+                    };
+                    for key in property_order {
+                        let entry = Value::Object(
+                            NativeObject::new(
+                                ObjectKind::Selected,
+                                [
+                                    ("Key".into(), Value::String(key.clone())),
+                                    ("Value".into(), object.fields[key].clone()),
+                                    ("Name".into(), Value::String(key.clone())),
+                                ]
+                                .into(),
+                            )
+                            .with_display(ObjectDisplay::Selected {
+                                property_order: vec!["Key".into(), "Value".into(), "Name".into()],
+                            }),
+                        );
+                        self.value(&entry, text)?;
+                    }
+                    return Ok(());
+                }
+            }
+            if matches!(&self.view, Some(View::Selected(names)) if names.len() > 4) {
+                return self.selected_list_value(value, text);
+            }
             let size = value_size(value);
             self.pending_bytes = self
                 .pending_bytes
@@ -430,7 +462,13 @@ impl OutputSession {
                             )
                         })
                         .collect::<Vec<_>>();
-                    list(text, &values, self.profile.ansi, self.columns)?;
+                    list(
+                        text,
+                        &values,
+                        self.profile.ansi,
+                        self.columns,
+                        self.limit.saturating_sub(self.bytes),
+                    )?;
                 }
                 ObjectKind::Selected => {
                     let Some(
@@ -440,10 +478,20 @@ impl OutputSession {
                     else {
                         return Err(EngineError::new("Missing selected-property display order"));
                     };
+                    if property_order.is_empty() {
+                        text.push_str(NL);
+                        return Ok(());
+                    }
                     if !matches!(object.display, Some(ObjectDisplay::Json { .. }))
                         || !matches!(self.view, Some(View::Selected(_)))
                     {
                         self.change(View::Selected(property_order.clone()), text)?;
+                    }
+                    if property_order.len() <= 4 {
+                        text.push_str(NL);
+                        self.selected_started = true;
+                    } else {
+                        return self.selected_list_value(value, text);
                     }
                     self.pending_bytes = value_size(value);
                     if self.pending_bytes > self.limit {
@@ -476,12 +524,80 @@ impl OutputSession {
                     ));
                 }
             }
+            Value::DateTime(date) => {
+                if matches!(date.kind, DateTimeKind::Offset(_)) {
+                    self.change(View::DateTimeOffset, text)?;
+                    list(
+                        text,
+                        &date_offset_fields(date)?,
+                        self.profile.ansi,
+                        self.columns,
+                        self.limit.saturating_sub(self.bytes),
+                    )?;
+                } else {
+                    if self.view != Some(View::DateTime) {
+                        self.change(View::DateTime, text)?;
+                        text.push_str(NL);
+                    }
+                    text.push_str(&date.wall.format("%A, %B %-d, %Y %-I:%M:%S %p").to_string());
+                    text.push_str(NL);
+                }
+            }
             _ => {
                 text.push_str(&value.text()?);
                 text.push_str(NL);
             }
         }
         if text.len() > self.limit {
+            return Err(EngineError::new("Formatted output byte limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn selected_list_value(&mut self, value: &Value, text: &mut String) -> Result<(), EngineError> {
+        let fields = if let Value::Object(object) = value {
+            let names = match &object.display {
+                Some(
+                    ObjectDisplay::Json { property_order }
+                    | ObjectDisplay::Selected { property_order },
+                ) => property_order,
+                _ => return Err(EngineError::new("selected list requires property order")),
+            };
+            Some(
+                names
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            get_field(object, name).cloned().unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else if let Value::DateTime(date) = value {
+            Some(if matches!(date.kind, DateTimeKind::Offset(_)) {
+                date_offset_fields(date)?
+            } else {
+                date_time_fields(date)?
+            })
+        } else {
+            None
+        };
+        if let Some(fields) = fields {
+            list_fields(
+                text,
+                &fields,
+                self.profile.ansi,
+                self.columns,
+                !self.selected_started,
+                self.limit.saturating_sub(self.bytes),
+            )?;
+            self.selected_started = true;
+        } else {
+            text.push_str(&value.text()?);
+            text.push_str(NL);
+        }
+        if text.len() > self.limit.saturating_sub(self.bytes) {
             return Err(EngineError::new("Formatted output byte limit exceeded"));
         }
         Ok(())
@@ -499,6 +615,7 @@ impl OutputSession {
             text.push_str(NL);
         }
         self.view = Some(view);
+        self.selected_started = false;
         Ok(())
     }
 
@@ -649,18 +766,46 @@ impl OutputSession {
             return Ok(());
         };
         if names.len() > 4 {
+            let mut leading = true;
             for value in &self.pending {
-                if let Value::Object(object) = value {
-                    let fields = names
-                        .iter()
-                        .map(|name| {
-                            (
-                                name.clone(),
-                                get_field(object, name).cloned().unwrap_or(Value::Null),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    list(text, &fields, self.profile.ansi, self.columns)?;
+                let fields = if let Value::Object(object) = value {
+                    let own_names = match &object.display {
+                        Some(
+                            ObjectDisplay::Json { property_order }
+                            | ObjectDisplay::Selected { property_order },
+                        ) if object.kind == ObjectKind::Selected => property_order,
+                        _ => names,
+                    };
+                    Some(
+                        own_names
+                            .iter()
+                            .map(|name| {
+                                (
+                                    name.clone(),
+                                    get_field(object, name).cloned().unwrap_or(Value::Null),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                } else if let Value::DateTime(date) = value {
+                    Some(if matches!(date.kind, DateTimeKind::Offset(_)) {
+                        date_offset_fields(date)?
+                    } else {
+                        date_time_fields(date)?
+                    })
+                } else {
+                    None
+                };
+                if let Some(fields) = fields {
+                    list_fields(
+                        text,
+                        &fields,
+                        self.profile.ansi,
+                        self.columns,
+                        leading,
+                        self.limit.saturating_sub(self.bytes),
+                    )?;
+                    leading = false;
                 } else {
                     text.push_str(&value.text()?);
                     text.push_str(NL);
@@ -709,7 +854,9 @@ impl OutputSession {
                 };
                 widths[index] -= 1;
             }
-            text.push_str(NL);
+            if !self.selected_started {
+                text.push_str(NL);
+            }
             let columns = names
                 .iter()
                 .enumerate()
@@ -717,15 +864,19 @@ impl OutputSession {
                 .collect::<Vec<_>>();
             table_header(text, &columns, self.profile.ansi);
             for value in &self.pending {
-                if let Value::Object(object) = value {
+                if matches!(value, Value::Object(_) | Value::DateTime(_)) {
                     for (index, name) in names.iter().enumerate() {
                         if index != 0 {
                             text.push(' ');
                         }
-                        let value = get_field(object, name)
-                            .map(selected_summary)
-                            .transpose()?
-                            .unwrap_or_default();
+                        let value = if let Value::Object(object) = value {
+                            get_field(object, name)
+                        } else {
+                            None
+                        }
+                        .map(selected_summary)
+                        .transpose()?
+                        .unwrap_or_default();
                         let value = table_value_aligned(&value, widths[index], numeric[index]);
                         if numeric[index] {
                             text.push_str(&pad(&value, widths[index], true));
@@ -744,6 +895,7 @@ impl OutputSession {
         }
         self.pending.clear();
         self.pending_bytes = 0;
+        self.selected_started = false;
         Ok(())
     }
 }
@@ -768,11 +920,13 @@ fn value_size(value: &Value) -> usize {
 }
 
 fn get_field<'a>(object: &'a NativeObject, name: &str) -> Option<&'a Value> {
-    object
-        .fields
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
+    object.fields.get(name).or_else(|| {
+        object
+            .fields
+            .iter()
+            .find(|(key, _)| property_name_eq(key, name))
+            .map(|(_, value)| value)
+    })
 }
 
 fn field(object: &NativeObject, name: &str) -> Result<String, EngineError> {
@@ -781,18 +935,147 @@ fn field(object: &NativeObject, name: &str) -> Result<String, EngineError> {
         .text()
 }
 
+fn date_short(value: &NativeDateTime) -> String {
+    let mut text = value.wall.format("%-m/%-d/%Y %-I:%M:%S %p").to_string();
+    if let DateTimeKind::Offset(offset) = value.kind {
+        text.push_str(&format!(
+            " {}{:02}:{:02}",
+            if offset < 0 { '-' } else { '+' },
+            offset.abs() / 3600,
+            offset.abs() % 3600 / 60
+        ));
+    }
+    text
+}
+
+fn date_time_fields(value: &NativeDateTime) -> Result<Vec<(String, Value)>, EngineError> {
+    use chrono::Timelike;
+    let names = [
+        "Date",
+        "Day",
+        "DayOfWeek",
+        "DayOfYear",
+        "Hour",
+        "Kind",
+        "Millisecond",
+        "Microsecond",
+        "Nanosecond",
+        "Minute",
+        "Month",
+        "Second",
+        "Ticks",
+        "TimeOfDay",
+        "Year",
+        "DateTime",
+    ];
+    names
+        .into_iter()
+        .map(|name| {
+            let field = match name {
+                "DayOfWeek" => Value::String(value.wall.format("%A").to_string()),
+                "Kind" => Value::String(
+                    match value.kind {
+                        DateTimeKind::Utc => "Utc",
+                        DateTimeKind::Local(_) => "Local",
+                        _ => "Unspecified",
+                    }
+                    .into(),
+                ),
+                "TimeOfDay" => {
+                    let mut time = value.wall.format("%H:%M:%S").to_string();
+                    if value.wall.nanosecond() != 0 {
+                        time.push_str(&format!(".{:07}", value.wall.nanosecond() / 100));
+                    }
+                    Value::String(time)
+                }
+                "DateTime" => {
+                    Value::String(value.wall.format("%A, %B %-d, %Y %-I:%M:%S %p").to_string())
+                }
+                _ => crate::intrinsics::json::adapted_scalar_property(
+                    &Value::DateTime(value.clone()),
+                    name,
+                )
+                .ok_or_else(|| EngineError::new("DateTime field exceeds calendar bounds"))?,
+            };
+            Ok((name.into(), field))
+        })
+        .collect()
+}
+
+fn date_offset_fields(value: &NativeDateTime) -> Result<Vec<(String, Value)>, EngineError> {
+    use chrono::Timelike;
+    let DateTimeKind::Offset(offset) = value.kind else {
+        return Err(EngineError::new(
+            "DateTimeOffset rendering requires offset provenance",
+        ));
+    };
+    let mut time = value.wall.format("%H:%M:%S").to_string();
+    if value.wall.nanosecond() != 0 {
+        time.push_str(&format!(".{:07}", value.wall.nanosecond() / 100));
+    }
+    let names = [
+        "DateTime",
+        "UtcDateTime",
+        "LocalDateTime",
+        "Date",
+        "Day",
+        "DayOfWeek",
+        "DayOfYear",
+        "Hour",
+        "Millisecond",
+        "Microsecond",
+        "Nanosecond",
+        "Minute",
+        "Month",
+        "Offset",
+        "TotalOffsetMinutes",
+        "Second",
+        "Ticks",
+        "UtcTicks",
+        "TimeOfDay",
+        "Year",
+    ];
+    names
+        .into_iter()
+        .map(|name| {
+            let field = match name {
+                "DayOfWeek" => Value::String(value.wall.format("%A").to_string()),
+                "Offset" => Value::String(format!(
+                    "{}{:02}:{:02}:00",
+                    if offset < 0 { "-" } else { "" },
+                    offset.abs() / 3600,
+                    offset.abs() % 3600 / 60
+                )),
+                "TotalOffsetMinutes" => Value::Int(i64::from(offset / 60)),
+                "TimeOfDay" => Value::String(time.clone()),
+                _ => crate::intrinsics::json::adapted_scalar_property(
+                    &Value::DateTime(value.clone()),
+                    name,
+                )
+                .ok_or_else(|| EngineError::new("DateTimeOffset field exceeds calendar bounds"))?,
+            };
+            Ok((name.into(), field))
+        })
+        .collect()
+}
+
 fn summary(value: &Value) -> Result<String, EngineError> {
     match value {
         Value::Array(values) => {
-            let mut parts = values
+            let parts = values
                 .iter()
                 .take(4)
-                .map(summary)
+                .map(|value| match value {
+                    Value::Null => Ok("$null".into()),
+                    Value::Array(_) => crate::eval::ps_string(value),
+                    value => summary(value),
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            if values.len() > 4 {
-                parts.push("…".into());
-            }
-            Ok(format!("{{{}}}", parts.join(", ")))
+            Ok(format!(
+                "{{{}{}}}",
+                parts.join(", "),
+                if values.len() > 4 { "…" } else { "" }
+            ))
         }
         Value::Record(fields) => Ok(format!(
             "{{{}}}",
@@ -804,6 +1087,30 @@ fn summary(value: &Value) -> Result<String, EngineError> {
                 .join(", ")
         )),
         Value::Object(object) => {
+            if object.kind == ObjectKind::Selected
+                && matches!(
+                    object.display,
+                    Some(ObjectDisplay::Json { .. } | ObjectDisplay::Selected { .. })
+                )
+            {
+                return crate::eval::ps_string(value);
+            }
+            if object.kind == ObjectKind::OrderedHashtable {
+                let Some(ObjectDisplay::Json { property_order }) = &object.display else {
+                    return Err(EngineError::new("ordered dictionary requires key order"));
+                };
+                return Ok(format!(
+                    "{{{}{}}}",
+                    property_order
+                        .iter()
+                        .take(4)
+                        .map(|key| summary(&object.fields[key])
+                            .map(|text| format!("[{key}, {text}]")))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join(", "),
+                    if property_order.len() > 4 { "…" } else { "" }
+                ));
+            }
             if let Some(value) = get_field(object, "Name").or_else(|| get_field(object, "Path")) {
                 return value.text();
             }
@@ -817,6 +1124,7 @@ fn summary(value: &Value) -> Result<String, EngineError> {
                     .join("; ")
             ))
         }
+        Value::DateTime(date) => Ok(date_short(date)),
         value => value.text(),
     }
 }
@@ -878,14 +1186,41 @@ fn list(
     fields: &[(String, Value)],
     ansi: bool,
     width: usize,
+    limit: usize,
 ) -> Result<(), EngineError> {
-    text.push_str(NL);
+    list_fields(text, fields, ansi, width, true, limit)
+}
+
+fn list_fields(
+    text: &mut String,
+    fields: &[(String, Value)],
+    ansi: bool,
+    width: usize,
+    leading: bool,
+    limit: usize,
+) -> Result<(), EngineError> {
+    if leading {
+        text.push_str(NL);
+    }
     let label_width = fields
         .iter()
         .map(|(name, _)| display_width(name))
         .max()
         .unwrap_or(0);
     for (name, value) in fields {
+        let padding = label_width.saturating_sub(display_width(name));
+        let label_bytes = name
+            .len()
+            .saturating_add(padding)
+            .saturating_add(3)
+            .saturating_add(if ansi { HEADER.len() + RESET.len() } else { 0 });
+        if text
+            .len()
+            .checked_add(label_bytes)
+            .is_none_or(|bytes| bytes > limit)
+        {
+            return Err(EngineError::new("Formatted output byte limit exceeded"));
+        }
         styled(
             text,
             &format!("{} : ", pad(name, label_width, false)),
@@ -893,10 +1228,28 @@ fn list(
             ansi,
         );
         let value = summary(value)?;
+        if value.len() > limit.saturating_sub(text.len()) {
+            return Err(EngineError::new("Formatted output byte limit exceeded"));
+        }
         for (index, line) in wrap_words(&value, width.saturating_sub(label_width + 3).max(1))
             .iter()
             .enumerate()
         {
+            let line_bytes = line
+                .len()
+                .saturating_add(NL.len())
+                .saturating_add(if index == 0 {
+                    0
+                } else {
+                    label_width.saturating_add(3)
+                });
+            if text
+                .len()
+                .checked_add(line_bytes)
+                .is_none_or(|bytes| bytes > limit)
+            {
+                return Err(EngineError::new("Formatted output byte limit exceeded"));
+            }
             if index != 0 {
                 text.push_str(&" ".repeat(label_width + 3));
             }
@@ -1159,6 +1512,49 @@ mod tests {
             rendered(&values, true),
             format!("{NL}{HEADER}Path{RESET}{NL}{HEADER}----{RESET}{NL}C:\\work{NL}{NL}")
         );
+    }
+
+    #[test]
+    fn selected_lists_reject_oversized_labels_and_wrapping_before_buffering() {
+        for long_label in [false, true] {
+            let mut context = context(false);
+            context.limits.max_output_bytes = 128;
+            let names = (0..5)
+                .map(|index| {
+                    if index == 0 && long_label {
+                        "x".repeat(1024)
+                    } else {
+                        format!("field{index}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            let fields = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    (
+                        name.clone(),
+                        if index == 0 && !long_label {
+                            Value::String("x".repeat(4096))
+                        } else {
+                            Value::Int(1)
+                        },
+                    )
+                })
+                .collect();
+            let value = Value::Object(
+                NativeObject::new(ObjectKind::Selected, fields).with_display(ObjectDisplay::Json {
+                    property_order: names,
+                }),
+            );
+            let mut session = OutputSession::new(&context);
+            let error = session.render(&[value]).unwrap_err();
+            assert!(error.message.contains("byte limit"));
+            assert!(
+                session.pending.is_empty(),
+                "list formatting must not defer an unbounded allocation"
+            );
+        }
     }
 
     #[test]
