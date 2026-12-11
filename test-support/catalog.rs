@@ -262,6 +262,26 @@ pub fn cases() -> &'static [Case] {
         filesystem_case!(Native, "test-path-wildcard-type", "Test-Path", "Test-Path '*.txt' -PathType Leaf; Test-Path '*.txt' -PathType Container"),
         filesystem_case!(Native, "test-path-mixed-type", "Test-Path", "Test-Path '*' -PathType Leaf; Test-Path '*' -PathType Container"),
         filesystem_case!(Native, "test-path-intermediate", "Test-Path", r"Test-Path 'sub*\*.txt'; Test-Path 'absent*\*.txt'"),
+        filesystem_case!(Native, "gci-unicode-provider-class", "Get-ChildItem", r"Get-ChildItem 'data\[雪]*.txt' -Name"),
+        filesystem_case!(Native, "gci-unicode-provider-question", "Get-ChildItem", r"Get-ChildItem 'data\?.txt' -Name"),
+        filesystem_case!(Native, "gci-unicode-filter-question", "Get-ChildItem", r"Get-ChildItem 'data' -Filter '雪?.txt' -Name"),
+        filesystem_case!(Native, "gci-unicode-include", "Get-ChildItem", r"Get-ChildItem 'data' -Include '雪*' -Name"),
+        filesystem_case!(Native, "gci-escaped-literal", "Get-ChildItem", r"Get-ChildItem 'data\literal`[1`].txt' -Name"),
+        filesystem_case!(Native, "gci-escaped-parent", "Get-ChildItem", r"Get-ChildItem 'data\literal`[1`]\*.txt' -Name"),
+        filesystem_case!(Native, "get-item-escaped-literal", "Get-Item", r"Get-Item 'data\literal`[1`].txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "test-path-escaped-literal", "Test-Path", r"Test-Path 'data\literal`[1`].txt'"),
+        filesystem_case!(Native, "gci-depth-recurse-false-last", "Get-ChildItem", "Get-ChildItem subdir -Depth 1 -Recurse:$false -Name"),
+        filesystem_case!(Native, "gci-depth-recurse-false-first", "Get-ChildItem", "Get-ChildItem subdir -Recurse:$false -Depth 1 -Name"),
+        filesystem_case!(Native, "gci-depth-recurse-false-last-objects", "Get-ChildItem", "Get-ChildItem subdir -Depth 1 -Recurse:$false | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-depth-recurse-false-first-objects", "Get-ChildItem", "Get-ChildItem subdir -Recurse:$false -Depth 1 | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-exclude-wildcard-object", "Get-ChildItem", r"Get-ChildItem 'subdir\*' -Exclude '*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-include-recursive-file", "Get-ChildItem", "Get-ChildItem subdir -Recurse -Include '*' -File | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-exclude-recursive-directory", "Get-ChildItem", "Get-ChildItem subdir -Recurse -Exclude '*.txt' -Directory | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-recursive-intermediate-objects", "Get-ChildItem", r"Get-ChildItem 'sub*\*.txt' -Recurse | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-recursive-filter-wildcard", "Get-ChildItem", r"Get-ChildItem 'subdir\*' -Recurse -Filter '*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-filter-extensionless", "Get-ChildItem", "Get-ChildItem -Filter 'subdir.*' -Name"),
+        filesystem_case!(Native, "gci-filter-trailing-dot", "Get-ChildItem", "Get-ChildItem -Filter '*.' -Name"),
+        filesystem_case!(Native, "gci-recursive-wildcard-explicit-include", "Get-ChildItem", r"Get-ChildItem 'subdir\*.txt' -Recurse -Include 'n*' | Select-Object -ExpandProperty Name"),
         native!("get-item-default", "Get-Item", "Get-Item -LiteralPath 'alpha.txt'"),
         native!("get-item-properties", "Get-Item", "Get-Item 'alpha.txt' | Select-Object Name,Length"),
         native!("get-item-directory", "Get-Item", "Get-Item 'subdir' | Select-Object Name,Length,Count"),
@@ -582,12 +602,12 @@ pub fn cases() -> &'static [Case] {
             invocation: None,
         },
         filesystem_case!(Fallback, "fallback-filesystem-depth", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Depth -1 }; 'done'"),
-        filesystem_case!(Fallback, "fallback-filesystem-intermediate-glob", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem '*\*.txt' -Recurse -Name }; 'done'"),
-        fallback!("fallback-filesystem-recursive-glob-objects", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\*.txt' -Recurse }; 'done'"),
-        filesystem_case!(Fallback, "fallback-filesystem-filter-dot", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Filter 'a.*' }; 'done'"),
-        filesystem_case!(Fallback, "fallback-filesystem-general-unicode", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'data\\a*' -Name }; 'done'"),
-        filesystem_case!(Fallback, "fallback-filesystem-include-attributes", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Include '*.txt' -File }; 'done'"),
-        filesystem_case!(Fallback, "fallback-filesystem-include-wildcard-object", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\\*' -Include '*.txt' }; 'done'"),
+        filesystem_case!(Native, "gci-recursive-intermediate", "Get-ChildItem", r"Get-ChildItem '*\*.txt' -Recurse -Name"),
+        filesystem_case!(Native, "gci-recursive-wildcard-objects", "Get-ChildItem", r"Get-ChildItem 'subdir\*.txt' -Recurse"),
+        filesystem_case!(Native, "gci-filter-dot", "Get-ChildItem", "Get-ChildItem 'subdir' -Filter 'nested.*' -Name"),
+        filesystem_case!(Native, "gci-unicode-provider-prefix", "Get-ChildItem", r"Get-ChildItem 'data\雪*' -Name"),
+        filesystem_case!(Native, "gci-include-file", "Get-ChildItem", "Get-ChildItem 'subdir' -Include '*.txt' -File -Name"),
+        filesystem_case!(Native, "gci-include-wildcard-object", "Get-ChildItem", r"Get-ChildItem 'subdir\*' -Include '*.txt'"),
         fallback!("fallback-filesystem-follow-symlink", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Recurse -FollowSymlink }; 'done'"),
     ];
     CASES
@@ -731,7 +751,14 @@ impl Sandbox {
         fs::create_dir(&slot)?;
         let work = slot.join("work");
         fs::create_dir(&work)?;
-        for directory in ["subdir", "subdir\\deep", "data", "remove-tree", "src"] {
+        for directory in [
+            "subdir",
+            "subdir\\deep",
+            "data",
+            "data\\literal[1]",
+            "remove-tree",
+            "src",
+        ] {
             fs::create_dir(work.join(directory))?;
         }
         fs::write(slot.join("parent.txt"), b"owned parent\r\n")?;
@@ -746,6 +773,10 @@ impl Sandbox {
             ("subdir\\nested.txt", b"nested\r\n".as_slice()),
             ("subdir\\deep\\last.txt", b"last\r\n".as_slice()),
             ("data\\literal[1].txt", b"literal brackets\r\n".as_slice()),
+            (
+                "data\\literal[1]\\inside.txt",
+                b"escaped parent\r\n".as_slice(),
+            ),
             ("data\\雪.txt", b"unicode filename\r\n".as_slice()),
             (
                 "data\\lines.txt",

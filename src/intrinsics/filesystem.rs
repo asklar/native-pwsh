@@ -110,10 +110,26 @@ fn static_arguments(
             }
         }
     }
+    normalize_arguments(command, &mut args);
     validate_args(&command.name, &args).map_err(|error| Unsupported::new(error.message))?;
     Ok(args)
 }
 
+pub(crate) fn normalize_arguments(command: &Command, args: &mut BoundArgs) {
+    if crate::intrinsics::canonical(&command.name) == "get-childitem" && args.get("depth").is_some()
+    {
+        let recurse = args.get("recurse").cloned().unwrap_or(Value::Bool(true));
+        for argument in &command.arguments {
+            if let Argument::Named(name, _) = argument {
+                if name.eq_ignore_ascii_case("depth") {
+                    args.named.insert("recurse".into(), Value::Bool(true));
+                } else if name.eq_ignore_ascii_case("recurse") {
+                    args.named.insert("recurse".into(), recurse.clone());
+                }
+            }
+        }
+    }
+}
 /// Static eligibility check used by whole-invocation preflight. Runtime checks
 /// remain necessary because another statement/process can change a directory.
 pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported> {
@@ -126,7 +142,7 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
             && path_values(&args, &[], command.name == "get-childitem")
                 .map_err(|error| Unsupported::new(error.message))?
                 .iter()
-                .any(|path| path.contains(['*', '?', '[']));
+                .any(|path| has_provider_wildcards(path));
         let multiple = path_values(&args, &[], command.name == "get-childitem")
             .map_err(|error| Unsupported::new(error.message))?
             .len()
@@ -417,11 +433,6 @@ fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
         if !matches!(depth, Value::Int(0..=4_294_967_295)) {
             return Err(EngineError::new("Depth must be a constant UInt32"));
         }
-        if matches!(args.get("recurse"), Some(Value::Bool(false))) {
-            return Err(EngineError::new(
-                "Depth with explicitly false Recurse requires ordered parameter binding",
-            ));
-        }
     }
     for (parameter, permitted) in [
         ("pathtype", &["any", "leaf", "container"][..]),
@@ -675,173 +686,230 @@ fn read_command(name: &str) -> bool {
     matches!(name, "get-childitem" | "get-item" | "test-path")
 }
 
-enum LeafPattern {
-    Suffix(String),
-    Ascii(regex::Regex),
+enum PatternToken {
+    Literal(u16),
+    One,
+    Many,
+    Class(Vec<u16>),
+}
+
+struct LeafPattern {
+    tokens: Vec<PatternToken>,
+    fast: Option<(Vec<u16>, bool)>,
+    culture: ListingCollator,
+    work: PatternBudget,
 }
 
 impl LeafPattern {
-    fn suffix(pattern: &str) -> bool {
-        pattern == "*"
-            || pattern.strip_prefix("*.").is_some_and(|extension| {
-                !extension.is_empty()
-                    && extension.len() <= 255
-                    && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            })
-    }
-
     fn parse(pattern: &str, budget: &mut ListingBudget) -> Result<Self, EngineError> {
-        if Self::suffix(pattern) {
-            budget.reserve(pattern.len())?;
-            Ok(Self::Suffix(pattern[1..].into()))
-        } else {
-            if pattern.len() > 255
-                || !name_is_printable_ascii(pattern)
-                || pattern.contains(['`', '\\', '/', ':'])
-            {
-                return Err(EngineError::new("unqualified provider wildcard pattern"));
-            }
-            budget.reserve(128 * 1024)?;
-            let mut expression = String::from("(?i)\\A");
-            let mut chars = pattern.chars().peekable();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '*' => expression.push_str(".*"),
-                    '?' => expression.push('.'),
-                    '[' => {
-                        expression.push('[');
-                        let mut count = 0;
-                        loop {
-                            let Some(ch) = chars.next() else {
-                                return Err(EngineError::new("unclosed wildcard character class"));
-                            };
-                            if ch == ']' && count > 0 {
-                                break;
-                            }
-                            if ch == '-' {
-                                expression.push('-');
-                            } else {
-                                use std::fmt::Write;
-                                write!(expression, "\\x{:02X}", ch as u32)
-                                    .expect("writing to a String cannot fail");
-                            }
-                            count += 1;
-                        }
-                        expression.push(']');
-                    }
-                    ch => expression.push_str(&regex::escape(&ch.to_string())),
-                }
-            }
-            expression.push_str("\\z");
-            regex::RegexBuilder::new(&expression)
-                .size_limit(64 * 1024)
-                .dfa_size_limit(16 * 1024)
-                .build()
-                .map(Self::Ascii)
-                .map_err(|_| EngineError::new("unqualified wildcard character class"))
+        let length = pattern.encode_utf16().count();
+        if length > 1024 || pattern.contains(['/', ':', '\0']) {
+            return Err(EngineError::new(
+                "provider wildcard pattern exceeds its bounded component domain",
+            ));
         }
+        budget.reserve(length.saturating_mul(64).saturating_add(4096))?;
+        let culture = pattern_culture()?;
+        let fast = match pattern.find(['*', '?', '[', ']', '`']) {
+            None => Some((pattern.encode_utf16().collect(), false)),
+            Some(index) if index + 1 == pattern.len() && pattern.ends_with('*') => {
+                Some((pattern[..index].encode_utf16().collect(), true))
+            }
+            _ => None,
+        };
+        let units: Vec<_> = pattern.encode_utf16().collect();
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < units.len() {
+            let unit = units[index];
+            index += 1;
+            match unit {
+                42 => tokens.push(PatternToken::Many),
+                63 => tokens.push(PatternToken::One),
+                96 => {
+                    if let Some(unit) = units.get(index) {
+                        tokens.push(PatternToken::Literal(culture.lower(*unit)));
+                        index += 1;
+                    } else if units.len() != 1 {
+                        tokens.push(PatternToken::Literal(96));
+                    }
+                }
+                91 => {
+                    let mut chars = Vec::new();
+                    let mut first = true;
+                    loop {
+                        let Some(mut unit) = units.get(index).copied() else {
+                            return Err(EngineError::new("unclosed wildcard character class"));
+                        };
+                        index += 1;
+                        if unit == 93 && !first {
+                            break;
+                        }
+                        let escaped = unit == 96;
+                        if escaped {
+                            unit = *units
+                                .get(index)
+                                .ok_or_else(|| EngineError::new("unclosed wildcard escape"))?;
+                            index += 1;
+                        }
+                        chars.push((unit, unit == 45 && !escaped));
+                        first = false;
+                    }
+                    let mut selected = Vec::new();
+                    let mut cursor = 0;
+                    while cursor < chars.len() {
+                        let (start, end) = if cursor + 2 < chars.len() && chars[cursor + 1].1 {
+                            let range = (chars[cursor].0, chars[cursor + 2].0);
+                            cursor += 3;
+                            range
+                        } else {
+                            let unit = chars[cursor].0;
+                            cursor += 1;
+                            (unit, unit)
+                        };
+                        if start > end {
+                            return Err(EngineError::new("reversed wildcard character range"));
+                        }
+                        budget.reserve(
+                            (usize::from(end) - usize::from(start) + 1).saturating_mul(4),
+                        )?;
+                        budget
+                            .pattern
+                            .reserve(usize::from(end) - usize::from(start) + 1, 1)?;
+                        selected.extend((start..=end).map(|unit| culture.lower(unit)));
+                    }
+                    selected.sort_unstable();
+                    selected.dedup();
+                    tokens.push(PatternToken::Class(selected));
+                }
+                unit => tokens.push(PatternToken::Literal(culture.lower(unit))),
+            }
+        }
+        Ok(Self {
+            tokens,
+            fast,
+            culture,
+            work: budget.pattern.clone(),
+        })
     }
 
     fn matches(&self, name: &str) -> Result<bool, EngineError> {
-        let suffix = match self {
-            Self::Suffix(suffix) => suffix,
-            Self::Ascii(pattern) => {
-                if !name_is_printable_ascii(name) {
-                    return Err(EngineError::new(
-                        "general provider patterns require ASCII candidate names",
-                    ));
+        self.work.reserve(
+            name.encode_utf16().count().saturating_add(1),
+            self.tokens.len().saturating_add(1),
+        )?;
+        if let Some((pattern, prefix)) = &self.fast {
+            return self.culture.affix(name, pattern, *prefix);
+        }
+        let mut states = vec![false; self.tokens.len() + 1];
+        let mut next = vec![false; states.len()];
+        states[0] = true;
+        let closure = |states: &mut [bool]| {
+            for (index, token) in self.tokens.iter().enumerate() {
+                if states[index] && matches!(token, PatternToken::Many) {
+                    states[index + 1] = true;
                 }
-                return Ok(pattern.is_match(name));
             }
         };
-        if suffix.is_empty() {
-            return Ok(true);
+        closure(&mut states);
+        for unit in name.encode_utf16() {
+            next.fill(false);
+            let unit = self.culture.lower(unit);
+            for (index, token) in self.tokens.iter().enumerate() {
+                if !states[index] {
+                    continue;
+                }
+                let matched = match token {
+                    PatternToken::Many => {
+                        next[index] = true;
+                        false
+                    }
+                    PatternToken::One => true,
+                    PatternToken::Literal(literal) => *literal == unit,
+                    PatternToken::Class(chars) => chars.binary_search(&unit).is_ok(),
+                };
+                if matched {
+                    next[index + 1] = true;
+                }
+            }
+            closure(&mut next);
+            std::mem::swap(&mut states, &mut next);
         }
-        // The admitted suffix is ASCII, but filenames are unrestricted Unicode.
-        // CompareStringOrdinal implements Windows ordinal-ignore-case matching
-        // without applying listing collation's width/kana equivalences.
-        let start = name
-            .char_indices()
-            .rev()
-            .nth(suffix.len() - 1)
-            .map_or(0, |(index, _)| index);
-        #[cfg(windows)]
-        {
-            Ok(component_equal(
-                &Component::Normal(std::ffi::OsStr::new(&name[start..])),
-                &Component::Normal(std::ffi::OsStr::new(suffix)),
-            ))
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(name[start..].eq_ignore_ascii_case(suffix))
-        }
+        Ok(states[self.tokens.len()])
     }
 }
 
-// FileSystemProvider enumerates -Filter with MatchType.Win32, not the
-// PowerShell WildcardPattern used by Path/Include/Exclude. In particular a DOS
-// question mark can consume zero characters at a dot or at the end of a name.
-// A dot preceding a question mark may itself consume zero at the end.
-enum FilterPattern {
-    Leaf(LeafPattern),
-    Dos(Vec<u8>),
+// .NET FileSystemName.TranslateWin32Expression and MatchesWin32Expression:
+// DOS_STAR does not consume the last dot, DOS_QM can be empty at a dot/end,
+// and DOS_DOT can be empty only at the end. Character equality is ordinal,
+// deliberately not the culture-sensitive WildcardPattern normalization above.
+struct FilterPattern {
+    tokens: Vec<u16>,
+    work: PatternBudget,
 }
 
 impl FilterPattern {
     fn parse(pattern: &str, budget: &mut ListingBudget) -> Result<Self, EngineError> {
-        if pattern.is_empty() || pattern == "*.*" {
-            return Ok(Self::Leaf(LeafPattern::Suffix(String::new())));
+        let length = pattern.encode_utf16().count();
+        if length > 1024 || pattern.contains(['\\', '/', ':', '\0']) {
+            return Err(EngineError::new(
+                "Win32 Filter exceeds its bounded component domain",
+            ));
         }
-        if LeafPattern::suffix(pattern) {
-            return Ok(Self::Leaf(LeafPattern::parse(pattern, budget)?));
+        budget.reserve(length.saturating_mul(4).saturating_add(4096))?;
+        if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
+            return Ok(Self {
+                tokens: vec![42],
+                work: budget.pattern.clone(),
+            });
         }
-        if pattern.len() > 255
-            || !name_is_printable_ascii(pattern)
-            || pattern.contains(['\\', '/', ':', '`', '<', '>', '"'])
-            || pattern.ends_with('.')
-            || pattern.contains(".*")
-        {
-            return Err(EngineError::new("unqualified Win32 Filter pattern"));
-        }
-        budget.reserve(pattern.len().saturating_mul(2).saturating_add(4096))?;
-        let mut tokens = pattern.to_ascii_uppercase().into_bytes();
-        for index in 0..tokens.len().saturating_sub(1) {
-            if tokens[index] == b'.' && tokens[index + 1] == b'?' {
-                tokens[index] = b'"';
+        let units: Vec<_> = pattern.encode_utf16().collect();
+        let mut tokens = Vec::new();
+        for (index, unit) in units.iter().copied().enumerate() {
+            match unit {
+                63 => tokens.push(62),
+                46 if index == units.len() - 1 && index > 0 && units[index - 1] == 42 => {
+                    *tokens.last_mut().expect("preceding star exists") = 60;
+                }
+                46 if units
+                    .get(index + 1)
+                    .is_some_and(|unit| matches!(unit, 42 | 63)) =>
+                {
+                    tokens.push(34)
+                }
+                unit => tokens.push(unit),
             }
         }
-        Ok(Self::Dos(tokens))
+        Ok(Self {
+            tokens,
+            work: budget.pattern.clone(),
+        })
     }
 
     fn matches(&self, name: &str) -> Result<bool, EngineError> {
-        let Self::Dos(pattern) = self else {
-            let Self::Leaf(pattern) = self else {
-                unreachable!()
-            };
-            return pattern.matches(name);
-        };
-        if !name_is_printable_ascii(name) {
-            return Err(EngineError::new(
-                "general Win32 Filter requires ASCII candidate names",
-            ));
-        }
-        let name = name.to_ascii_uppercase();
+        self.work.reserve(
+            name.encode_utf16().count().saturating_add(1),
+            self.tokens.len().saturating_add(1),
+        )?;
+        let name: Vec<_> = name.encode_utf16().collect();
+        let last_dot = name.iter().rposition(|unit| *unit == 46);
         let mut states = vec![false; name.len() + 1];
         states[0] = true;
-        for token in pattern {
+        for token in &self.tokens {
             let mut next = vec![false; states.len()];
             for index in 0..states.len() {
                 match token {
-                    b'*' => next[index] = states[index] || (index > 0 && next[index - 1]),
-                    b'"' if index == name.len() => next[index] |= states[index],
-                    b'"' if name.as_bytes()[index] == b'.' => next[index + 1] |= states[index],
-                    b'?' if index == name.len() || name.as_bytes()[index] == b'.' => {
-                        next[index] |= states[index];
+                    42 => next[index] = states[index] || (index > 0 && next[index - 1]),
+                    60 => {
+                        next[index] = states[index]
+                            || (index > 0 && last_dot != Some(index - 1) && next[index - 1])
                     }
-                    b'?' if states[index] => next[index + 1] = true,
-                    token if index < name.len() && *token == name.as_bytes()[index] => {
-                        next[index + 1] |= states[index];
+                    34 if index == name.len() => next[index] |= states[index],
+                    34 if name[index] == 46 => next[index + 1] |= states[index],
+                    62 if index == name.len() || name[index] == 46 => next[index] |= states[index],
+                    62 if states[index] => next[index + 1] = true,
+                    token if index < name.len() && ordinal_unit_equal(*token, name[index]) => {
+                        next[index + 1] |= states[index]
                     }
                     _ => {}
                 }
@@ -852,9 +920,143 @@ impl FilterPattern {
     }
 }
 
+struct PathPattern {
+    pattern: LeafPattern,
+    include_pattern: Option<LeafPattern>,
+    prefilter: Option<FilterPattern>,
+    all: bool,
+}
+
+impl PathPattern {
+    fn parse(
+        text: &str,
+        args: &BoundArgs,
+        budget: &mut ListingBudget,
+    ) -> Result<Self, EngineError> {
+        // LocationGlobber converts MSH escaping before constructing its
+        // WildcardPattern. This historical conversion is deliberately different
+        // from the direct WildcardPattern used by Include/Exclude.
+        let mut converted = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '`' if chars.peek() == Some(&'`') => {
+                    chars.next();
+                    converted.push('`');
+                }
+                '`' => converted.push('\\'),
+                '\\' => converted.push_str("\\\\"),
+                ch => converted.push(ch),
+            }
+        }
+        let pattern = LeafPattern::parse(&converted, budget)?;
+        let include_pattern = text
+            .contains('`')
+            .then(|| LeafPattern::parse(text, budget))
+            .transpose()?;
+        let prefilter = if text.contains('`')
+            || (!recursive(args)
+                && args.get("filter").is_some_and(
+                    |value| matches!(value, Value::String(value) if !value.is_empty()),
+                )) {
+            None
+        } else {
+            let converted = regex::Regex::new(r"\[.*?\]")
+                .expect("fixed conversion regex")
+                .replace_all(text, "?");
+            Some(FilterPattern::parse(&converted, budget)?)
+        };
+        Ok(Self {
+            pattern,
+            include_pattern,
+            prefilter,
+            all: text == "*",
+        })
+    }
+
+    fn matches(&self, name: &str) -> Result<bool, EngineError> {
+        Ok(self
+            .prefilter
+            .as_ref()
+            .map(|filter| filter.matches(name))
+            .transpose()?
+            .unwrap_or(true)
+            && self.pattern.matches(name)?)
+    }
+
+    fn normalized(&self, name: &str) -> Result<bool, EngineError> {
+        self.include_pattern
+            .as_ref()
+            .unwrap_or(&self.pattern)
+            .matches(name)
+    }
+}
+
+fn ordinal_unit_equal(left: u16, right: u16) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                left: *const u16,
+                left_len: i32,
+                right: *const u16,
+                right_len: i32,
+                ignore_case: i32,
+            ) -> i32;
+        }
+        // SAFETY: both pointers refer to exactly one live UTF-16 code unit.
+        unsafe { CompareStringOrdinal(&left, 1, &right, 1, 1) == 2 }
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+            || (left < 128 && right < 128 && (left as u8).eq_ignore_ascii_case(&(right as u8)))
+    }
+}
+
 struct ReadSource {
     path: PathBuf,
-    pattern: Option<LeafPattern>,
+    pattern: Option<PathPattern>,
+    globbed: bool,
+}
+
+fn has_provider_wildcards(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            chars.next();
+        } else if matches!(ch, '*' | '?' | '[' | ']') {
+            return true;
+        }
+    }
+    false
+}
+
+fn unescape_path(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            match chars.next() {
+                Some(next) if matches!(next, '*' | '?' | '[' | ']' | '`') => result.push(next),
+                Some(next) => {
+                    result.push('`');
+                    result.push(next);
+                }
+                None => result.push('`'),
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+fn provider_literal_path(text: &str, context: &Context) -> Result<PathBuf, EngineError> {
+    let text = unescape_path(text);
+    validate_path_text(&text.replace(['[', ']'], "_"))?;
+    normalize_local_path(&text, context)
 }
 
 fn read_source(
@@ -865,21 +1067,14 @@ fn read_source(
     budget: &mut ListingBudget,
 ) -> Result<ReadSource, EngineError> {
     let literal = args.get("literalpath").is_some();
-    if !literal && text.contains('`') {
-        return Err(EngineError::new("unqualified filesystem wildcard syntax"));
-    }
-    if !literal && text.contains(['*', '?', '[']) {
-        if recursive(args) && !args.flag("name") {
-            return Err(EngineError::new(
-                "recursive wildcard Path object ordering requires pwsh; use a literal root and -Filter",
-            ));
-        }
+    if !literal && has_provider_wildcards(text) {
         let (parent, leaf) = text
             .rfind(['\\', '/'])
             .map_or((".", text), |index| (&text[..=index], &text[index + 1..]));
         return Ok(ReadSource {
-            path: local_path(parent, context)?,
-            pattern: Some(LeafPattern::parse(leaf, budget)?),
+            path: provider_literal_path(parent, context)?,
+            pattern: Some(PathPattern::parse(leaf, args, budget)?),
+            globbed: false,
         });
     }
     // Brackets are ordinary filename characters with -LiteralPath.
@@ -888,11 +1083,13 @@ fn read_source(
         return Ok(ReadSource {
             path: normalize_local_path(text, context)?,
             pattern: None,
+            globbed: false,
         });
     }
     Ok(ReadSource {
-        path: local_path(text, context)?,
+        path: provider_literal_path(text, context)?,
         pattern: None,
+        globbed: false,
     })
 }
 
@@ -907,6 +1104,9 @@ struct ReadQuery<'a> {
     visited: usize,
     entries: Vec<Entry>,
     output: CommandOutput,
+    resolving: bool,
+    path_manual: bool,
+    normalized_pattern: bool,
 }
 
 fn read_query(
@@ -938,17 +1138,9 @@ fn read_query(
     };
     let include = patterns("include")?;
     let exclude = patterns("exclude")?;
-    if !args.flag("name")
-        && (!include.is_empty() || !exclude.is_empty())
-        && (args.flag("file") || args.flag("directory") || args.flag("hidden"))
-    {
-        return Err(EngineError::new(
-            "object Include/Exclude with attribute switches requires provider engine parity",
-        ));
-    }
     let collator = if name == "get-childitem"
         || (args.get("literalpath").is_none()
-            && paths.iter().any(|path| path.contains(['*', '?', '['])))
+            && paths.iter().any(|path| has_provider_wildcards(path)))
     {
         Some(listing_profile(context)?)
     } else {
@@ -965,45 +1157,97 @@ fn read_query(
         visited: 0,
         entries: Vec::new(),
         output: CommandOutput::default(),
+        resolving: false,
+        path_manual: false,
+        normalized_pattern: false,
     };
     let mut sources = Vec::new();
     for path in paths {
-        if args.get("literalpath").is_none() && path.contains('`') {
-            return Err(EngineError::new("unqualified filesystem wildcard escape"));
-        }
         let mut group = Vec::new();
+        let mut implicit_include = None;
         let parent_end = path.rfind(['\\', '/']);
         if args.get("literalpath").is_none()
-            && parent_end.is_some_and(|end| path[..end].contains(['*', '?', '[']))
+            && parent_end.is_some_and(|end| has_provider_wildcards(&path[..end]))
         {
-            if recursive(args) {
-                return Err(EngineError::new(
-                    "recursive intermediate wildcard ordering requires pwsh",
-                ));
-            }
             let end = parent_end.unwrap();
             let leaf = &path[end + 1..];
-            if leaf.is_empty() || leaf == "." || leaf == ".." {
+            if leaf == "." || leaf == ".." {
                 return Err(EngineError::new("unqualified intermediate wildcard suffix"));
             }
             for parent in query.parents(&path[..end], 0)? {
+                if leaf.is_empty() {
+                    group.push(ReadSource {
+                        path: parent,
+                        pattern: None,
+                        globbed: true,
+                    });
+                    continue;
+                }
                 let mut source = read_source(name, leaf, args, context, query.budget)?;
                 source.path = if source.pattern.is_some() {
                     parent
                 } else {
-                    parent.join(leaf)
+                    parent.join(unescape_path(leaf))
                 };
+                source.globbed = true;
                 group.push(source);
+            }
+            if recursive(args) && query.include.is_empty() && !leaf.is_empty() {
+                let roots = query.resolve_roots(&group)?;
+                if !roots.is_empty() && roots.iter().all(|entry| is_directory(&entry.metadata)) {
+                    group = roots
+                        .into_iter()
+                        .map(|entry| ReadSource {
+                            path: entry.path,
+                            pattern: None,
+                            globbed: true,
+                        })
+                        .collect();
+                } else {
+                    // NormalizePathForChildItemRecursion moves the final leaf
+                    // into Include before globbing its parent. That parent glob
+                    // can resolve files as well as directories.
+                    let parent = &path[..end];
+                    group.clear();
+                    let split = parent.rfind(['\\', '/']);
+                    if let Some(split) =
+                        split.filter(|split| has_provider_wildcards(&parent[..*split]))
+                    {
+                        for root in query.parents(&parent[..split], 0)? {
+                            let mut source = read_source(
+                                name,
+                                &parent[split + 1..],
+                                args,
+                                context,
+                                query.budget,
+                            )?;
+                            source.path = if source.pattern.is_some() {
+                                root
+                            } else {
+                                root.join(unescape_path(&parent[split + 1..]))
+                            };
+                            source.globbed = true;
+                            group.push(source);
+                        }
+                    } else {
+                        group.push(read_source(name, parent, args, context, query.budget)?);
+                    }
+                    implicit_include = Some(LeafPattern::parse(leaf, query.budget)?);
+                }
             }
         } else {
             group.push(read_source(name, &path, args, context, query.budget)?);
         }
-        sources.push(group);
+        sources.push((group, implicit_include));
     }
-    for group in sources {
+    for (group, implicit_include) in sources {
+        let saved_include =
+            implicit_include.map(|pattern| std::mem::replace(&mut query.include, vec![pattern]));
         let first = query.entries.len();
         for source in group {
             context.check_cancelled()?;
+            query.path_manual = source.globbed && recursive(args);
+            query.normalized_pattern = false;
             let metadata = fs::symlink_metadata(&source.path);
             match metadata {
                 Ok(metadata)
@@ -1012,24 +1256,61 @@ fn read_query(
                         && !is_directory(&metadata) => {}
                 Ok(metadata)
                     if source.pattern.is_some()
-                        || (name == "get-childitem" && is_directory(&metadata)) =>
+                        || (name == "get-childitem"
+                            && is_directory(&metadata)
+                            && (!source.globbed || recursive(args) || query.manual_objects())) =>
                 {
                     if is_link(&metadata) {
                         return Err(EngineError::new(
                             "enumeration of a reparse-point root requires pwsh",
                         ));
                     }
-                    if query.manual_objects() && !recursive(args) {
-                        if source.pattern.is_some() {
-                            return Err(EngineError::new(
-                                "nonrecursive wildcard object Include/Exclude requires pwsh",
-                            ));
-                        }
-                        if args.get("literalpath").is_none()
-                            && !query.included(&source.path, false)?
+                    if let Some(pattern) = source.pattern.as_ref().filter(|_| {
+                        name == "get-childitem" && (recursive(args) || query.manual_objects())
+                    }) {
+                        if recursive(args)
+                            && pattern.all
+                            && (args.flag("file") || args.flag("directory"))
+                            && !source.globbed
                         {
+                            query.directory(&source.path, &source.path, None, 0)?;
                             continue;
                         }
+                        let start = query.entries.len();
+                        query.resolving = true;
+                        query.directory(&source.path, &source.path, Some(pattern), 0)?;
+                        query.resolving = false;
+                        let matched: Vec<_> = query.entries.drain(start..).collect();
+                        let all_directories = !matched.is_empty()
+                            && matched.iter().all(|entry| is_directory(&entry.metadata));
+                        if !recursive(args) || !query.include.is_empty() || all_directories {
+                            query.path_manual = recursive(args);
+                            for entry in matched {
+                                if is_directory(&entry.metadata) {
+                                    if is_link(&entry.metadata) {
+                                        return Err(EngineError::new("engine wildcard recursion would follow a directory link"));
+                                    }
+                                    query.directory(&entry.path, &entry.path, None, 0)?;
+                                } else if query.included(&entry.path, false)? {
+                                    query.retain(
+                                        &entry.path,
+                                        &entry.metadata,
+                                        file_name(&entry.path)?.into(),
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+                        query.path_manual = source.globbed || !pattern.all;
+                        query.normalized_pattern = true;
+                    }
+                    if query.manual_objects()
+                        && !recursive(args)
+                        && source.pattern.is_none()
+                        && args.get("literalpath").is_none()
+                        && !query.included(&source.path, false)?
+                    {
+                        continue;
                     }
                     query.directory(&source.path, &source.path, source.pattern.as_ref(), 0)?;
                 }
@@ -1038,7 +1319,11 @@ fn read_query(
                 }
                 Ok(metadata) if selected(&metadata, args, &source.path) => {
                     // Provider -Filter applies to enumeration, not an explicit file.
-                    if query.included(&source.path, false)? {
+                    if query.included(&source.path, false)?
+                        && (!source.globbed
+                            || recursive(args)
+                            || query.matches(&source.path, None)?)
+                    {
                         query.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
                     }
                 }
@@ -1077,13 +1362,46 @@ fn read_query(
             query.entries.truncate(first);
             push_value(&mut query.output, Value::Bool(exists), context)?;
         }
+        if let Some(include) = saved_include {
+            query.include = include;
+        }
     }
     Ok((query.entries, query.output))
 }
 
 impl ReadQuery<'_> {
+    fn resolve_roots(&mut self, sources: &[ReadSource]) -> Result<Vec<Entry>, EngineError> {
+        let start = self.entries.len();
+        self.resolving = true;
+        for source in sources {
+            let metadata = fs::symlink_metadata(&source.path)?;
+            if source.pattern.is_some() {
+                if is_link(&metadata) {
+                    return Err(EngineError::new(
+                        "glob root would traverse a directory link",
+                    ));
+                }
+                self.directory(&source.path, &source.path, source.pattern.as_ref(), 0)?;
+            } else {
+                self.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
+            }
+        }
+        self.resolving = false;
+        Ok(self.entries.drain(start..).collect())
+    }
+
     fn manual_objects(&self) -> bool {
-        !self.args.flag("name") && (!self.include.is_empty() || !self.exclude.is_empty())
+        !self.resolving
+            && !self.args.flag("name")
+            && (self.path_manual || !self.include.is_empty() || !self.exclude.is_empty())
+    }
+
+    fn descend(&self, depth: usize) -> bool {
+        !self.resolving && descend(self.args, depth)
+    }
+
+    fn selected(&self, metadata: &Metadata, path: &Path) -> bool {
+        (self.resolving && recursive(self.args)) || selected(metadata, self.args, path)
     }
 
     fn parents(&mut self, text: &str, depth: usize) -> Result<Vec<PathBuf>, EngineError> {
@@ -1093,24 +1411,53 @@ impl ReadQuery<'_> {
                 "filesystem path expansion depth limit exceeded",
             ));
         }
-        if !text.contains(['*', '?', '[']) {
-            return Ok(vec![local_path(text, self.context)?]);
+        if !has_provider_wildcards(text) {
+            return Ok(vec![provider_literal_path(text, self.context)?]);
         }
         let (parent, leaf) = text
             .rfind(['\\', '/'])
             .map_or((".", text), |end| (&text[..=end], &text[end + 1..]));
-        if leaf.is_empty() || leaf == "." || leaf == ".." {
+        if leaf.is_empty() {
             return Err(EngineError::new(
                 "unqualified intermediate wildcard component",
             ));
         }
         // Drop the trailing separator before recursively resolving the parent.
-        let parent = if parent.contains(['*', '?', '[']) {
+        let parent = if has_provider_wildcards(parent) {
             parent.trim_end_matches(['\\', '/'])
         } else {
             parent
         };
-        let pattern = LeafPattern::parse(leaf, self.budget)?;
+        if leaf == "." || leaf == ".." {
+            let mut result: Vec<PathBuf> = Vec::new();
+            for mut path in self.parents(parent, depth + 1)? {
+                if leaf == ".." {
+                    path.pop();
+                }
+                let mut duplicate = false;
+                for existing in &result {
+                    self.context.check_cancelled()?;
+                    self.visited += 1;
+                    if self.visited > self.context.limits.max_steps {
+                        return Err(EngineError::new(
+                            "relative glob de-duplication step limit exceeded",
+                        ));
+                    }
+                    if component_equal(
+                        &Component::Normal(existing.as_os_str()),
+                        &Component::Normal(path.as_os_str()),
+                    ) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if !duplicate {
+                    result.push(path);
+                }
+            }
+            return Ok(result);
+        }
+        let pattern = PathPattern::parse(leaf, self.args, self.budget)?;
         let mut result = Vec::new();
         for parent in self.parents(parent, depth + 1)? {
             let metadata = fs::symlink_metadata(&parent)?;
@@ -1164,19 +1511,26 @@ impl ReadQuery<'_> {
         Ok(result)
     }
 
-    fn matches(&self, path: &Path, pattern: Option<&LeafPattern>) -> Result<bool, EngineError> {
+    fn matches(&self, path: &Path, pattern: Option<&PathPattern>) -> Result<bool, EngineError> {
         let name = file_name(path)?;
         Ok(pattern
-            .map(|pattern| pattern.matches(name))
+            .map(|pattern| {
+                if self.normalized_pattern {
+                    pattern.normalized(name)
+                } else {
+                    pattern.matches(name)
+                }
+            })
             .transpose()?
             .unwrap_or(true)
-            && self
-                .filter
-                .as_ref()
-                .map(|filter| filter.matches(name))
-                .transpose()?
-                .unwrap_or(true)
-            && self.included(path, true)?)
+            && ((self.resolving && recursive(self.args))
+                || (self
+                    .filter
+                    .as_ref()
+                    .map(|filter| filter.matches(name))
+                    .transpose()?
+                    .unwrap_or(true)
+                    && self.included(path, true)?)))
     }
 
     fn included(&self, path: &Path, enumerated: bool) -> Result<bool, EngineError> {
@@ -1222,7 +1576,8 @@ impl ReadQuery<'_> {
 }
 
 fn recursive(args: &BoundArgs) -> bool {
-    args.flag("recurse") || args.get("depth").is_some()
+    args.get("recurse")
+        .map_or(args.get("depth").is_some(), |_| args.flag("recurse"))
 }
 
 fn descend(args: &BoundArgs, depth: usize) -> bool {
@@ -1235,6 +1590,32 @@ fn descend(args: &BoundArgs, depth: usize) -> bool {
 struct ListingBudget {
     retained: usize,
     limit: usize,
+    pattern: PatternBudget,
+}
+
+#[derive(Clone)]
+struct PatternBudget {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    steps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+}
+
+impl PatternBudget {
+    fn reserve(&self, names: usize, tokens: usize) -> Result<(), EngineError> {
+        use std::sync::atomic::Ordering;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(EngineError::new("filesystem pattern matching cancelled"));
+        }
+        let cost = names
+            .checked_mul(tokens)
+            .ok_or_else(|| EngineError::new("filesystem pattern step limit exceeded"))?;
+        self.steps
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
+                steps.checked_add(cost).filter(|steps| *steps <= self.limit)
+            })
+            .map_err(|_| EngineError::new("filesystem pattern step limit exceeded"))?;
+        Ok(())
+    }
 }
 
 impl ListingBudget {
@@ -1242,6 +1623,11 @@ impl ListingBudget {
         Self {
             retained: 0,
             limit: context.limits.max_output_bytes,
+            pattern: PatternBudget {
+                cancelled: context.cancelled.clone(),
+                steps: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                limit: context.limits.max_steps,
+            },
         }
     }
 
@@ -1418,6 +1804,29 @@ pub(crate) fn ordering_keys(
 }
 
 impl ListingCollator {
+    fn lower(&self, unit: u16) -> u16 {
+        #[cfg(windows)]
+        {
+            self.native.lower(unit)
+        }
+        #[cfg(not(windows))]
+        {
+            unit
+        }
+    }
+
+    fn affix(&self, name: &str, pattern: &[u16], prefix: bool) -> Result<bool, EngineError> {
+        #[cfg(windows)]
+        {
+            self.native.affix(name, pattern, prefix)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, pattern, prefix);
+            Err(EngineError::new("Windows ICU is unavailable"))
+        }
+    }
+
     fn sort_key(&self, name: &str, budget: &mut ListingBudget) -> Result<Vec<u8>, EngineError> {
         #[cfg(windows)]
         {
@@ -1430,6 +1839,19 @@ impl ListingCollator {
                 "native Windows ICU collation is unavailable",
             ))
         }
+    }
+}
+
+fn pattern_culture() -> Result<ListingCollator, EngineError> {
+    #[cfg(windows)]
+    {
+        Ok(ListingCollator {
+            native: windows_icu::Collator::open()?,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Err(EngineError::new("provider wildcards require Windows ICU"))
     }
 }
 
@@ -1450,6 +1872,11 @@ mod windows_icu {
     type Normalizer = unsafe extern "C" fn(*mut i32) -> *const c_void;
     type RawDecomposition =
         unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32;
+    type Lower = unsafe extern "C" fn(i32) -> i32;
+    type Compare = unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32;
+    type Elements = unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32) -> *mut c_void;
+    type NextElement = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+    type Strength = unsafe extern "C" fn(*const c_void) -> i32;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1500,6 +1927,12 @@ mod windows_icu {
         handle: *mut c_void,
         close: Close,
         key: SortKey,
+        lower: Lower,
+        compare: Compare,
+        elements: Elements,
+        next_element: NextElement,
+        close_elements: Close,
+        strength: Strength,
     }
 
     impl Collator {
@@ -1546,6 +1979,23 @@ mod windows_icu {
                     ),
                 )
             };
+            // SAFETY: ICU C exports have these signatures and module stays owned.
+            let (lower, compare, elements, next_element, close_elements, strength) = unsafe {
+                (
+                    std::mem::transmute::<*mut c_void, Lower>(module.symbol(b"u_tolower\0")?),
+                    std::mem::transmute::<*mut c_void, Compare>(module.symbol(b"ucol_strcoll\0")?),
+                    std::mem::transmute::<*mut c_void, Elements>(
+                        module.symbol(b"ucol_openElements\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, NextElement>(module.symbol(b"ucol_next\0")?),
+                    std::mem::transmute::<*mut c_void, Close>(
+                        module.symbol(b"ucol_closeElements\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, Strength>(
+                        module.symbol(b"ucol_getStrength\0")?,
+                    ),
+                )
+            };
             let mut status = 0;
             // SAFETY: locale is static ASCII; status is writable and live.
             let handle = unsafe { open(c"en_US".as_ptr(), &mut status) };
@@ -1561,6 +2011,12 @@ mod windows_icu {
                 handle,
                 close,
                 key,
+                lower,
+                compare,
+                elements,
+                next_element,
+                close_elements,
+                strength,
             };
             let mut actual_version = [0u8; 4];
             let mut actual_library = [0u8; 4];
@@ -1616,6 +2072,103 @@ mod windows_icu {
                 ));
             }
             Ok(collator)
+        }
+
+        pub(super) fn lower(&self, unit: u16) -> u16 {
+            // SAFETY: ICU simple casing accepts every Unicode code point and
+            // leaves surrogate code units unchanged, like TextInfo.ToLower(char).
+            unsafe { (self.lower)(i32::from(unit)) as u16 }
+        }
+
+        pub(super) fn affix(
+            &self,
+            name: &str,
+            pattern: &[u16],
+            prefix: bool,
+        ) -> Result<bool, EngineError> {
+            let name: Vec<_> = name.encode_utf16().collect();
+            if !prefix {
+                // SAFETY: exact live UTF-16 spans and an owned collator.
+                return Ok(unsafe {
+                    (self.compare)(
+                        self.handle,
+                        pattern.as_ptr(),
+                        pattern.len() as i32,
+                        name.as_ptr(),
+                        name.len() as i32,
+                    ) == 0
+                });
+            }
+            if pattern.is_empty() {
+                return Ok(true);
+            }
+            let mut status = 0;
+            // The simple affix algorithm mirrors .NET's ICU collation-element
+            // prefix comparison, including the following-combining-mark check.
+            // SAFETY: both UTF-16 buffers outlive both iterators.
+            let left = unsafe {
+                (self.elements)(
+                    self.handle,
+                    pattern.as_ptr(),
+                    pattern.len() as i32,
+                    &mut status,
+                )
+            };
+            if left.is_null() || status > 0 {
+                if !left.is_null() {
+                    unsafe { (self.close_elements)(left) };
+                }
+                return Err(EngineError::new("ICU wildcard prefix iterator failed"));
+            }
+            let right = unsafe {
+                (self.elements)(self.handle, name.as_ptr(), name.len() as i32, &mut status)
+            };
+            if right.is_null() || status > 0 {
+                unsafe {
+                    (self.close_elements)(left);
+                    if !right.is_null() {
+                        (self.close_elements)(right);
+                    }
+                }
+                return Err(EngineError::new("ICU wildcard prefix iterator failed"));
+            }
+            let mask = if unsafe { (self.strength)(self.handle) } == 1 {
+                -256i32
+            } else {
+                -1i32
+            };
+            let (mut advance_left, mut advance_right) = (true, true);
+            let (mut a, mut b) = (0, 0);
+            let result = loop {
+                if advance_left {
+                    a = unsafe { (self.next_element)(left, &mut status) };
+                }
+                if advance_right {
+                    b = unsafe { (self.next_element)(right, &mut status) };
+                }
+                advance_left = true;
+                advance_right = true;
+                if status > 0 {
+                    break Err(EngineError::new("ICU wildcard prefix comparison failed"));
+                }
+                if a == -1 {
+                    break Ok(b == -1
+                        || b == 0
+                        || !((b as u32 & 0xffff0000) == 0 && (b & 0xff00) != 0));
+                } else if a == 0 {
+                    advance_right = false;
+                } else if b == 0 {
+                    advance_left = false;
+                } else if (a & mask) != (b & mask) {
+                    break Ok(false);
+                }
+            };
+            // SAFETY: each successful open is closed exactly once.
+            unsafe {
+                (self.close_elements)(right);
+                (self.close_elements)(left);
+            }
+            result
         }
 
         pub(super) fn sort_key(
@@ -1836,7 +2389,7 @@ impl ReadQuery<'_> {
         &mut self,
         root: &Path,
         path: &Path,
-        pattern: Option<&LeafPattern>,
+        pattern: Option<&PathPattern>,
         depth: usize,
     ) -> Result<(), EngineError> {
         self.context.check_cancelled()?;
@@ -1895,8 +2448,7 @@ impl ReadQuery<'_> {
             let visible = self.args.flag("force")
                 || self.args.flag("hidden")
                 || !hidden(&metadata, Path::new(&name));
-            if visible && descend(self.args, depth) && is_directory(&metadata) && is_link(&metadata)
-            {
+            if visible && self.descend(depth) && is_directory(&metadata) && is_link(&metadata) {
                 // -Name uses engine-side recursion, unlike object enumeration:
                 // it can follow directory links even without -FollowSymlink.
                 // Non-symlink reparse tags also have provider-specific traversal.
@@ -1909,9 +2461,8 @@ impl ReadQuery<'_> {
                     ));
                 }
             }
-            let traverse =
-                descend(self.args, depth) && is_directory(&metadata) && !is_link(&metadata);
-            if !visible || (!traverse && !selected(&metadata, self.args, Path::new(&name))) {
+            let traverse = self.descend(depth) && is_directory(&metadata) && !is_link(&metadata);
+            if !visible || (!traverse && !self.selected(&metadata, Path::new(&name))) {
                 continue;
             }
             // Account for full-path/name buffers, the retained result copy,
@@ -1945,9 +2496,7 @@ impl ReadQuery<'_> {
         });
         for entry in &entries {
             self.context.check_cancelled()?;
-            if selected(&entry.metadata, self.args, &entry.path)
-                && self.matches(&entry.path, pattern)?
-            {
+            if self.selected(&entry.metadata, &entry.path) && self.matches(&entry.path, pattern)? {
                 let name = if recursive(self.args) {
                     path_text(entry.path.strip_prefix(root).map_err(|_| {
                         EngineError::new("filesystem result escaped its enumeration root")
@@ -1958,14 +2507,14 @@ impl ReadQuery<'_> {
                 self.retain(&entry.path, &entry.metadata, name.into())?;
             }
             if self.manual_objects()
-                && descend(self.args, depth)
+                && self.descend(depth)
                 && is_directory(&entry.metadata)
                 && !is_link(&entry.metadata)
             {
                 self.directory(root, &entry.path, pattern, depth + 1)?;
             }
         }
-        if descend(self.args, depth) && !self.manual_objects() {
+        if self.descend(depth) && !self.manual_objects() {
             if !self.args.flag("name") {
                 // Provider object recursion visits directories in filesystem
                 // enumeration order; engine -Name recursion uses collated names.
@@ -3186,8 +3735,8 @@ mod tests {
             .err()
             .unwrap()
             .message
-            .contains("count"));
-        context.limits.max_steps = 100;
+            .contains("limit"));
+        context.limits.max_steps = 10000;
         context.limits.max_output_bytes = 8192;
         assert!(execute("get-childitem", &args, &[], &mut context)
             .err()
@@ -3202,6 +3751,13 @@ mod tests {
             .message
             .contains("depth"));
         context.limits.max_depth = 64;
+        context.limits.max_steps = 100;
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("pattern step"));
+        context.limits.max_steps = 10000;
         assert!(execute("get-childitem", &args, &[], &mut context)
             .unwrap()
             .values

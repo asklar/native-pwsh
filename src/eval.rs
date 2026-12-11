@@ -1083,6 +1083,7 @@ impl Evaluator<'_> {
         if bound.positional.len() > spec.max_positionals {
             return Err(EngineError::new("too many positional arguments"));
         }
+        crate::intrinsics::filesystem::normalize_arguments(command, &mut bound);
         Ok(bound)
     }
 

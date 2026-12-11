@@ -646,10 +646,6 @@ fn filesystem_unproven_forms_delegate_in_dead_branches_before_effects() {
     for command in [
         "Get-ChildItem 'listing' -Depth -1",
         "Get-ChildItem 'listing' -FollowSymlink -Recurse",
-        "Get-ChildItem 'listing' -Include '*.txt' -File",
-        r"Get-ChildItem 'listing\*.txt' -Recurse",
-        r"Get-ChildItem '*\*.txt' -Recurse -Name",
-        "Get-ChildItem 'listing' -Filter 'a.*'",
         r"Get-Item 'listing\[z-a]*.txt'",
         r"Get-Item 'listing\missing\*.txt'",
     ] {
@@ -769,20 +765,10 @@ fn filesystem_v1_unqualified_patterns_reject_upfront_without_effects() {
     fs::write(fixture.root.join("listing\\雪.txt"), b"owned").unwrap();
     fixture.initial = snapshot(&fixture.root);
     for command in [
-        r"Get-ChildItem 'listing\a*' -Name",
-        r"Get-ChildItem 'listing' -Filter 'a?.txt' -Name",
-        r"Get-ChildItem 'listing' -Include 'a*' -Name",
         r"Get-ChildItem 'listing' -Depth -1",
         r"Get-ChildItem 'listing' -Depth 4294967296",
         r"Get-ChildItem 'listing' -Depth 'one'",
-        r"Get-ChildItem 'listing' -Depth 1 -Recurse:$false",
-        r"Get-ChildItem 'listing' -Filter 'a.*' -Name",
-        r"Get-ChildItem 'listing\*' -Include '*.txt'",
-        r"Get-ChildItem 'listing' -Recurse -Include '*.txt' -Directory",
         r"Get-Item 'listing\[z-a]*'",
-        r"Get-ChildItem 'listing\*\*.txt' -Recurse -Name",
-        r"Get-ChildItem 'listing\*\..\*.txt' -Name",
-        r"Get-ChildItem 'listing\*\.\*.txt' -Name",
         r"Get-ChildItem 'listing`a\*\*.txt' -Name",
         r"Test-Path -Path 'listing',7",
         r"Get-Item -Path 'listing\alpha.txt','listing\missing.txt'",
@@ -805,6 +791,101 @@ fn filesystem_v1_unqualified_patterns_reject_upfront_without_effects() {
         assert_eq!(rejected.status.code(), Some(65), "{command}");
         assert!(rejected.stdout.is_empty(), "{command}");
         assert_eq!(snapshot(&fixture.root), fixture.initial, "{command}");
+    }
+}
+
+#[test]
+fn filesystem_unicode_escapes_binding_and_manual_order_match_pwsh() {
+    let mut fixture = Fixture::new("filesystem-v1-unicode-patterns");
+    for directory in [
+        "listing\\first\\deep",
+        "listing\\é-dir",
+        "listing\\literal[1]",
+    ] {
+        fs::create_dir_all(fixture.root.join(directory)).unwrap();
+    }
+    for name in [
+        "listing\\é.txt",
+        "listing\\e\u{301}.txt",
+        "listing\\雪.txt",
+        "listing\\🦀.txt",
+        "listing\\ascii.k",
+        "listing\\kelvin.K",
+        "listing\\ascii.i",
+        "listing\\dotless.ı",
+        "listing\\dotted.İ",
+        "listing\\literal[1].txt",
+        "listing\\tick`name.txt",
+        "listing\\extensionless",
+        "listing\\first\\a.txt",
+        "listing\\first\\deep\\last.txt",
+        "listing\\é-dir\\child.txt",
+        "listing\\literal[1]\\inside.txt",
+    ] {
+        fs::write(fixture.root.join(name), b"payload").unwrap();
+    }
+    fixture.initial = snapshot(&fixture.root);
+    for source in [
+        r"Get-ChildItem 'listing\é*' -Name",
+        r"Get-ChildItem 'listing\*é*' -Name",
+        r"Get-ChildItem 'listing\?.txt' -Name",
+        r"Get-ChildItem 'listing\??.txt' -Name",
+        r"Get-ChildItem 'listing\[é雪]*' -Name",
+        r"Get-ChildItem 'listing' -Include 'é*' -Name",
+        r"Get-ChildItem 'listing' -Include '*.k','*.i' -Name",
+        r"Get-ChildItem 'listing\*.k' -Name",
+        r"Get-ChildItem 'listing' -Filter '*.k' -Name",
+        r"Get-ChildItem 'listing' -Filter 'é*' -Name",
+        r"Get-ChildItem 'listing' -Filter '?.txt' -Name",
+        r"Get-ChildItem 'listing' -Filter '*.' -Name",
+        r"Get-ChildItem 'listing' -Filter 'extensionless.*' -Name",
+        r"Get-ChildItem 'listing\literal`[1`].txt' -Name",
+        r"Get-Item 'listing\literal`[1`].txt' | Select-Object -ExpandProperty Name",
+        r"Test-Path 'listing\literal`[1`].txt'",
+        r"Get-ChildItem 'listing\literal`[1`]\*.txt' -Name",
+        r"Get-ChildItem 'listing\tick``*.txt' -Name",
+        r"Get-ChildItem 'listing\tick`name.txt' -Name",
+        r"Get-ChildItem 'listing\tick``name.txt' -Name",
+        r"Get-ChildItem 'listing\tick``*.txt' -Recurse -Name",
+        r"Get-ChildItem 'listing\literal`[?`].txt' -Recurse -Name",
+        r"Get-ChildItem 'listing' -Include 'tick``*.txt' -Name",
+        r"Get-ChildItem 'listing\literal`[?`].txt' -Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Recurse:$false -Name",
+        r"Get-ChildItem 'listing' -Recurse:$false -Depth 1 -Name",
+        r"gci 'listing' -Recurse:$false -Depth 1 -Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Recurse:$false | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Recurse:$false -Depth 1 | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*' -Include '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*' -Exclude '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Recurse -Include '*' -File | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Recurse -Exclude '*.txt' -Directory | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*.txt' -Recurse | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\f*' -Recurse | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*' -Recurse | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*.txt' -Depth 1 | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*\*.txt' -Recurse -Name",
+        r"Get-ChildItem 'listing\*\*.txt' -Recurse | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*' -Recurse -Filter '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*.txt' -Recurse -Include 'a*' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing\*.[k]' -Name",
+        r"Get-ChildItem 'listing' -Include 'é.txt','e*' -Name",
+        r"Get-ChildItem 'listing\*\..\*.txt' -Name",
+        r"Get-ChildItem 'listing\*\.\*.txt' -Name",
+        r"Get-ChildItem 'listing\f*\' -Name",
+        r"Get-ChildItem 'listing\f*\deep' -Name",
+        r"Get-ChildItem 'listing\f*\deep' -Recurse | Select-Object -ExpandProperty Name",
+    ] {
+        fixture.reset();
+        let expected = fixture.reference(source).output().unwrap();
+        let expected_files = snapshot(&fixture.root);
+        fixture.reset();
+        let actual = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &expected);
+        assert_file_effects(source, &fixture.root, &expected_files);
     }
 }
 
@@ -841,6 +922,7 @@ fn filesystem_hidden_directories_and_link_cycles_have_paired_native_semantics() 
         ("Get-ChildItem 'listing' -Recurse -Name", "visible-dir\r\nalpha.txt\r\nbeta.log\r\ngamma.txt\r\nvisible-dir\\child.txt\r\n"),
         ("Get-ChildItem 'listing' -Recurse -Hidden -Name", "hidden-dir\r\nhidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
         ("Get-ChildItem 'listing' -Recurse -Hidden -File -Name", "hidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Hidden -Include '*' | Select-Object -ExpandProperty Name", "hidden-dir\r\nsecret.txt\r\nsecret.txt\r\n"),
         ("Get-ChildItem 'listing' -Recurse -Hidden -Force -Name", "hidden-dir\r\nhidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
         ("Get-ChildItem 'listing' -Recurse -Force -Name", "hidden-dir\r\nvisible-dir\r\nalpha.txt\r\nbeta.log\r\ngamma.txt\r\nhidden-dir\\child.txt\r\nhidden-dir\\secret.txt\r\nvisible-dir\\child.txt\r\nvisible-dir\\secret.txt\r\n"),
     ] {
