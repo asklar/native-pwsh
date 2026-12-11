@@ -807,7 +807,7 @@ impl Parser {
                 return Err(self.error("scoped function names are unsupported"));
             }
             self.expect(&TokenKind::Brace)?;
-            self.separators();
+            self.newlines();
             let mut parameters = Vec::new();
             if self.keyword("param") {
                 self.next();
@@ -922,7 +922,7 @@ impl Parser {
                 let op = *op;
                 self.next();
                 self.next();
-                self.separators();
+                self.newlines();
                 let value = self.pipeline()?;
                 return Ok(Statement::Assignment {
                     target,
@@ -1026,18 +1026,18 @@ impl Parser {
                 }),
             };
             self.expect(&TokenKind::Close)?;
-            self.separators();
+            self.newlines();
             let body = self.block()?;
             branches.push((condition, body));
             let saved = self.cursor;
-            self.separators();
+            self.newlines();
             if self.keyword("elseif") {
                 self.next();
                 continue;
             }
             if self.keyword("else") {
                 self.next();
-                self.separators();
+                self.newlines();
                 return Ok(Statement::If {
                     branches,
                     otherwise: self.block()?,
@@ -1062,7 +1062,7 @@ impl Parser {
         self.next();
         let iterable = self.expression(0)?;
         self.expect(&TokenKind::Close)?;
-        self.separators();
+        self.newlines();
         Ok(Statement::Foreach {
             variable,
             iterable,
@@ -1292,7 +1292,7 @@ impl Parser {
     fn argument_expression(&mut self) -> Result<Expr, Unsupported> {
         let mut values = vec![self.argument_atom()?];
         while self.eat(&TokenKind::Comma) {
-            self.separators();
+            self.newlines();
             values.push(self.argument_atom()?);
         }
         Ok(if values.len() == 1 {
@@ -1406,7 +1406,7 @@ impl Parser {
                 break;
             }
             self.next();
-            self.separators();
+            self.newlines();
             let right = if matches!(op, Some(BinaryOp::Is | BinaryOp::IsNot))
                 && self.kind() == &TokenKind::Bracket
             {
@@ -1436,7 +1436,7 @@ impl Parser {
                 .map(Expr::Literal)
                 .ok_or_else(|| self.error("expected an expression")),
             TokenKind::Open => {
-                self.separators();
+                self.newlines();
                 let mut pipeline = self.pipeline()?;
                 self.expect(&TokenKind::Close)?;
                 if pipeline.redirections.is_empty()
@@ -1475,7 +1475,7 @@ impl Parser {
     fn hashtable(&mut self) -> Result<Expr, Unsupported> {
         let mut entries = Vec::new();
         let mut names = BTreeSet::new();
-        self.separators();
+        self.newlines();
         while self.kind() != &TokenKind::EndBrace {
             let key = match self.next() {
                 TokenKind::Word(key) if valid_identifier(&key) => key,
@@ -1486,7 +1486,7 @@ impl Parser {
                 return Err(self.error("duplicate hashtable key"));
             }
             self.expect(&TokenKind::Assign(AssignOp::Set))?;
-            self.separators();
+            self.newlines();
             let pipeline = self.pipeline()?;
             let value = match pipeline.stages.as_slice() {
                 [Stage::Expression(expr)] if pipeline.redirections.is_empty() => expr.clone(),
@@ -6653,6 +6653,47 @@ mod tests {
             "@{a=1;a=2}",
         ] {
             assert!(parse(source).is_err(), "unexpected admission: {source}");
+        }
+    }
+
+    #[test]
+    fn required_grammar_positions_accept_newlines_not_empty_statements() {
+        for source in [
+            "if($true); {'body'}",
+            "if($false){'first'} elseif($true); {'second'}",
+            "if($false){'first'} else; {'second'}",
+            "foreach($value in @('body')); {$value}",
+            "function Emit-Value; {'body'}",
+            "&; {'body'}",
+            "&\n{'body'}",
+            "$value=@{Name=;'body'}",
+            "$value=;'body'",
+            "Write-Output 'first',;'second'",
+            "'first',;'second'",
+            "1 +; 2",
+            "(;'body')",
+            "$value=@{\n;Name='body'}",
+            "function Emit-Unused {if($true); {'body'}}; 'after'",
+            "if($false){$value=;\n'body'}",
+            "if($false){'first'}; else {'second'}",
+            "if($false){'first'}; elseif($true){'second'}",
+            "function Emit-Value {; param($value='body') $value}; Emit-Value",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+        for source in [
+            "if($false)\n{'first'}\nelseif($false)\n{'second'}\nelse\n{'third'}",
+            "foreach($value in @('body'))\n{$value}",
+            "$value=\n1 +\n2",
+            "Write-Output 'first',\n'second'",
+            "'first',\n'second'",
+            "(\n'body')",
+            "$value=@{\nName=\n'body'\n\nOther='other';;}",
+            "function Emit-Value {param($value='body');; $value}; Emit-Value",
+            "function Emit-Value {;; 'body'}; Emit-Value",
+            "& {; 'body'}; @(;'body'); $(;'body')",
+        ] {
+            assert!(parse(source).is_ok(), "{source}");
         }
     }
 

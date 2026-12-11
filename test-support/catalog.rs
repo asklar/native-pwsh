@@ -100,6 +100,19 @@ macro_rules! filesystem_case {
     };
 }
 
+macro_rules! grammar {
+    ($id:literal, $route:ident, $source:literal) => {
+        Case {
+            id: $id,
+            feature: "language:grammar-boundaries",
+            source: $source,
+            route: ExpectedRoute::$route,
+            stdin: None,
+            invocation: Some(&["-NoLogo", "-nop", "-noni", "-Command", $source]),
+        }
+    };
+}
+
 pub fn cases() -> &'static [Case] {
     const CASES: &[Case] = &[
         native!("v1-cross-integer-adapters", "integration:v1", "$a=ConvertFrom-Json '[1,2]' -NoEnumerate; $a.Count -is [int]; $a.LongLength -is [long]; $h=ConvertFrom-Json '{\"Name\":\"x\"}' -AsHashtable; $h.Count -is [int]; $d=ConvertFrom-Json '\"2026-01-02T03:04:05Z\"'; $d.Year -is [int]; $d.Ticks -is [long]; $b=ConvertFrom-Json '18446744073709551616'; $b.Sign -is [int]"),
@@ -182,6 +195,33 @@ pub fn cases() -> &'static [Case] {
         native!("streams-merge-after-file", "streams:v1", "Write-Error 'catalog boom' > 'merged.txt' 2>&1; Get-Content 'merged.txt' -Raw"),
         native!("streams-merge-null", "streams:v1", "Write-Error 'catalog boom' 2>&1 > $null; $?"),
         fallback!("streams-effectful-first", "streams:v1", "'once' >> 'trace.txt'; 1,2 | ForEach-Object { $_; 'unreachable' >> 'trace.txt' } | Select-Object -First 1"),
+        grammar!("grammar-newline-if-chain", Native, "'once' >> 'trace.txt'; if($false)\n{'first'}\nelseif($false)\n{'second'}\nelse\n{'third'}"),
+        grammar!("grammar-newline-foreach", Native, "'once' >> 'trace.txt'; foreach($value in @('first','second'))\n{$value}"),
+        grammar!("grammar-newline-assignment-binary", Native, "'once' >> 'trace.txt'; $value=\n1 +\n2; $value"),
+        grammar!("grammar-newline-commas", Native, "'once' >> 'trace.txt'; Write-Output 'first',\n'second'; 'third',\n'fourth'"),
+        grammar!("grammar-newline-group", Native, "'once' >> 'trace.txt'; (\n'body')"),
+        grammar!("grammar-newline-hash", Native, "'once' >> 'trace.txt'; $value=@{\nName=\n'body'\n\nOther='other';;}; $value.Name; $value.Other"),
+        grammar!("grammar-statement-separators", Native, "function Emit-Value {param($value='function');; $value}; 'once' >> 'trace.txt'; & {; 'block'}; @(;'array'); $(;'subexpression'); Emit-Value"),
+        grammar!("grammar-function-body-separators", Native, "function Emit-Value {;; 'body'}; 'once' >> 'trace.txt'; Emit-Value"),
+        grammar!("grammar-invalid-if-body", Fallback, "'once' >> 'trace.txt'; if($true); {'body'}"),
+        grammar!("grammar-invalid-elseif-body", Fallback, "'once' >> 'trace.txt'; if($false){'first'} elseif($true); {'second'}"),
+        grammar!("grammar-invalid-else-body", Fallback, "'once' >> 'trace.txt'; if($false){'first'} else; {'second'}"),
+        grammar!("grammar-invalid-foreach-body", Fallback, "'once' >> 'trace.txt'; foreach($value in @('body')); {$value}"),
+        grammar!("grammar-invalid-function-body", Fallback, "'once' >> 'trace.txt'; function Emit-Value; {'body'}"),
+        grammar!("grammar-invalid-call-semicolon", Fallback, "'once' >> 'trace.txt'; &; {'body'}"),
+        grammar!("grammar-invalid-call-newline", Fallback, "'once' >> 'trace.txt'; &\n{'body'}"),
+        grammar!("grammar-invalid-hash-rhs", Fallback, "'once' >> 'trace.txt'; $value=@{Name=;'body'}; $value.Name"),
+        grammar!("grammar-invalid-assignment-rhs", Fallback, "'once' >> 'trace.txt'; $value=;'body'; $value"),
+        grammar!("grammar-invalid-argument-comma", Fallback, "'once' >> 'trace.txt'; Write-Output 'first',;'second'"),
+        grammar!("grammar-invalid-expression-comma", Fallback, "'once' >> 'trace.txt'; 'first',;'second'"),
+        grammar!("grammar-invalid-binary-rhs", Fallback, "'once' >> 'trace.txt'; 1 +; 2"),
+        grammar!("grammar-invalid-group-leading", Fallback, "'once' >> 'trace.txt'; (;'body')"),
+        grammar!("grammar-invalid-hash-leading", Fallback, "'once' >> 'trace.txt'; $value=@{\n;Name='body'}; $value.Name"),
+        grammar!("grammar-invalid-unused-body", Fallback, "function Emit-Unused {if($true); {'body'}}; 'once' >> 'trace.txt'; 'done'"),
+        grammar!("grammar-invalid-dead-body", Fallback, "'once' >> 'trace.txt'; if($false){$value=;\n'body'}; 'done'"),
+        grammar!("grammar-command-else", Fallback, "'once' >> 'trace.txt'; if($false){'first'}; else {'second'}; 'done'"),
+        grammar!("grammar-command-elseif", Fallback, "'once' >> 'trace.txt'; if($false){'first'}; elseif($true){'second'}; 'done'"),
+        grammar!("grammar-command-param", Fallback, "function Emit-Value {; param($value='body') $value}; 'once' >> 'trace.txt'; Emit-Value; 'done'"),
         native!("language-function-parameters", "language:v1", "function Emit-Values { param($first='default',$second=$first) $first; $second }; Emit-Values; Emit-Values -second 'named' 'positional'; Emit-Values -first:'colon'"),
         native!("language-function-default-scope", "language:v1", "function Emit-Defaults { param($first=$second,$second=2) \"$first,$second\" }; $second=5; Emit-Defaults; Emit-Defaults -second 7; $second"),
         native!("language-function-dynamic-scope", "language:v1", "function Read-Outer { $value }; function Invoke-Outer { param($value) Read-Outer; $value='child'; Read-Outer }; $value='parent'; Invoke-Outer 'argument'; $value"),
@@ -783,14 +823,9 @@ impl Sandbox {
         self.reset()?;
         let before = snapshot(&self.root.join("slot"))?;
         let mut command = self.command(executable);
-        command.args([
-            "--mode",
-            "native-only",
-            "-nop",
-            "-noni",
-            "-Command",
-            case.source,
-        ]);
+        command
+            .args(["--mode", "native-only"])
+            .args(case.invocation.unwrap_or(&["-nop", "-noni", "-Command", case.source]));
         let output = bounded_output(command, None)?;
         if output.exit_code != Some(65)
             || !output.stdout.is_empty()
@@ -978,7 +1013,9 @@ impl Sandbox {
         if matches!(backend, Backend::Native) && case.route == ExpectedRoute::Fallback {
             let key = (executable.to_path_buf(), case.id);
             if !self.checked_fallbacks.contains(&key) {
-                if case.id.starts_with("json-") || case.feature == "language:v1" {
+                if case.id.starts_with("json-")
+                    || matches!(case.feature, "language:v1" | "language:grammar-boundaries")
+                {
                     self.reject_native_before_effects(executable, case)?;
                 }
                 let mut explain = self.command(executable);
