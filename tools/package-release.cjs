@@ -1,0 +1,84 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+
+function packageRelease(root, destination) {
+  const command = (exe, args) => {
+    const result = spawnSync(exe, args, { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`${exe} ${args.join(" ")} failed:\n${result.stderr}`);
+    return result.stdout.trim();
+  };
+  if (process.platform !== "win32") throw new Error("The current qualified release package is Windows-only.");
+  if (fs.existsSync(destination)) throw new Error("Package destination already exists; it will not be overwritten.");
+  if (command("git", ["status", "--porcelain"])) throw new Error("Release packaging requires a clean committed source tree.");
+  const revision = command("git", ["rev-parse", "HEAD"]);
+  const version = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+  if (!version) throw new Error("Missing package version.");
+  // Qualification is deliberately separate; this command must not manufacture a
+  // passing test result or publish an unsigned local build as an official release.
+  command("cargo", ["build", "--release", "--locked"]);
+  const exe = path.join(root, "target", "release", "native-pwsh.exe");
+  const sha256 = crypto.createHash("sha256").update(fs.readFileSync(exe)).digest("hex");
+  const dependencies = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked"])).packages
+    .filter(package => package.source)
+    .map(package => {
+      const directory = path.dirname(package.manifest_path);
+      const files = fs.readdirSync(directory, { withFileTypes: true })
+        .filter(entry => entry.isFile() && /^(LICENSE|COPYING|NOTICE)([-._]|$)/i.test(entry.name))
+        .map(entry => entry.name);
+      if (!files.length) throw new Error(`Dependency ${package.name} has no bundled license/notice file; review before packaging.`);
+      return { name: package.name, version: package.version, license: package.license, directory, files };
+    });
+  const metadata = {
+    schema: "native-pwsh-local-package-v1", version, revision,
+    platform: process.platform, architecture: process.arch,
+    rust: command("rustc", ["--version"]), cargo: command("cargo", ["--version"]),
+    executable: "native-pwsh.exe", sha256,
+    signing: "Unsigned local development artifact; not a signed production distribution.",
+    qualification: "Packaging does not run tests. Use the recorded conformance and benchmark evidence for this exact revision.",
+    notices: ["LICENSE.txt", "third-party-notices.json", "third-party"]
+  };
+  // Exclusive mkdir gives this invocation cleanup ownership, even if a later copy fails.
+  fs.mkdirSync(destination);
+  try {
+    for (const [source, target] of [
+      [exe, "native-pwsh.exe"], [path.join(root, "README.md"), "README.md"],
+      [path.join(root, "LICENSE.txt"), "LICENSE.txt"],
+      [path.join(root, "Cargo.lock"), "Cargo.lock"],
+      [path.join(root, "test-support", "coverage.json"), "coverage.json"],
+      [path.join(root, "tools", "benchmark-viewer.html"), "benchmark-viewer.html"]
+    ]) fs.copyFileSync(source, path.join(destination, target), fs.constants.COPYFILE_EXCL);
+    fs.mkdirSync(path.join(destination, "third-party"));
+    for (const dependency of dependencies) {
+      const target = path.join(destination, "third-party", `${dependency.name}-${dependency.version}`);
+      fs.mkdirSync(target);
+      for (const file of dependency.files)
+        fs.copyFileSync(path.join(dependency.directory, file), path.join(target, file), fs.constants.COPYFILE_EXCL);
+    }
+    fs.writeFileSync(path.join(destination, "third-party-notices.json"), JSON.stringify(
+      dependencies.map(({ directory, ...dependency }) => dependency), null, 2) + "\n", { flag: "wx" });
+    fs.writeFileSync(path.join(destination, "build-identity.json"), JSON.stringify(metadata, null, 2) + "\n", { flag: "wx" });
+    return metadata;
+  } catch (error) {
+    // Keep an incomplete owned directory visible for diagnosis, never report success.
+    throw new Error(`Incomplete package at ${destination}: ${error.message}`);
+  }
+}
+
+if (require.main === module) {
+  try {
+    const [destination, ...extra] = process.argv.slice(2);
+    if (!destination || extra.length) throw new Error("Usage: node tools\\package-release.cjs <new-output-directory>");
+    const absolute = path.resolve(destination), root = path.resolve(__dirname, "..");
+    const relative = path.relative(root, absolute);
+    if (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative))
+      throw new Error("Place local release artifacts outside the source checkout.");
+    const metadata = packageRelease(root, absolute);
+    console.log(JSON.stringify({ destination: absolute, ...metadata }, null, 2));
+  } catch (error) { console.error(error.message); process.exitCode = 1; }
+}
+module.exports = { packageRelease };

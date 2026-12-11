@@ -84,7 +84,7 @@ only an actual successful test run is evidence it passes.
 | Evidence and benchmark UX | Offline aggregate viewer and flushed incremental JSONL results implemented; wider fault/property tests, controlled host/cache experiments and allocation measurements remain. | Partial |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
-| Distribution and platforms | Signed/versioned binaries, release notices, broader Windows cultures/architectures and portable backends. Private source publication is not a qualified binary release. | Future |
+| Distribution and platforms | Versioned local artifact packaging records revision/compiler/hash and dependency notices; signed distribution, broader Windows cultures/architectures and portable backends remain. | Local packaging; production distribution gated |
 
 These are work states, **not test-failure icons**. A documented unsupported form
 is expected to delegate in auto mode and be refused before effects in native-only
@@ -255,6 +255,14 @@ preserves property precedence and scalar `Count`/`Length` semantics.
 Native filesystem operations run in the current process. The prototype does not
 inherit a child-only sandbox or grant additional filesystem/process permissions.
 Host policy integration and production deployment require separate qualification.
+
+For an explicitly unsigned local artifact, run
+`node tools\package-release.cjs <new-directory-outside-checkout>` from a clean
+committed revision. It uses `cargo build --release --locked` and includes the
+executable, source revision/compiler/hash identity, compatibility inventory,
+viewer, lockfile and dependency license notices. It never overwrites an
+existing destination or publishes a release. This is a traceable local package,
+not proof of bit-for-bit reproducible builds or signed production readiness.
 
 Tests use synthetic disposable fixtures, not private agent histories. Differential
 tests must assert native-only routing when testing native semantics; an auto-mode
