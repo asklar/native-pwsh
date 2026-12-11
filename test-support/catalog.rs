@@ -7,7 +7,7 @@
 //! operations). Select-String uses literal -SimpleMatch.
 //! Singleton hashtables avoid PowerShell's unspecified multi-key display order.
 //! Each launch gets a newly created directory instance at the same absolute path.
-//! Timings include suspended-child job containment/thread discovery and exit
+//! Timings include suspended-child job containment/direct-thread resume and exit
 //! observation, not just uninstrumented executable startup. Child temp paths are
 //! owned; the module-analysis cache uses the Windows NUL device, so persistent
 //! PowerShell module-cache reuse is deliberately not measured.
@@ -1029,16 +1029,6 @@ struct Job(*mut std::ffi::c_void);
 mod winjob {
     use std::ffi::c_void;
     #[repr(C)]
-    pub struct ThreadEntry {
-        pub size: u32,
-        pub usage: u32,
-        pub thread_id: u32,
-        pub process_id: u32,
-        pub base_priority: i32,
-        pub delta_priority: i32,
-        pub flags: u32,
-    }
-    #[repr(C)]
     pub struct Limits {
         pub process_time: i64,
         pub job_time: i64,
@@ -1067,10 +1057,6 @@ mod winjob {
         pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         pub fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
-        pub fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
-        pub fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
-        pub fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
-        pub fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
         pub fn ResumeThread(thread: *mut c_void) -> u32;
     }
 }
@@ -1102,53 +1088,17 @@ impl Job {
     }
     fn assign_and_resume(&self, child: &Child) -> io::Result<Instant> {
         use std::os::windows::io::AsRawHandle;
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use std::os::windows::process::ChildExt;
         // SAFETY: Both handles are live and owned by this invocation.
         if unsafe { winjob::AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // Rust does not expose the initial thread handle. No child code has
-        // executed yet; locate its suspended initial thread using Toolhelp.
-        // SAFETY: TH32CS_SNAPTHREAD needs no target process handle.
-        let snapshot = unsafe { winjob::CreateToolhelp32Snapshot(4, 0) };
-        if snapshot as isize == -1 {
+        // SAFETY: the child owns the borrowed initial thread handle and is
+        // already contained by this private job before being resumed.
+        if unsafe { winjob::ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: Adopt the unique valid handle returned above.
-        let _snapshot_owner = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let mut entry = winjob::ThreadEntry {
-            size: std::mem::size_of::<winjob::ThreadEntry>() as u32,
-            usage: 0,
-            thread_id: 0,
-            process_id: 0,
-            base_priority: 0,
-            delta_priority: 0,
-            flags: 0,
-        };
-        // SAFETY: Snapshot is live and entry is initialized to its required size.
-        let mut found = unsafe { winjob::Thread32First(snapshot, &mut entry) };
-        while found != 0 {
-            if entry.process_id == child.id() {
-                // SAFETY: Request only THREAD_SUSPEND_RESUME for our child's thread.
-                let thread = unsafe { winjob::OpenThread(2, 0, entry.thread_id) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: Adopt the unique valid thread handle.
-                let _thread_owner = unsafe { OwnedHandle::from_raw_handle(thread) };
-                // SAFETY: The child is already contained by our private job.
-                if unsafe { winjob::ResumeThread(thread) } == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok(Instant::now());
-            }
-            entry.size = std::mem::size_of::<winjob::ThreadEntry>() as u32;
-            // SAFETY: Both snapshot and correctly sized entry remain live.
-            found = unsafe { winjob::Thread32Next(snapshot, &mut entry) };
-        }
-        Err(io::Error::other(
-            "cannot locate owned suspended child thread",
-        ))
+        Ok(Instant::now())
     }
     fn terminate(&self) {
         // SAFETY: This private job contains only processes launched by this run.

@@ -384,6 +384,7 @@ mod windows {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::ChildExt;
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -546,17 +547,6 @@ mod windows {
         peak_job_memory: usize,
     }
 
-    #[repr(C)]
-    struct ThreadEntry {
-        size: u32,
-        usage: u32,
-        thread_id: u32,
-        process_id: u32,
-        base_priority: i32,
-        delta_priority: i32,
-        flags: u32,
-    }
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: Handle, information: *mut FileInformation) -> i32;
@@ -579,10 +569,6 @@ mod windows {
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
-        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> Handle;
-        fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
-        fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
-        fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle;
         fn ResumeThread(thread: Handle) -> u32;
     }
 
@@ -631,44 +617,12 @@ mod windows {
                     std::io::Error::last_os_error()
                 )));
             }
-            // std::process does not expose the primary thread handle. A suspended process has
-            // exactly one initial thread; locate it using documented Toolhelp APIs.
-            // SAFETY: TH32CS_SNAPTHREAD does not require a process id.
-            let snapshot = unsafe { CreateToolhelp32Snapshot(4, 0) };
-            if snapshot as isize == -1 {
+            // SAFETY: the live child owns this initial thread; it is still suspended
+            // and has been assigned to the private job before any source can execute.
+            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
                 return Err(std::io::Error::last_os_error().into());
             }
-            let snapshot = OwnedHandle(snapshot);
-            let mut entry = ThreadEntry {
-                size: std::mem::size_of::<ThreadEntry>() as u32,
-                usage: 0,
-                thread_id: 0,
-                process_id: 0,
-                base_priority: 0,
-                delta_priority: 0,
-                flags: 0,
-            };
-            // SAFETY: entry is initialized with the required size and is writable.
-            let mut found = unsafe { Thread32First(snapshot.0, &mut entry) };
-            while found != 0 {
-                if entry.process_id == child.id() {
-                    // SAFETY: request only THREAD_SUSPEND_RESUME, with no handle inheritance.
-                    let thread = unsafe { OpenThread(2, 0, entry.thread_id) };
-                    if thread.is_null() {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                    let thread = OwnedHandle(thread);
-                    // SAFETY: handle grants suspend/resume access to this child's initial thread.
-                    if unsafe { ResumeThread(thread.0) } == u32::MAX {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                    return Ok(());
-                }
-                entry.size = std::mem::size_of::<ThreadEntry>() as u32;
-                // SAFETY: snapshot is valid and entry has the required size.
-                found = unsafe { Thread32Next(snapshot.0, &mut entry) };
-            }
-            Err(EngineError::new("cannot find suspended child thread"))
+            Ok(())
         }
 
         pub(super) fn terminate(&self) {

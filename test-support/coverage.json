@@ -41,8 +41,8 @@
     "oracleMetadata": "oracle_identity(executable) runs one fixed readonly Version/Home/Framework/Culture JSON probe in a fresh owned fixture with the same child isolation and bounds. It accepts no caller-supplied script and is not a catalog/benchmark workload.",
     "cacheRegime": "Windows NUL module-analysis-cache path bypasses persistent PowerShell module-cache reuse and sinks its writes. Every invocation is a fresh process. OS image/filesystem caches are not flushed. This is not normal user-cache steady-state pwsh startup.",
     "bounds": { "timeoutSeconds": 20, "combinedOutputBytes": 1048576, "stdinBytes": 4096 },
-    "containment": "On Windows create the child suspended, assign the private kill-on-close job, then discover and resume its initial thread using Toolhelp. Kill and reap owned children on capture failure.",
-    "timingIncludes": ["suspended process spawn", "job assignment", "Toolhelp thread discovery/resume", "pipe-reader startup", "stdin write/close", "output draining", "process completion observation"],
+    "containment": "On Windows create the child suspended, assign the private kill-on-close job, then resume its directly borrowed initial thread handle using Rust 1.100 ChildExt. No machine-wide thread search. Kill and reap owned children on capture failure.",
+    "timingIncludes": ["suspended process spawn", "job assignment", "direct initial-thread resume", "pipe-reader startup", "stdin write/close", "output draining", "process completion observation"],
     "timingExcludes": ["fixture allocation/reset/seeding", "command/environment construction", "job creation", "fallback explain/preflight", "filesystem snapshots", "comparison", "post-capture cleanup"],
     "timingSegments": {
       "elapsed": "Before suspended spawn through both pipe EOFs and observed process completion; includes all three segments.",

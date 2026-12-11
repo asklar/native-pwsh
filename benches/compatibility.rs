@@ -283,7 +283,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
         "architecture": std::env::consts::ARCH,
         "requestedIterationsPerBackend": options.iterations,
         "timing": "harnessed fresh process spawn through both captured pipe EOFs and exit observation",
-        "timedLaunchPolicy": "includes suspended spawn, job assignment, Toolhelp primary-thread discovery/resume and reader startup; not pure engine startup",
+        "timedLaunchPolicy": "includes suspended spawn, job assignment, direct initial-thread resume using Rust 1.100 ChildExt and reader startup; no global thread search; not pure engine startup",
         "timingComponents": "process creation, explicit suspended containment bookkeeping, and post-resume completion are recorded separately; create-plus-run omits only the measured interval while the child is explicitly suspended, not a pure-engine-cost claim",
         "excludedWork": "fixture/reset, job creation, fallback preflight, filesystem snapshots, comparison, and subsequent cleanup",
         "fixturePolicy": "fresh owned temporary fixture for every backend invocation; setup, cleanup and validation excluded from timing",

@@ -33,13 +33,13 @@ only an actual successful test run is evidence it passes.
 
 | Track | Current gap / next deliverable | State |
 |---|---|---|
-| Filesystem | Wildcard paths, recursive enumeration and deeper filter/hidden/link/error parity; retain native ICU ordering and bounded traversal. | Implementation in progress |
-| JSON | Common object/hashtable, nesting, pipeline and serialization forms; preserve ordering, cardinality, depth and admitted date/number behavior. | Implementation in progress |
-| Operators and binding | Shared regex matching/captures, native-model type tests and corresponding Where forms; unsupported .NET regex/type domains still delegate. | Implementation in progress |
+| Filesystem | Bounded GCI recursion, extension globs/Filter, hidden handling, literal brackets and Get-Item/Test-Path wildcard queries implemented; general globs and more link/order/parameter domains remain. | Integrated; final qualification pending |
+| JSON | Bounded ordered-object conversion/display, nesting/property roundtrips, proven pipelines, pretty output and depth/enumeration behavior implemented; broader key/date/number and AsHashtable semantics remain. | Integrated; final qualification pending |
+| Operators and binding | Shared printable-ASCII regex/captures and closed-model type tests implemented across evaluator/Where forms; broader regex/culture/CLR domains and binding combinations remain. | Integrated; final qualification pending |
 | Other cmdlet parameters | `Sort-Object`, `Measure-Object -Sum`, calculated Select properties, Select-String modes, common parameters and binding combinations. | Pending |
 | Language | Statically bound functions, additional loops/control flow, scopes, indexing/mutation and wider proven coercion domains. | Pending |
 | Streams and lifecycle | Streaming/backpressure, more stream/redirection forms and wider native process composition, without late fallback or lost cancellation. | Pending |
-| Evidence and benchmark UX | Incremental results and aggregate reporting; wider fault/property tests, controlled host/cache experiments and allocation measurements. | Pending |
+| Evidence and benchmark UX | Flushed incremental JSONL results implemented; aggregate viewer, wider fault/property tests, controlled host/cache experiments and allocation measurements remain. | Partial |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
 | Distribution and platforms | Signed/versioned binaries, release notices, broader Windows cultures/architectures and portable backends. Private source publication is not a qualified binary release. | Future |
@@ -58,6 +58,12 @@ mutations stay inside fresh owned TEMP fixtures; no user-profile execution,
 private history mining, captured-command replay or shared-console changes.
 
 ## Build and run
+
+Requires Rust **1.100** or later. The pinned project toolchain is 1.100.0.
+Its stable Windows `ChildExt::main_thread_handle()` API lets both the engine
+and test/benchmark harness resume a contained suspended child directly,
+without scanning the machine's threads. Kill-on-cancel process-tree handling
+is retained; it is not a security sandbox.
 
 From the standalone repository root (`F:\native-pwsh` on this machine):
 
@@ -141,14 +147,37 @@ Comparison, membership and wildcard operators share the evaluator across
 assignments, conditions, blocks and command expressions. The qualified forms
 include default/`i`/`c` comparisons, `-contains`/`-notcontains`/`-in`/`-notin`,
 and `-like`/`-notlike`, plus script-block and simplified property Where forms.
-This does not imply full regex, CLR type-test or parameter-set parity.
+Shared `-match`/`-notmatch` with `i`/`c` spellings retain matching original
+collection values and preserve scalar `$Matches` state and typed dictionary
+keys for qualified patterns. Matching currently admits proven printable-ASCII
+input and a bounded pattern subset, not arbitrary .NET regex behavior.
+Named captures use dictionary indexing, such as `$Matches['Name']`.
+Lookarounds, backreferences, Unicode and unqualified culture/capture domains
+delegate before effects. The tests include real .NET/Rust differences rather
+than assuming the regex engines are interchangeable.
+
+`-is`/`-isnot` support statically recognized types in the closed native model,
+including strings, booleans, arrays, hashtables and qualified wide integers.
+Plain JSON objects retain their verified PSCustomObject identity; a selected
+object's display shape alone cannot prove CLR identity. Ambiguous small-integer
+provenance and arbitrary CLR identities still delegate. These are shared
+operators, not complete CLR type or cmdlet parameter-set parity.
 
 Filesystem enumeration currently requires the admitted Windows en-US ICU
 profile. Sorting uses native ICU with the corresponding .NET comparison rules,
 not an ASCII-only filename guard or ordinal approximation. Unicode filenames
-are covered by paired sorting/display cases. Wildcards, GCI recursion and
-directory copying are not enabled. JSON admission is limited to constant scalar/array forms;
-object adaptation, date conversion and unsupported number semantics delegate.
+are covered by paired sorting/display cases. GCI supports bounded recursive
+enumeration, qualified extension globs and `-Filter`, including hidden entries
+and literal bracket paths. Get-Item/Test-Path admit qualified wildcard queries.
+General globs, recursive wildcard object-ordering domains, wildcard PathType,
+`-FollowSymlink`, recursive `-Name` with directory links, and directory copying
+remain upfront-delegation domains. JSON conversion supports proven primitive,
+array and ordered-object inputs, bounded nesting/property roundtrips, qualified
+pipeline forms, pretty/compact serialization and depth/enumeration behavior.
+Hashtable serialization currently admits empty/single-key cases, not arbitrary
+unordered multi-key serialization. AsHashtable/DateKind, date-shaped values,
+floats/bigints, duplicate/case-colliding/empty/non-ASCII keys, unsupported default
+nested-object display and depth-truncation warnings delegate before effects.
 Pipelines use bounded intermediate buffers rather than full streaming, so
 early-stop operations with effectful upstream work must delegate.
 Structured native errors preserve message identity through capture/redirection.
