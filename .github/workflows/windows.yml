@@ -1,0 +1,81 @@
+name: Windows qualification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      POWERSHELL_UPDATECHECK: "Off"
+      POWERSHELL_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          rustc --version
+          cargo --version
+      - name: Download and verify pinned PowerShell oracle
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'native-pwsh-oracle-7.7.1.zip'
+          $oracleRoot = Join-Path $env:RUNNER_TEMP 'native-pwsh-oracle-7.7.1'
+          if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $oracleRoot)) {
+            throw 'Oracle fixture destination is unexpectedly occupied'
+          }
+          Invoke-WebRequest 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip' -OutFile $archive
+          $expected = '8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'PowerShell oracle archive hash differs from the pinned release checksum'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $oracleRoot
+          $oracle = Join-Path $oracleRoot 'pwsh.exe'
+          "PWSH_TEST_ORACLE=$oracle" >> $env:GITHUB_ENV
+          "NATIVE_PWSH_TEST_PWSH=$oracle" >> $env:GITHUB_ENV
+          'NATIVE_PWSH_TEST_VERSION=7.7.1' >> $env:GITHUB_ENV
+      - name: Format and type/lint checks
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Rust formatting failed' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Rust Clippy failed' }
+      - name: Native-only and differential conformance
+        shell: pwsh
+        run: |
+          cargo test --locked --quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Rust conformance failed' }
+          node --test tools/benchmark-viewer.test.cjs tools/benchmark-summary.test.cjs tools/export-benchmark.test.cjs tools/package-release.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Benchmark and packaging tool tests failed' }
+      - name: Package unsigned qualified artifact
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'native-pwsh-qualified-artifact'
+          node tools/package-release.cjs $package
+          if ($LASTEXITCODE -ne 0) { throw 'Unsigned artifact packaging failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-pwsh-windows-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/native-pwsh-qualified-artifact
+          if-no-files-found: error
+          retention-days: 14

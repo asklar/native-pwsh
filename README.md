@@ -272,6 +272,11 @@ executable, source revision/compiler/hash identity, compatibility inventory,
 viewer, lockfile and dependency license notices. It never overwrites an
 existing destination or publishes a release. This is a traceable local package,
 not proof of bit-for-bit reproducible builds or signed production readiness.
+The Windows qualification workflow pins Rust and verifies the PowerShell
+oracle archive checksum, runs native/differential and tooling tests, then
+retains an unsigned commit-labelled artifact. A workflow file is not proof
+that a particular run passed; inspect its actual result before using an
+artifact as qualified evidence. No signed release is created automatically.
 
 Tests use synthetic disposable fixtures, not private agent histories. Differential
 tests must assert native-only routing when testing native semantics; an auto-mode
