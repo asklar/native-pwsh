@@ -24,7 +24,7 @@ fn nested_dead_and_state_dependent_operators_reject_before_effects() {
     for tail in [
         "if ($false) { 'a' -match '(?=a)' }",
         "@('a') | Where-Object { if ($false) { $_ -match '(?i)a' }; $true }",
-        "& { 'a' -is [datetime] }",
+        "& { 'a' -is [version] }",
         "'a' -match 'b'; $Matches[0]",
         "$false -and ('a' -match 'a'); $Matches[0]",
         "foreach ($x in @()) { 'a' -match 'a' }; $Matches[0]",
@@ -38,7 +38,7 @@ fn nested_dead_and_state_dependent_operators_reject_before_effects() {
         "'a' -match 'a' | Select-Object -First 1",
         "@('first','second') | ForEach-Object { if ($_ -eq 'second') { $Matches[0] }; return; 'a' -match 'a' }",
         "@() | Where-Object Name -Match '(?=a)'",
-        "@() | Where-Object Name -Is [datetime]",
+        "@() | Where-Object Name -Is [version]",
         "@() -match '(?=a)'",
         "Set-Content -LiteralPath 'new.txt' -Value $Matches[0] -NoNewline:('a' -match 'a')",
     ] {

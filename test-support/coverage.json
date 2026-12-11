@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 491, "native": 429, "fallback": 62 },
+  "counts": { "total": 492, "native": 430, "fallback": 62 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -265,8 +265,8 @@
     { "feature": "language:status", "nativeCases": ["success-status"], "fallbackCases": [] },
     {
       "feature": "language:types",
-      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach"],
-      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unknown-clr"]
+      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach", "fallback-type-unknown-clr"],
+      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unimplemented-clr"]
     },
     { "feature": "language:variables", "nativeCases": ["variables-case-insensitive"], "fallbackCases": [] },
     {
@@ -363,9 +363,9 @@
     },
     {
       "feature": "closed-model type provenance",
-      "reason": "Static type-name recognition is not CLR emulation. Primitive/container/wide-int cases are qualified; Int32-range integer provenance for int/long queries and unknown CLR types delegate. Records are not labeled PSCustomObjects; unproven rich-object identities remain excluded.",
+      "reason": "Static type-name recognition is not CLR emulation. Primitive/container/wide-int, Double/BigInteger and JSON date cases are qualified; Int32-range integer provenance for int/long queries and other CLR types delegate. The historical fallback-type-unknown-clr source remains unchanged but now requires native execution because DateTime has a closed-model representation. A separate Version case still proves unsupported CLR types delegate before effects. Records are not labeled PSCustomObjects; unproven rich-object identities remain excluded.",
       "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
-      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unknown-clr"]
+      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unimplemented-clr"]
     },
     {
       "feature": "membership domains and coercions",
