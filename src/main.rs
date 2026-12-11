@@ -31,7 +31,7 @@ struct Options {
     explain: bool,
     source: Option<String>,
     fallback: Option<PathBuf>,
-    pwsh_arguments: Option<Vec<OsString>>,
+    pwsh_arguments: Vec<OsString>,
     invocation_reason: Option<String>,
 }
 
@@ -54,23 +54,9 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
     let mut mode_seen = false;
     let mut pwsh_arguments = Vec::new();
     let mut no_profile = false;
-    let mut legacy_command = false;
     while let Some(argument) = arguments.next() {
         let key = switch_key(&argument);
         match key.as_deref() {
-            Some("command") if argument.to_str() == Some("--command") => {
-                if options.source.is_some() {
-                    return Err("repeated --command".into());
-                }
-                legacy_command = true;
-                options.source = Some(
-                    arguments
-                        .next()
-                        .ok_or("--command requires literal source")?
-                        .into_string()
-                        .map_err(|_| "source must be Unicode")?,
-                );
-            }
             Some("mode") if !mode_seen => {
                 mode_seen = true;
                 options.native_only = match arguments.next().as_deref().and_then(|v| v.to_str()) {
@@ -102,7 +88,7 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
                 no_profile |= matches_switch(key, "noprofile", 3);
                 pwsh_arguments.push(argument);
             }
-            Some(key) if matches_switch(key, "command", 1) && !legacy_command => {
+            Some(key) if matches_switch(key, "command", 1) => {
                 pwsh_arguments.push(argument);
                 let tail: Vec<OsString> = arguments.collect();
                 if tail.is_empty() || tail[0] == "-" {
@@ -122,28 +108,25 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
                 pwsh_arguments.extend(tail);
                 break;
             }
-            _ if !legacy_command => {
+            _ => {
                 options.invocation_reason =
                     Some("invocation option or mode requires real pwsh".into());
                 pwsh_arguments.push(argument);
                 pwsh_arguments.extend(arguments);
                 break;
             }
-            _ => return Err("unknown or repeated argument".into()),
         }
     }
-    if !legacy_command {
-        if options.invocation_reason.is_none() {
-            options.invocation_reason = if options.source.is_none() {
-                Some("file or interactive invocation requires real pwsh".into())
-            } else if !no_profile {
-                Some("native execution requires -NoProfile; profiles require real pwsh".into())
-            } else {
-                None
-            };
-        }
-        options.pwsh_arguments = Some(pwsh_arguments);
+    if options.invocation_reason.is_none() {
+        options.invocation_reason = if options.source.is_none() {
+            Some("file or interactive invocation requires real pwsh".into())
+        } else if !no_profile {
+            Some("native execution requires -NoProfile; profiles require real pwsh".into())
+        } else {
+            None
+        };
     }
+    options.pwsh_arguments = pwsh_arguments;
     Ok(options)
 }
 
@@ -182,14 +165,21 @@ fn explain_metadata(
 }
 
 fn run(options: Options) -> Result<i32, EngineError> {
+    let _invocation = process::PhaseTimer::start("invocation");
+    let initialization = process::PhaseTimer::start("context");
     let mut context = Context::current()?;
+    drop(initialization);
+    let cancellation = process::PhaseTimer::start("console.install");
     #[cfg(windows)]
     let _console = native_pwsh::process::ConsoleCancellation::install(&context)?;
+    drop(cancellation);
+    let planning = process::PhaseTimer::start("plan");
     let planned = match (&options.invocation_reason, &options.source) {
         (Some(reason), _) => Err(Unsupported::new(reason.clone())),
         (None, Some(source)) => plan(source, &context),
         (None, None) => unreachable!("command-line parser supplies source or a routing reason"),
     };
+    drop(planning);
     if options.explain {
         let (mode, reason, offset) = match &planned {
             Ok(_) => ("native", None, None),
@@ -217,18 +207,11 @@ fn run(options: Options) -> Result<i32, EngineError> {
             eprintln!("Unsupported: {reason}");
             Ok(65)
         }
-        Err(_) => match &options.pwsh_arguments {
-            Some(arguments) => native_pwsh::process::run_fallback_arguments(
-                arguments,
-                &context,
-                options.fallback.as_deref(),
-            ),
-            None => native_pwsh::process::run_fallback(
-                options.source.as_deref().expect("legacy command"),
-                &context,
-                options.fallback.as_deref(),
-            ),
-        },
+        Err(_) => native_pwsh::process::run_fallback_arguments(
+            &options.pwsh_arguments,
+            &context,
+            options.fallback.as_deref(),
+        ),
     };
     if context.check_cancelled().is_err() {
         Ok(130)
@@ -247,7 +230,7 @@ fn main() {
             }
         },
         Err(error) => {
-            eprintln!("{error}\nUsage: native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command <source ...>\nLegacy clean invocation: native-pwsh [--mode auto|native-only] [--explain] --command <literal source>");
+            eprintln!("{error}\nUsage: native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command|-c <source ...>");
             64
         }
     };
@@ -264,20 +247,30 @@ mod tests {
 
     #[test]
     fn source_is_a_literal_even_if_it_looks_like_an_option() {
-        let parsed = parse(&["--command", "--mode"]).unwrap();
-        assert_eq!(parsed.source.as_deref(), Some("--mode"));
+        let parsed = parse(&["-nop", "-Command", "--mode", "native-only"]).unwrap();
+        assert_eq!(parsed.source.as_deref(), Some("--mode native-only"));
         assert!(!parsed.native_only);
+        assert!(parsed.invocation_reason.is_none());
     }
 
     #[test]
     fn pwsh_command_and_common_switch_abbreviations_preserve_the_tail() {
-        for flag in ["-Command", "-c", "-C", "-co", "-comman", "/c", "--c"] {
+        for flag in [
+            "-Command",
+            "-c",
+            "-C",
+            "-co",
+            "-comman",
+            "/c",
+            "--c",
+            "--command",
+        ] {
             let arguments = ["-NoPro", "-nol", "-nonin", flag, "'ready';", "7"];
             let parsed = parse(&arguments).unwrap();
             assert_eq!(parsed.source.as_deref(), Some("'ready'; 7"));
             assert!(parsed.invocation_reason.is_none(), "{flag}");
             assert_eq!(
-                parsed.pwsh_arguments.unwrap(),
+                parsed.pwsh_arguments,
                 arguments.map(OsString::from),
                 "{flag}"
             );
@@ -304,7 +297,7 @@ mod tests {
             Some("Write-Output -mode -explain")
         );
         assert_eq!(
-            parsed.pwsh_arguments.unwrap(),
+            parsed.pwsh_arguments,
             ["-nop", "-c", "Write-Output", "-mode", "-explain"].map(OsString::from)
         );
     }
@@ -312,6 +305,9 @@ mod tests {
     #[test]
     fn profiles_and_unsupported_invocation_modes_delegate_original_arguments() {
         for arguments in [
+            vec!["-Command", "7"],
+            vec!["-c", "7"],
+            vec!["--command", "7"],
             vec!["-noni", "-c", "'ready'"],
             vec!["-nop", "-noni", "-File", "script.ps1", "-mode", "value"],
             vec!["-nop", "-OutputFormat", "XML", "-c", "'ready'"],
@@ -325,7 +321,7 @@ mod tests {
             let parsed = parse(&arguments).unwrap();
             assert!(parsed.invocation_reason.is_some(), "{arguments:?}");
             assert_eq!(
-                parsed.pwsh_arguments.unwrap(),
+                parsed.pwsh_arguments,
                 arguments.iter().map(OsString::from).collect::<Vec<_>>(),
                 "{arguments:?}"
             );
@@ -341,15 +337,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_duplicate_or_unknown_arguments() {
+    fn rejects_malformed_native_options_before_command() {
         for arguments in [
-            vec!["--command"],
-            vec!["--command", "1", "--command", "2"],
-            vec!["--command", "1", "--mode", "invalid"],
-            vec!["--command", "1", "--fallback-pwsh", "relative.exe"],
-            vec!["--command", "1", "--explain", "--explain"],
+            vec!["--mode"],
+            vec!["--mode", "invalid", "-Command", "1"],
+            vec!["--mode", "auto", "--mode", "auto"],
+            vec!["--fallback-pwsh"],
+            vec!["--fallback-pwsh", "relative.exe", "-Command", "1"],
+            vec!["--explain", "--explain", "-Command", "1"],
         ] {
             assert!(parse(&arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn command_spelling_never_changes_tail_or_profile_semantics() {
+        for flag in ["-Command", "-c", "--command"] {
+            let tail = ["1;", "--mode", "invalid", "--explain", flag, "2"];
+            let mut arguments = vec!["-nop", flag];
+            arguments.extend(tail);
+            let parsed = parse(&arguments).unwrap();
+            assert_eq!(parsed.source, Some(tail.join(" ")));
+            assert!(!parsed.native_only);
+            assert!(!parsed.explain);
+            assert!(parsed.invocation_reason.is_none());
+            assert_eq!(
+                parsed.pwsh_arguments,
+                arguments
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 

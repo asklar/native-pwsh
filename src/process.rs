@@ -9,6 +9,39 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
+/// Opt-in, stderr-only phase diagnostics. No source, arguments, or environment values are logged.
+pub struct PhaseTimer {
+    phase: &'static str,
+    started: Option<std::time::Instant>,
+}
+
+impl PhaseTimer {
+    pub fn start(phase: &'static str) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var_os("NATIVE_PWSH_PHASE_TIMINGS").is_some_and(|value| value == "1")
+        });
+        Self {
+            phase,
+            started: enabled.then(std::time::Instant::now),
+        }
+    }
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(started) = self.started {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{{\"native_pwsh_phase\":\"{}\",\"elapsed_us\":{}}}",
+                self.phase,
+                started.elapsed().as_micros()
+            );
+        }
+    }
+}
+
 fn executable(path: PathBuf) -> Result<PathBuf, Unsupported> {
     #[cfg(windows)]
     let path = windows::application_alias_target(&path).unwrap_or(path);
@@ -206,7 +239,9 @@ pub fn run_fallback_arguments(
     pinned: Option<&Path>,
 ) -> Result<i32, EngineError> {
     context.check_cancelled()?;
+    let resolution = PhaseTimer::start("fallback.resolve");
     let path = resolve_fallback(context, pinned)?;
+    drop(resolution);
     let mut command = command(&path, context);
     command
         .args(arguments)
@@ -328,13 +363,19 @@ impl ManagedChild {
             use std::os::windows::process::CommandExt;
             // Assign the suspended process before any user code can spawn descendants.
             command.creation_flags(0x0000_0004); // CREATE_SUSPENDED
+            let job_creation = PhaseTimer::start("process.job_create");
             let job = windows::Job::new()?;
+            drop(job_creation);
+            let creation = PhaseTimer::start("process.create");
             let mut child = command.spawn()?;
+            drop(creation);
+            let containment = PhaseTimer::start("process.contain_resume");
             if let Err(error) = job.attach_and_resume(&child) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);
             }
+            drop(containment);
             Ok(Self {
                 child,
                 completed: false,
@@ -357,6 +398,9 @@ impl ManagedChild {
     }
 
     fn wait(&mut self, context: &Context) -> Result<ExitStatus, EngineError> {
+        let _wait = PhaseTimer::start("process.wait");
+        #[cfg(windows)]
+        windows::wait_for_exit(&self.child, context)?;
         loop {
             context.check_cancelled()?;
             if let Some(status) = self.child.try_wait()? {
@@ -365,6 +409,7 @@ impl ManagedChild {
                 self.completed = true;
                 return Ok(status);
             }
+            #[cfg(not(windows))]
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -383,13 +428,16 @@ impl Drop for ManagedChild {
 mod windows {
     use super::*;
     use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as EventHandle};
     use std::os::windows::process::ChildExt;
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    static CONSOLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static CONSOLE_REGISTRATION: Mutex<()> = Mutex::new(());
+    static CONSOLE_EVENT: OnceLock<EventHandle> = OnceLock::new();
 
     #[repr(C)]
     #[derive(Default)]
@@ -462,23 +510,47 @@ mod windows {
     unsafe extern "system" fn control_handler(event: u32) -> i32 {
         if event == 0 || event == 1 {
             INTERRUPTED.store(true, Ordering::Relaxed);
+            if let Some(event) = CONSOLE_EVENT.get() {
+                // SAFETY: the OnceLock owns this event for the process lifetime.
+                unsafe { SetEvent(event.as_raw_handle()) };
+            }
             1
         } else {
             0
         }
     }
 
-    /// Bridges Ctrl+C/Break to the shared cancellation token; not a sandbox boundary.
+    pub(super) fn console_interrupted() -> bool {
+        CONSOLE_ACTIVE.load(Ordering::Acquire) && INTERRUPTED.load(Ordering::Relaxed)
+    }
+
+    /// Bridges Ctrl+C/Break to cancellation checks; not a sandbox boundary.
     pub struct ConsoleCancellation {
-        stop: Arc<AtomicBool>,
-        worker: Option<std::thread::JoinHandle<()>>,
         registered: bool,
+        _registration: MutexGuard<'static, ()>,
     }
 
     impl ConsoleCancellation {
-        pub fn install(context: &Context) -> Result<Self, EngineError> {
+        pub fn install(_context: &Context) -> Result<Self, EngineError> {
+            let registration = CONSOLE_REGISTRATION
+                .try_lock()
+                .map_err(|_| EngineError::new("console cancellation is already installed"))?;
+            if CONSOLE_EVENT.get().is_none() {
+                // SAFETY: unnamed manual-reset event; null optional security/name arguments.
+                let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                if handle.is_null() {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // SAFETY: CreateEventW returned a new, exclusively owned event handle.
+                let event = unsafe { EventHandle::from_raw_handle(handle) };
+                let _ = CONSOLE_EVENT.set(event);
+            }
+            // SAFETY: the event was initialized above and remains owned by the OnceLock.
+            if unsafe { ResetEvent(CONSOLE_EVENT.get().unwrap().as_raw_handle()) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
             INTERRUPTED.store(false, Ordering::Relaxed);
-            // SAFETY: this handler only touches static atomics and remains valid forever.
+            // SAFETY: the callback only uses process-lifetime atomics and an owned event.
             let registered = unsafe { SetConsoleCtrlHandler(Some(control_handler), 1) } != 0;
             if !registered {
                 let error = std::io::Error::last_os_error();
@@ -487,22 +559,10 @@ mod windows {
                     return Err(error.into());
                 }
             }
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
-            let cancelled = context.cancelled.clone();
-            let worker = std::thread::spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    if INTERRUPTED.load(Ordering::Relaxed) {
-                        cancelled.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            });
+            CONSOLE_ACTIVE.store(registered, Ordering::Release);
             Ok(Self {
-                stop,
-                worker: Some(worker),
                 registered,
+                _registration: registration,
             })
         }
     }
@@ -513,9 +573,31 @@ mod windows {
                 // SAFETY: unregister the same permanent callback registered above.
                 unsafe { SetConsoleCtrlHandler(Some(control_handler), 0) };
             }
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+            CONSOLE_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn wait_for_exit(child: &Child, context: &Context) -> Result<(), EngineError> {
+        let mut handles = [child.as_raw_handle(), std::ptr::null_mut()];
+        let count = if CONSOLE_ACTIVE.load(Ordering::Acquire) {
+            handles[1] = CONSOLE_EVENT.get().unwrap().as_raw_handle();
+            2
+        } else {
+            1
+        };
+        loop {
+            context.check_cancelled()?;
+            // Retain bounded checks for callers using Context's public atomic token.
+            // Process exit and console cancellation wake immediately, without a polling tax.
+            // SAFETY: the child and process-lifetime event handles remain live for this call.
+            match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, 20) } {
+                0 => return context.check_cancelled(),
+                1 if count == 2 => {
+                    return Err(EngineError::new("execution cancelled"));
+                }
+                258 => continue, // WAIT_TIMEOUT
+                u32::MAX => return Err(std::io::Error::last_os_error().into()),
+                _ => return Err(EngineError::new("unexpected process wait result")),
             }
         }
     }
@@ -564,6 +646,20 @@ mod windows {
             handler: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
         ) -> i32;
+        fn CreateEventW(
+            attributes: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn SetEvent(event: Handle) -> i32;
+        fn ResetEvent(event: Handle) -> i32;
+        fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const Handle,
+            wait_all: i32,
+            millis: u32,
+        ) -> u32;
         fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
@@ -649,7 +745,68 @@ mod windows {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn console_cancellation_is_immediate_scoped_and_resettable() {
+            const HELPER: &str = "NATIVE_PWSH_CONSOLE_TEST_HELPER";
+            if std::env::var_os(HELPER).is_none() {
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "process::windows::tests::console_cancellation_is_immediate_scoped_and_resettable",
+                        "--nocapture",
+                    ])
+                    .env(HELPER, "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stdout)
+                );
+                return;
+            }
+            let context = Context::current().unwrap();
+            let console = ConsoleCancellation::install(&context).unwrap();
+            assert!(ConsoleCancellation::install(&context).is_err());
+            assert!(context.check_cancelled().is_ok());
+            // Invoke only this process's callback, never broadcast a shared console event.
+            unsafe {
+                assert_eq!(control_handler(2), 0);
+                assert_eq!(control_handler(0), 1);
+            }
+            // A redirected test host may not have a console handler registration.
+            if console.registered {
+                assert!(context.check_cancelled().is_err());
+            }
+            let event = [CONSOLE_EVENT.get().unwrap().as_raw_handle()];
+            // SAFETY: this test borrows a process-lifetime event handle.
+            assert_eq!(
+                unsafe { WaitForMultipleObjects(1, event.as_ptr(), 0, 0) },
+                0
+            );
+            drop(console);
+            assert!(context.check_cancelled().is_ok());
+
+            let _console = ConsoleCancellation::install(&context).unwrap();
+            assert!(context.check_cancelled().is_ok());
+            // SAFETY: reinstall reset the same process-lifetime event.
+            assert_eq!(
+                unsafe { WaitForMultipleObjects(1, event.as_ptr(), 0, 0) },
+                258
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use windows::ConsoleCancellation;
+
+#[cfg(windows)]
+pub(crate) fn console_interrupted() -> bool {
+    windows::console_interrupted()
+}

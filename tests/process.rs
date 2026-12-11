@@ -163,6 +163,118 @@ fn fallback_uses_original_source_snapshot_and_explicit_exit() {
 }
 
 #[test]
+fn phase_diagnostics_are_opt_in_and_preserve_fallback_streams_and_status() {
+    let workspace = Workspace::new();
+    let pwsh = oracle(&Context::current().unwrap());
+    for enabled in [None, Some("0"), Some("1")] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_native-pwsh"));
+        if let Some(value) = enabled {
+            command.env("NATIVE_PWSH_PHASE_TIMINGS", value);
+        } else {
+            command.env_remove("NATIVE_PWSH_PHASE_TIMINGS");
+        }
+        let result = command
+            .current_dir(&workspace.0)
+            .args(["--fallback-pwsh"])
+            .arg(&pwsh)
+            .args([
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::Out.Write('child-output');[Console]::Error.WriteLine('child-error');exit 37",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(37));
+        assert_eq!(result.stdout, b"child-output");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        let mut phases = Vec::new();
+        for line in stderr.lines() {
+            if line == "child-error" {
+                continue;
+            }
+            assert_eq!(enabled, Some("1"), "unexpected default stderr: {line}");
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(value["elapsed_us"].is_u64());
+            assert_eq!(value.as_object().unwrap().len(), 2);
+            phases.push(value["native_pwsh_phase"].as_str().unwrap().to_owned());
+        }
+        assert!(stderr.lines().any(|line| line == "child-error"));
+        if enabled == Some("1") {
+            for expected in [
+                "context",
+                "console.install",
+                "plan",
+                "fallback.resolve",
+                "process.wait",
+                "invocation",
+            ] {
+                assert!(phases.iter().any(|phase| phase == expected), "{expected}");
+            }
+            #[cfg(windows)]
+            for expected in [
+                "process.job_create",
+                "process.create",
+                "process.contain_resume",
+            ] {
+                assert!(phases.iter().any(|phase| phase == expected), "{expected}");
+            }
+        } else {
+            assert!(phases.is_empty());
+        }
+    }
+}
+
+#[test]
+fn quiet_fallback_observes_programmatic_cancellation_and_reaps_child() {
+    let workspace = Workspace::new();
+    let mut context = Context::current().unwrap();
+    context.cwd = workspace.0.clone();
+    let pwsh = oracle(&context);
+    let cancelled = context.cancelled.clone();
+    let ready = workspace.0.join("ready");
+    let worker_ready = ready.clone();
+    let start = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !worker_ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        process::run_fallback(
+            "[IO.File]::WriteAllText((Join-Path $PWD 'ready'), [string]$PID);Start-Sleep -Seconds 30;[IO.File]::WriteAllText((Join-Path $PWD 'late'), 'must not run')",
+            &context,
+            Some(&pwsh),
+        )
+    });
+    assert_eq!(result.unwrap_err().message, "execution cancelled");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        ready.is_file(),
+        "child did not reach the cancellation fixture"
+    );
+    assert!(!workspace.0.join("late").exists());
+    #[cfg(windows)]
+    {
+        let pid = std::fs::read_to_string(ready).unwrap();
+        let result = std::process::Command::new(pwsh)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("if (Get-Process -Id {pid} -ErrorAction Ignore) {{ exit 1 }}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "cancelled fallback child remains alive"
+        );
+    }
+}
+
+#[test]
 fn native_drains_both_streams_with_nonzero_exit() {
     let workspace = Workspace::new();
     let mut context = Context::current().unwrap();

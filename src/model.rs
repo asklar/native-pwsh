@@ -411,7 +411,10 @@ impl Context {
     }
 
     pub fn check_cancelled(&self) -> Result<(), EngineError> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        let cancelled = self.cancelled.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        let cancelled = cancelled || crate::process::console_interrupted();
+        if cancelled {
             Err(EngineError::new("execution cancelled"))
         } else {
             Ok(())
