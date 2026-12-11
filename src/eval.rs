@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 //! Executes the admitted subset without fallback or replay. Pipelines buffer bounded
-//! object batches; top-level statements flush before the next statement starts.
+//! source batches; compatible transform tails pass one object's output downstream
+//! before requesting the next object. Top-level statements flush before the next starts.
 //! Resource budgets count cumulative work, including intermediate object copies.
 //! Numeric aggregation is exact-integer-only; object display is delegated to the
 //! per-invocation formatter without changing internal pipeline values.
@@ -85,6 +86,28 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
     })
 }
 
+// Binding these arguments cannot observe mutations made by another callback.
+// Other tails retain the bounded batch path, not a second execution attempt.
+pub(crate) fn has_streaming_tail(pipeline: &Pipeline) -> bool {
+    fn fixed(expression: &Expr) -> bool {
+        match expression {
+            Expr::Literal(_) | Expr::Block(_) => true,
+            Expr::Array(values) => values.iter().all(fixed),
+            _ => false,
+        }
+    }
+    pipeline.stages.len() > 1
+        && pipeline.stages[1..].iter().all(|stage| {
+            matches!(stage, Stage::Command(command)
+            if matches!(crate::intrinsics::canonical(&command.name).as_str(),
+                "where-object" | "foreach-object" | "select-object")
+            && command.arguments.iter().all(|argument| match argument {
+                Argument::Positional(expr) | Argument::Named(_, Some(expr)) => fixed(expr),
+                Argument::Named(_, None) => true,
+            }))
+        })
+}
+
 pub fn execute(
     script: &Script,
     context: &mut Context,
@@ -95,6 +118,7 @@ pub fn execute(
         output,
         bytes: 0,
         maximum,
+        failure: None,
     };
     let output_session = crate::formatter::OutputSession::new(context);
     let mut evaluator = Evaluator {
@@ -143,16 +167,25 @@ struct LimitedOutput<'a> {
     output: &'a mut dyn Output,
     bytes: usize,
     maximum: usize,
+    failure: Option<EngineError>,
 }
 
 impl Output for LimitedOutput<'_> {
     fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
-        self.bytes = self
-            .bytes
-            .checked_add(bytes.len())
-            .filter(|count| *count <= self.maximum)
-            .ok_or_else(|| EngineError::new("output byte limit exceeded"))?;
-        self.output.write(stream, bytes)
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = match self.bytes.checked_add(bytes.len()) {
+            Some(count) if count <= self.maximum => {
+                self.bytes = count;
+                self.output.write(stream, bytes)
+            }
+            _ => Err(EngineError::new("output byte limit exceeded")),
+        };
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
     }
 }
 
@@ -188,6 +221,7 @@ struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn flush_output(&mut self) -> Result<(), EngineError> {
+        self.context.check_cancelled()?;
         self.output_session.finish(self.output)
     }
 
@@ -991,6 +1025,7 @@ impl Evaluator<'_> {
         }
         let mut sink = crate::sinks::prepare(&redirects, self.context)?;
         let mut run = Run::default();
+        let mut upstream_errors = Vec::new();
         let mut pipeline_success = true;
         for (index, stage) in pipeline.stages.iter().enumerate() {
             self.step()?;
@@ -1142,7 +1177,19 @@ impl Evaluator<'_> {
                 pipeline_success = code == 0;
             }
             run.values = std::mem::take(&mut command_output.values);
-            run.errors.append(&mut command_output.error_records);
+            if index + 1 < pipeline.stages.len() {
+                if capture {
+                    upstream_errors.append(&mut command_output.error_records);
+                } else {
+                    self.host_errors(&command_output.error_records)?;
+                }
+            } else {
+                run.errors.append(&mut command_output.error_records);
+            }
+            if index == 0 && matches!(run.flow, Flow::Next) && has_streaming_tail(pipeline) {
+                run.errors = upstream_errors;
+                return self.stream_tail(pipeline, run, sink, capture, pipeline_success);
+            }
             if !matches!(run.flow, Flow::Next) {
                 break;
             }
@@ -1156,7 +1203,8 @@ impl Evaluator<'_> {
                 self.output,
             )?;
             run.values = values;
-            run.errors = errors;
+            run.errors = upstream_errors;
+            run.errors.extend(errors);
         } else {
             sink.write_structured_output(
                 &run.values,
@@ -1168,6 +1216,126 @@ impl Evaluator<'_> {
             run.errors.clear();
         }
         Ok(run)
+    }
+
+    fn stream_tail(
+        &mut self,
+        pipeline: &Pipeline,
+        mut source: Run,
+        mut sink: crate::sinks::PreparedSink,
+        capture: bool,
+        mut success: bool,
+    ) -> Result<Run, EngineError> {
+        let mut stages = Vec::new();
+        for stage in &pipeline.stages[1..] {
+            let Stage::Command(command) = stage else {
+                return Err(EngineError::new("invalid streaming tail"));
+            };
+            let name = crate::intrinsics::canonical(&command.name);
+            let args = self.bind(command, spec(&name).unwrap())?;
+            let first = if name == "select-object" {
+                args.get("first").map(integer).transpose()?
+            } else {
+                None
+            };
+            if first.is_some_and(|count| count < 0) {
+                return Err(EngineError::new("First must be nonnegative"));
+            }
+            stages.push((name, args, first));
+        }
+        let mut result = Run::default();
+        if capture {
+            result.errors = std::mem::take(&mut source.errors);
+        } else {
+            self.host_errors(&source.errors)?;
+        }
+        // An explicit iterator stack avoids recursive evaluator calls per pipeline
+        // stage. Each frame owns only one input object's bounded output batch.
+        let mut pending = vec![source.values.into_iter()];
+        while !pending.is_empty() {
+            self.step()?;
+            let index = pending.len() - 1;
+            let Some(item) = pending[index].next() else {
+                pending.pop();
+                continue;
+            };
+            if index == stages.len() {
+                self.stream_chunk(&mut sink, capture, vec![item], Vec::new(), &mut result)?;
+                continue;
+            }
+            let last_stage = index + 1 == stages.len();
+            let (name, args, first) = &mut stages[index];
+            self.success = true;
+            let (mut output, flow) = self.transform(name, args, std::slice::from_ref(&item))?;
+            success &= self.success;
+            for value in &output.values {
+                self.account(value)?;
+            }
+            for error in &output.error_records {
+                self.account_error(error)?;
+            }
+            if name == "select-object" && !output.error_records.is_empty() {
+                success = false;
+            }
+            if last_stage {
+                self.stream_chunk(
+                    &mut sink,
+                    capture,
+                    Vec::new(),
+                    output.error_records,
+                    &mut result,
+                )?;
+            } else if capture {
+                result.errors.extend(output.error_records);
+            } else {
+                self.host_errors(&output.error_records)?;
+            }
+            // First 0 drains upstream in PowerShell; positive First stops when
+            // that many non-null input objects have reached Select, even when
+            // ExpandProperty emits several objects (or none).
+            let stop = match first {
+                Some(count) if *count > 0 && !matches!(item, Value::Null | Value::NoOutput) => {
+                    *count -= 1;
+                    *count == 0
+                }
+                _ => false,
+            };
+            if stop || !matches!(flow, Flow::Next) {
+                for frame in &mut pending {
+                    *frame = Vec::new().into_iter();
+                }
+            }
+            if !matches!(flow, Flow::Next) {
+                if matches!(flow, Flow::Stop(_)) {
+                    success = false;
+                }
+                result.flow = flow;
+            }
+            pending.push(std::mem::take(&mut output.values).into_iter());
+        }
+        sink.finish(self.output)?;
+        self.success = success;
+        Ok(result)
+    }
+
+    fn stream_chunk(
+        &mut self,
+        sink: &mut crate::sinks::PreparedSink,
+        capture: bool,
+        values: Vec<Value>,
+        errors: Vec<NativeErrorRecord>,
+        result: &mut Run,
+    ) -> Result<(), EngineError> {
+        self.context.check_cancelled()?;
+        if capture {
+            let (mut values, mut errors) =
+                sink.collect_chunk(values, errors, &mut self.output_session, self.output)?;
+            result.values.append(&mut values);
+            result.errors.append(&mut errors);
+            Ok(())
+        } else {
+            sink.write_structured_chunk(&values, &errors, &mut self.output_session, self.output)
+        }
     }
 
     fn callback(&mut self, script: &Script, item: Value) -> Result<Run, EngineError> {
@@ -3279,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_accumulation_fails_byte_budget_well_before_value_limit() {
+    fn streamed_pipeline_fails_cumulative_budget_after_emitting_a_bounded_prefix() {
         let mut context = context();
         context.limits.max_values = 100_000;
         context.limits.max_output_bytes = 2 * 1024 * 1024;
@@ -3304,7 +3472,7 @@ mod tests {
             .contains("buffer byte limit"));
         assert!(evaluator.values < 1000);
         assert!(evaluator.value_bytes <= evaluator.context.limits.max_output_bytes);
-        assert!(output.stdout.is_empty());
+        assert!(!output.stdout.is_empty());
     }
 
     #[test]
@@ -4704,4 +4872,21 @@ mod tests {
             .values
             .is_empty());
     }
+}
+#[test]
+fn combined_output_quota_failure_latches_before_formatter_cleanup() {
+    let mut host = CapturedOutput::default();
+    {
+        let mut output = LimitedOutput {
+            output: &mut host,
+            bytes: 0,
+            maximum: 3,
+            failure: None,
+        };
+        output.write(Stream::Output, b"12").unwrap();
+        assert!(output.write(Stream::Error, b"34").is_err());
+        assert!(output.write(Stream::Error, b"3").is_err());
+    }
+    assert_eq!(host.stdout, b"12");
+    assert!(host.stderr.is_empty());
 }

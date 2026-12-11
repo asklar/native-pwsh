@@ -24,6 +24,7 @@ pub struct PreparedSink {
     written: usize,
     profile: RenderingProfile,
     cwd: String,
+    file_session: Option<OutputSession>,
 }
 
 pub fn prepare(
@@ -36,7 +37,9 @@ pub fn prepare(
         stream_index(redirection.stream)?;
         match &redirection.target {
             ResolvedTarget::Stream(stream) => {
-                stream_index(*stream)?;
+                if redirection.stream != 2 || *stream != 1 {
+                    return Err(EngineError::new("Only 2>&1 stream merging is supported"));
+                }
             }
             ResolvedTarget::File(path) => {
                 checked_path(path, context)?;
@@ -58,6 +61,7 @@ pub fn prepare(
             .to_str()
             .ok_or_else(|| EngineError::new("Non-Unicode rendering cwd is unsupported"))?
             .into(),
+        file_session: None,
     };
     for redirection in redirections {
         let index = stream_index(redirection.stream)?;
@@ -81,6 +85,14 @@ pub fn prepare(
             }
         };
     }
+    // PowerShell merges into the final success destination, independent of the
+    // textual order of 2>&1 and >. Destination opens above still run in order.
+    if redirections
+        .iter()
+        .any(|redirection| matches!(redirection.target, ResolvedTarget::Stream(1)))
+    {
+        sink.destinations[1] = sink.destinations[0];
+    }
     Ok(sink)
 }
 
@@ -103,6 +115,17 @@ fn stream_index(stream: u8) -> Result<usize, EngineError> {
 
 impl PreparedSink {
     pub fn write_structured_output(
+        &mut self,
+        values: &[Value],
+        errors: &[NativeErrorRecord],
+        session: &mut OutputSession,
+        output: &mut dyn Output,
+    ) -> Result<(), EngineError> {
+        self.write_structured_chunk(values, errors, session, output)?;
+        self.finish(output)
+    }
+
+    pub(crate) fn write_structured_chunk(
         &mut self,
         values: &[Value],
         errors: &[NativeErrorRecord],
@@ -198,6 +221,18 @@ impl PreparedSink {
         session: &mut OutputSession,
         output: &mut dyn Output,
     ) -> Result<(Vec<Value>, Vec<NativeErrorRecord>), EngineError> {
+        let result = self.collect_chunk(values, errors, session, output)?;
+        self.finish(output)?;
+        Ok(result)
+    }
+
+    pub(crate) fn collect_chunk(
+        &mut self,
+        values: Vec<Value>,
+        errors: Vec<NativeErrorRecord>,
+        session: &mut OutputSession,
+        output: &mut dyn Output,
+    ) -> Result<(Vec<Value>, Vec<NativeErrorRecord>), EngineError> {
         let mut retained = match self.destinations[0] {
             Destination::Console(Stream::Output) => values,
             _ => {
@@ -253,18 +288,14 @@ impl PreparedSink {
                 Vec::new()
             }
             Destination::File(_) | Destination::Null => {
-                let mut plain = OutputSession::for_file(
-                    self.profile,
-                    self.cwd.clone(),
-                    self.max_bytes.saturating_sub(self.written),
-                );
-                let mut bytes = plain.render(values)?;
-                bounded_extend(
-                    &mut bytes,
-                    &plain.finish_bytes()?,
-                    self.max_bytes.saturating_sub(self.written),
-                )?;
-                bytes
+                let plain = self.file_session.get_or_insert_with(|| {
+                    OutputSession::for_file(
+                        self.profile,
+                        self.cwd.clone(),
+                        self.max_bytes.saturating_sub(self.written),
+                    )
+                });
+                plain.render(values)?
             }
         };
         let mut error_bytes = Vec::new();
@@ -284,6 +315,13 @@ impl PreparedSink {
         }
         self.write(Stream::Output, &bytes, output)?;
         self.write(Stream::Error, &error_bytes, output)
+    }
+
+    pub(crate) fn finish(&mut self, output: &mut dyn Output) -> Result<(), EngineError> {
+        if let Some(mut session) = self.file_session.take() {
+            self.write(Stream::Output, &session.finish_bytes()?, output)?;
+        }
+        Ok(())
     }
 
     fn strip_ansi(value: &str) -> String {
@@ -346,6 +384,7 @@ mod tests {
             let mut session =
                 OutputSession::from_profile(self.profile, self.cwd.clone(), self.max_bytes);
             self.write_output_session(values, errors, &mut session, output)?;
+            self.finish(output)?;
             session.finish(output)
         }
     }
@@ -464,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_uses_destination_at_the_time_of_redirection() {
+    fn merge_follows_the_final_success_destination() {
         let context = Context::current().unwrap();
         let redirections = [
             ResolvedRedirection {
@@ -481,7 +520,7 @@ mod tests {
         let mut sink = prepare(&redirections, &context).unwrap();
         let mut output = CapturedOutput::default();
         sink.write_native(b"hidden", b"shown", &mut output).unwrap();
-        assert_eq!(output.stdout, b"shown");
+        assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
     }
 
@@ -501,6 +540,29 @@ mod tests {
         let mut output = CapturedOutput::default();
         assert!(sink.write_native(b"123", b"4", &mut output).is_err());
         assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn file_byte_quota_is_cumulative_across_chunks_without_partial_oversized_write() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        context.limits.max_output_bytes = 5;
+        let mut output = CapturedOutput::default();
+        {
+            let mut sink = prepare(
+                &[ResolvedRedirection {
+                    stream: 1,
+                    append: false,
+                    target: ResolvedTarget::File(fixture.0.clone()),
+                }],
+                &context,
+            )
+            .unwrap();
+            sink.write_native(b"123", &[], &mut output).unwrap();
+            assert!(sink.write_native(b"456", &[], &mut output).is_err());
+        }
+        assert_eq!(std::fs::read(&fixture.0).unwrap(), b"123");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
     }
 
     #[test]

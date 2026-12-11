@@ -26,6 +26,39 @@ fn assert_timing_segments(id: &str, observation: &Observation) {
 }
 
 #[test]
+fn compositional_streams_match_pinned_oracle_exactly() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    for case in cases().iter().filter(|case| case.feature == "streams:v1") {
+        let native = sandbox.run(executable, case, Backend::Native).unwrap();
+        let pwsh = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &native, &pwsh).unwrap();
+        match case.id {
+            "streams-callback-order" => {
+                for observation in [&native, &pwsh] {
+                    assert_eq!(
+                        observation.filesystem["work\\trace.txt"]["bytes"],
+                        serde_json::json!(b"up\r\ndown\r\nup\r\ndown\r\n".as_slice())
+                    );
+                }
+            }
+            "streams-first-downstream" | "streams-stop-no-replay" | "streams-effectful-first" => {
+                for observation in [&native, &pwsh] {
+                    assert_eq!(
+                        observation.filesystem["work\\trace.txt"]["bytes"],
+                        serde_json::json!(b"once\r\n".as_slice())
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
 fn integrated_parity_cases_match_pwsh_without_fallback_masking() {
     let native = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").unwrap_or_else(|| "pwsh".into());

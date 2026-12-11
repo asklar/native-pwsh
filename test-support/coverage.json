@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 336, "native": 275, "fallback": 61 },
+  "counts": { "total": 355, "native": 293, "fallback": 62 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -9,6 +9,12 @@
     "profileSafety": "Absent -NoProfile is classified with explain/native-only tests only: no tests execute the user's profiles."
   },
   "evidence": "Every listed case has executable case_matrix differential assertions against real pwsh. A declared route is not a successful test result. Native rows require native-only execution; fallback rows are not native coverage. Test/benchmark results are separate evidence and must identify the exact catalog revision.",
+  "streamingQualification": {
+    "native": "Compatible Where/ForEach/Select tails with literal/block arguments advance one input object's bounded output batch at a time. Positive First propagates stop through these tails only when upstream callbacks are proven effect-free; First 0 drains. Last-command redirections do not capture upstream errors. File formatting state spans chunks; 2>&1 follows the final success destination in either textual order.",
+    "limits": "Sources, individual callbacks and selected-object autoformatting still use bounded batches; this is not end-to-end file/native-byte streaming or effectful callback short-circuit parity. Dynamic tail argument binding remains on the bounded batch path. No execution-time fallback or replay is introduced.",
+    "hostBoundary": "Output::write synchronously consumes a byte slice or fails. Blocking applies backpressure; host errors latch and prevent reentry during formatter cleanup. Native-only tests inject downstream failure/cancellation and a bounded acknowledged slow sink. This typed API contract is not external production-host integration evidence.",
+    "faultTests": ["tests\\streams.rs", "src\\sinks.rs", "src\\eval.rs"]
+  },
   "advertisedCmdletFamilies": [
     "Get-ChildItem", "Get-Item", "Test-Path", "Resolve-Path", "Join-Path",
     "Split-Path", "Get-Location", "Set-Location", "New-Item", "Copy-Item",
@@ -281,9 +287,20 @@
       "fallbackCases": ["fallback-where-presence-set"]
     },
     { "feature": "Write-Error", "nativeCases": ["write-error", "write-error-continue", "write-error-stop", "write-error-suppressed", "write-error-merged"], "fallbackCases": [] },
-    { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] }
+    { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] },
+    {
+      "feature": "streams:v1",
+      "nativeCases": ["streams-filter-map-first", "streams-write-output-first", "streams-interpolation-first", "streams-nested-first", "streams-noenumerate", "streams-expand-first", "streams-first-zero", "streams-first-downstream", "streams-callback-order", "streams-file-table", "streams-capture-table", "streams-error-continue", "streams-error-file", "streams-stop-no-replay", "streams-exit", "streams-merge-before-file", "streams-merge-after-file", "streams-merge-null"],
+      "fallbackCases": ["streams-effectful-first"]
+    }
   ],
   "unsupportedGaps": [
+    {
+      "feature": "effectful early-stop and end-to-end streaming",
+      "reason": "Effectful callback interruption inside a callback is not implemented. Whole-source preflight still delegates these First pipelines before prefix effects; the explicit gap case verifies exactly one prefix write. Source commands, each callback and selected-object automatic formatting remain bounded batch boundaries, and unsupported/dynamic tail bindings retain that path rather than retrying execution.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs", "src\\sinks.rs", "tests\\streams.rs"],
+      "fallbackCases": ["streams-effectful-first"]
+    },
     {
       "feature": "unproven adapted object type identity",
       "reason": "Plain JSON objects retain verified PSCustomObject identity through Json display metadata; ObjectKind::Selected alone cannot establish CLR identity. Type tests on other unproven adapted objects still delegate before effects.",

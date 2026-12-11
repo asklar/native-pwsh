@@ -2451,9 +2451,11 @@ impl Validator<'_> {
             if matches!(stage, Stage::Command(command)
                 if crate::intrinsics::canonical(&command.name) == "select-object"
                     && command.arguments.iter().any(|arg| matches!(arg, Argument::Named(name, _) if name.eq_ignore_ascii_case("first"))))
-                && pipeline.stages[..index]
-                    .iter()
-                    .any(|stage| !stage_is_effect_free(stage, &self.constants))
+                && pipeline.stages[..index].iter().any(|stage| {
+                    !stage_is_effect_free(stage, &self.constants)
+                        && !(crate::eval::has_streaming_tail(pipeline)
+                            && stage_is_pure_callback(stage, &self.constants))
+                })
             {
                 return Err(Unsupported::new(
                     "Select-Object -First cannot short-circuit effectful upstream work",
@@ -4244,6 +4246,49 @@ fn stage_is_effect_free(stage: &Stage, constants: &BTreeMap<String, Value>) -> b
     }
 }
 
+fn stage_is_pure_callback(stage: &Stage, constants: &BTreeMap<String, Value>) -> bool {
+    fn pure(expression: &Expr) -> bool {
+        match expression {
+            Expr::Literal(_) | Expr::Variable(_) => true,
+            Expr::Array(values) => values.iter().all(pure),
+            Expr::Member(value, _) | Expr::Unary(_, value) => pure(value),
+            Expr::Index(left, right) | Expr::Binary(left, _, right) => pure(left) && pure(right),
+            Expr::Interpolated(parts) => parts.iter().all(|part| match part {
+                StringPart::Text(_) => true,
+                StringPart::Expression(expression) => pure(expression),
+            }),
+            _ => false,
+        }
+    }
+    fn stage_pure(stage: &Stage) -> bool {
+        match stage {
+            Stage::Expression(expression) => !expr_has_regex(expression) && pure(expression),
+            Stage::Command(command)
+                if crate::intrinsics::canonical(&command.name) == "write-output" =>
+            {
+                command.arguments.iter().all(|argument| match argument {
+                    Argument::Positional(expression) | Argument::Named(_, Some(expression)) => {
+                        !expr_has_regex(expression) && pure(expression)
+                    }
+                    Argument::Named(_, None) => true,
+                })
+            }
+            _ => false,
+        }
+    }
+    matches!(stage, Stage::Command(command)
+    if matches!(crate::intrinsics::canonical(&command.name).as_str(), "where-object" | "foreach-object")
+    && command.arguments.iter().all(|argument| match argument {
+        Argument::Positional(Expr::Block(script)) | Argument::Named(_, Some(Expr::Block(script))) =>
+            script.statements.iter().all(|statement| matches!(statement,
+                Statement::Pipeline(pipeline) if pipeline.redirections.is_empty()
+                    && matches!(pipeline.stages.as_slice(), [stage] if stage_pure(stage)))),
+        Argument::Positional(expression) | Argument::Named(_, Some(expression)) =>
+            !expr_has_regex(expression) && constant_expr(expression, constants).is_some(),
+        Argument::Named(_, None) => true,
+    }))
+}
+
 fn stage_has_no_diagnostics(stage: &Stage, constants: &BTreeMap<String, Value>) -> bool {
     match stage {
         Stage::Expression(_) => stage_is_effect_free(stage, constants),
@@ -5089,7 +5134,7 @@ mod tests {
             "$env:UNKNOWN_STRING -gt 'x'",
             "1,2 | Sort-Object",
             "1,2 | Measure-Object -Sum | Select-Object -ExpandProperty Sum",
-            "1,2 | ForEach-Object { Write-Output $_ } | Select-Object -First 1",
+            "1,2 | ForEach-Object { Write-Output $_; 'effect' >> 'trace.txt' } | Select-Object -First 1",
             "$x=0; 1,2 | ForEach-Object { $x+=1 }; $x",
             "Get-Content 'not-read' | Select-String -SimpleMatch -Quiet -Pattern 'x'",
             "'x' | Select-String -SimpleMatch -Quiet -Pattern $pattern",

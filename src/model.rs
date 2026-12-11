@@ -464,6 +464,11 @@ pub enum Stream {
 }
 
 pub trait Output {
+    /// Synchronously consume the entire byte slice or return an error. Blocking
+    /// applies backpressure to evaluation; an error aborts execution without
+    /// replay or further calls to this output, including formatter finalization.
+    /// Success does not imply durable storage. Object formatting precedes this
+    /// boundary; standalone native command bytes pass through unchanged.
     fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError>;
 }
 
