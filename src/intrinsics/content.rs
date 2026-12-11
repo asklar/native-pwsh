@@ -153,7 +153,7 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
             strings(value, &mut patterns).map_err(unsupported)?;
             if patterns.iter().any(|pattern| !match_text_profile(pattern)) {
                 return Err(Unsupported::new(
-                    "Select-String supports printable ASCII and whitespace patterns only",
+                    "Select-String patterns require ASCII/whitespace or qualified CJK literal tokens",
                 ));
             }
             if !flag(&args, "simplematch") {
@@ -929,9 +929,10 @@ struct Matcher {
     used: usize,
 }
 
-fn match_text_profile(text: &str) -> bool {
-    text.bytes()
-        .all(|byte| (b' '..=b'~').contains(&byte) || (b'\t'..=b'\r').contains(&byte))
+pub(crate) fn match_text_profile(text: &str) -> bool {
+    text.chars().all(|character| {
+        matches!(character, ' '..='~' | '\t'..='\r') || crate::operators::literal_cjk(character)
+    })
 }
 
 fn matching_profile(context: &Context) -> Result<(), EngineError> {
@@ -951,19 +952,47 @@ impl Matcher {
             if line.len() > context.limits.max_output_bytes {
                 return Err(EngineError::new("Content byte limit exceeded"));
             }
-            if !match_text_profile(line) {
+            if self.regexes.is_empty() && !match_text_profile(line) {
                 return Err(EngineError::new(
-                    "Select-String supports printable ASCII and whitespace only; other linguistic matching is unsupported",
+                    "Select-String SimpleMatch requires ASCII/whitespace or case-invariant CJK ideographs; other linguistic equivalences need CLR matching",
                 ));
             }
-            let comparable = if self.case_sensitive {
+            if !self.regexes.is_empty() && !line.is_ascii() {
+                if !self
+                    .patterns
+                    .iter()
+                    .all(|pattern| crate::operators::unicode_span_pattern(pattern))
+                {
+                    return Err(EngineError::new("Select-String Unicode input requires literal or positive ASCII-span regex patterns; dot, negative classes and Unicode-sensitive escapes need CLR/UTF16 matching"));
+                }
+                if !self.case_sensitive
+                    && line.contains(['\u{130}', '\u{131}', '\u{17f}', '\u{212a}'])
+                    && self.patterns.iter().any(|pattern| {
+                        pattern
+                            .chars()
+                            .any(|character| character.is_ascii_alphabetic())
+                    })
+                {
+                    return Err(EngineError::new("Select-String Unicode ignore-case equivalences for Turkish I, long S and Kelvin sign require CLR matching; use CaseSensitive for literal spans"));
+                }
+            }
+            if !self.regexes.is_empty()
+                && line
+                    .chars()
+                    .any(|character| character.is_control() && !character.is_ascii_whitespace())
+            {
+                return Err(EngineError::new(
+                    "Select-String control-character display is outside the qualified domain",
+                ));
+            }
+            let comparable = if self.case_sensitive || !self.regexes.is_empty() {
                 std::borrow::Cow::Borrowed(line)
             } else {
                 std::borrow::Cow::Owned(line.to_ascii_lowercase())
             };
             if !self.regexes.is_empty() && (line.len() > 16 * 1024 || line.contains(['\r', '\n'])) {
                 return Err(EngineError::new(
-                    "regex line is outside the qualified bounded ASCII domain",
+                    "regex line exceeds the bounded single-line domain",
                 ));
             }
             if !self.regexes.is_empty() {
@@ -1061,7 +1090,7 @@ fn select_string(
     // Unicode case folding. Keep this explicit rather than returning wrong matches.
     if patterns.iter().any(|pattern| !match_text_profile(pattern)) {
         return Err(EngineError::new(
-            "Select-String supports printable ASCII and whitespace only; other linguistic matching is unsupported",
+            "Select-String patterns require ASCII/whitespace or qualified CJK literal tokens",
         ));
     }
     let regexes = if flag(args, "simplematch") {

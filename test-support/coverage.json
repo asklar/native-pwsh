@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 582, "native": 514, "fallback": 68 },
+  "counts": { "total": 595, "native": 524, "fallback": 71 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -191,7 +191,7 @@
       { "command": "Get-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Delimiter", "Exclude", "Filter", "Force", "Include", "ReadCount", "Stream", "Tail", "Wait"], "restriction": "Bounded content, Raw/TotalCount and UTF8/UTF8NoBOM/Unicode encoding spec; not arbitrary encodings or streaming." },
       { "command": "Set-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Exclude", "Filter", "Force", "Include", "PassThru", "Stream"], "restriction": "Bounded scalar content/NoNewline and qualified encodings, not full provider/String[] binding." },
       { "command": "Add-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Exclude", "Filter", "Force", "Include", "PassThru", "Stream"], "restriction": "Bounded scalar append/NoNewline and qualified encodings." },
-      { "command": "Select-String", "referenceParameterSets": 6, "missing": ["AllMatches", "Context", "Culture", "Exclude", "Include", "InputObject", "NoEmphasis"], "restriction": "Bounded ASCII SimpleMatch/qualified regex with List, NotMatch, Raw, Quiet and CaseSensitive over proven pipeline text or literal local files; file proofs cannot follow filesystem/location changes. No unrestricted .NET regex/CLR parity." },
+      { "command": "Select-String", "referenceParameterSets": 6, "missing": ["AllMatches", "Context", "Culture", "Exclude", "Include", "InputObject", "NoEmphasis"], "restriction": "Runtime content pipelines and direct local files, including files created earlier and location changes. SimpleMatch admits ASCII and canonical-decomposition-free, case-invariant CJK ideographs U+3400..4DBF/U+4E00..9FFF. Regex admits bounded shared grammar and literal CJK tokens; Unicode input requires literal/positive-ASCII spans without dot, negated classes or Unicode-sensitive escapes. Turkish-I/long-S/Kelvin ignore-case exceptions delegate or fail the runtime guard. No unrestricted .NET Regex/CLR parity." },
       { "command": "ForEach-Object", "referenceParameterSets": 3, "missing": ["ArgumentList", "AsJob", "Begin", "End", "InputObject", "MemberName", "Parallel", "RemainingScripts", "ThrottleLimit", "TimeoutSeconds", "UseNewRunspace"], "restriction": "Qualified Process blocks only; no member invocation, parallelism, or runspace semantics." },
       { "command": "Select-Object", "referenceParameterSets": 4, "missing": ["CaseInsensitive", "ExcludeProperty", "Index", "Last", "Skip", "SkipIndex", "SkipLast", "Unique", "Wait"], "restriction": "Qualified Property/ExpandProperty/First, literal pure calculated projections and standalone bounded InputObject; effectful early-stop inputs remain gated." },
       { "command": "Sort-Object", "referenceParameterSets": 3, "missing": ["Bottom", "CaseSensitive", "Culture", "Top"], "restriction": "Homogeneous primitive keys per column; scalar/property/multiple-property Stable, Descending and Unique ordering use pinned en-US ICU string keys. Runtime typed text/integer/bool and filesystem/property streams do not require content snapshots. Observable property ties require Stable or Unique. Scalar standalone InputObject is qualified; unorderable array keys delegate." },
@@ -209,6 +209,7 @@
     ]
   },
   "features": [
+    { "feature": "search:v1", "nativeCases": ["search-runtime-unicode-regex", "search-direct-unicode-file", "search-simple-cjk", "search-sensitive-unicode", "search-capture-state", "search-cjk-quantifier", "search-utf16-file", "search-after-location", "search-unicode-prefix-spans"], "fallbackCases": ["search-unicode-culture-boundary", "search-unicode-dot-boundary", "search-simple-culture-boundary", "search-missing-path-binding"] },
     { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision", "stats-count-integer-type", "stats-zero-type-provenance", "stats-runtime-count-provenance", "stats-count-adapter-types", "stats-match-line-type", "stats-integer-promotion", "stats-integer-negative-boundary", "stats-capture-integer-key-type"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {
       "feature": "language:v1",
@@ -284,7 +285,7 @@
     { "feature": "Rename-Item", "nativeCases": ["rename-item"], "fallbackCases": [] },
     { "feature": "Resolve-Path", "nativeCases": ["resolve-path-default", "resolve-path-property"], "fallbackCases": [] },
     { "feature": "Select-Object", "nativeCases": ["select-object", "select-expand", "fallback-select-calculated-property", "v1-select-calculated-file", "v1-select-calculated-content", "v1-select-calculated-chain", "v1-select-inputobject", "v1-runtime-select-wrapper", "v1-runtime-select-length"], "fallbackCases": ["v1-select-effect-fallback"] },
-    { "feature": "Select-String", "nativeCases": ["select-string-default", "select-string-property", "v1-string-regex", "v1-string-sensitive", "v1-string-notmatch", "v1-string-file", "v1-string-file-list", "v1-string-file-quiet", "v1-string-content", "v1-string-simple-file"], "fallbackCases": ["v1-string-regex-fallback", "v1-string-mutated-source-fallback"] },
+    { "feature": "Select-String", "nativeCases": ["select-string-default", "select-string-property", "v1-string-regex", "v1-string-sensitive", "v1-string-notmatch", "v1-string-file", "v1-string-file-list", "v1-string-file-quiet", "v1-string-content", "v1-string-simple-file", "v1-string-mutated-source-fallback"], "fallbackCases": ["v1-string-regex-fallback"] },
     { "feature": "Set-Content", "nativeCases": ["set-content", "set-content-no-newline"], "fallbackCases": [] },
     { "feature": "Set-Location", "nativeCases": ["set-location", "set-location-glob-one", "set-location-glob-multiple", "set-location-glob-zero", "set-location-glob-files", "set-location-glob-mixed", "set-location-glob-intermediate", "set-location-escaped", "set-location-literal-brackets", "set-location-canonical-case", "set-location-error-no-replay", "set-location-glob-missing-parent", "set-location-glob-relative-content"], "fallbackCases": ["fallback-filesystem-set-location-after-write", "fallback-filesystem-set-location-after-location", "fallback-filesystem-set-location-invalid-class"] },
     { "feature": "Sort-Object", "nativeCases": ["sort-object-known-limitation", "v1-sort-descending", "v1-sort-unique", "v1-sort-icu", "v1-sort-null", "v1-sort-property-stable", "v1-sort-multiple", "v1-sort-files", "v1-sort-content", "v1-sort-json", "v1-sort-inputobject", "v1-sort-output-input", "v1-runtime-sort-wrapper", "v1-runtime-sort-created-content", "v1-runtime-sort-local", "v1-runtime-sort-callback", "v1-runtime-sort-projected"], "fallbackCases": ["v1-sort-mixed-fallback"] },
@@ -309,6 +310,7 @@
     }
   ],
   "unsupportedGaps": [
+    { "feature": "search regex and linguistic compatibility boundaries", "reason": "Unicode regex input is native for literal/positive-ASCII spans and case-invariant CJK tokens; dot/negative classes/Unicode-sensitive escapes need .NET UTF16/category semantics. Default-case Turkish I, long S and Kelvin equivalences remain excluded. SimpleMatch admits ASCII plus decomposition-free CJK ideographs, not arbitrary normalization/linguistic equivalence. Known exclusions delegate before effects; corresponding changed/runtime inputs fail natively without replay. Standalone Pattern without Path is a missing mandatory parameter in real pwsh and delegates to retain that binding error.", "specification": ["src\\operators.rs", "src\\intrinsics\\content.rs", "src\\frontend.rs", "tests\\cmdlets_contract.rs"], "fallbackCases": ["search-unicode-culture-boundary", "search-unicode-dot-boundary", "search-simple-culture-boundary", "search-missing-path-binding"] },
     { "feature": "finite numeric statistic domains", "reason": "Finite primitive Double statistics use shared PowerShell G15 display versus JSON roundtrip formatting. Known invalid numeric strings and nonfinite/overflow inputs delegate before effects; overflow or changed-source runtime faults remain native and never replay. Arbitrary CLR conversion and rich-object extrema are not claimed.", "specification": ["src\\eval.rs", "src\\frontend.rs", "src\\intrinsics\\json.rs", "tests\\cmdlets_contract.rs"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {
       "feature": "effectful early-stop and end-to-end streaming",
@@ -420,9 +422,9 @@
     },
     {
       "feature": "Select-String",
-      "reason": "Qualified bounded ASCII regex reuses the shared compiler; SimpleMatch/CaseSensitive/List/NotMatch/Raw/Quiet accept constant or runtime typed text and literal local files, including content pipelines. Classification does not read content; runtime validates bounded encoding/ASCII/work constraints without fallback/replay. General regex, Unicode linguistic matching, wildcard paths, Context/AllMatches/InputObject, and file sources following mutations remain gaps.",
+      "reason": "Shared bounded regex and qualified ASCII/CJK SimpleMatch accept runtime content pipelines or direct local files, including newly written files and location changes. Classification does not read content; runtime validates encoding, work and explicit per-pattern Unicode constraints without fallback/replay. General .NET regex, arbitrary Unicode linguistic equivalences, wildcard paths, Context/AllMatches/InputObject remain excluded.",
       "specification": ["src\\frontend.rs", "src\\intrinsics\\content.rs"],
-      "fallbackCases": ["v1-string-regex-fallback", "v1-string-mutated-source-fallback"]
+      "fallbackCases": ["v1-string-regex-fallback"]
     },
     {
       "feature": "Select-Object calculated properties",

@@ -3789,18 +3789,13 @@ impl Validator<'_> {
                     .is_some_and(|value| literal_match_patterns(&value))
             }) {
                 return Err(Unsupported::new(
-                    "Select-String patterns must be statically proven printable ASCII",
+                    "Select-String patterns require static ASCII/CJK tokens in the qualified grammar",
                 ));
             }
             let bound = proof_arguments(command, &self.constants)?;
             let file_input = bound.get("path").is_some()
                 || bound.get("literalpath").is_some()
                 || bound.positional.len() > usize::from(bound.get("pattern").is_none());
-            if file_input && (self.filesystem_changed || self.lookup_changed) {
-                return Err(Unsupported::new(
-                    "Select-String file proof cannot follow filesystem or lookup mutations",
-                ));
-            }
             let values = match proven_input {
                 Some(Value::Array(values)) => values.as_slice(),
                 Some(value) => std::slice::from_ref(value),
@@ -4707,25 +4702,9 @@ fn validate_runtime_projection(
     Ok(())
 }
 
-fn printable_match_input(value: &Value) -> bool {
-    match value {
-        Value::Array(values) => values.iter().all(printable_match_input),
-        Value::String(text) => text
-            .bytes()
-            .all(|ch| matches!(ch, 0x09..=0x0d | 0x20..=0x7e)),
-        Value::Int32(_)
-        | Value::Int(_)
-        | Value::UInt64(_)
-        | Value::Bool(_)
-        | Value::Null
-        | Value::NoOutput => true,
-        _ => false,
-    }
-}
-
 fn literal_match_patterns(value: &Value) -> bool {
     match value {
-        Value::String(_) => printable_match_input(value),
+        Value::String(text) => crate::intrinsics::content::match_text_profile(text),
         Value::Array(values) => !values.is_empty() && values.iter().all(literal_match_patterns),
         _ => false,
     }

@@ -18,7 +18,7 @@ fn unsupported_cmdlet_domains_reject_the_whole_source_before_effects() {
         "if ($false) { 'a' | Select-String '(?=a)' }",
         "1 | Select-Object @{n='X';e={ 'effect' >> 'calculation.txt'; $_ }}",
         "1 | Select-Object @{n='X';e={ $(Write-Output $_) }}",
-        "Set-Content 'new.txt' 'alpha'; Select-String '^a' 'new.txt'",
+        "Set-Content 'new.txt' 'alpha'; Select-String '(?=a)' 'new.txt'",
         "Get-Content 'missing.txt' | Measure-Object -Sum",
     ] {
         let fixture = support::FreshWorkingDirectory::new().unwrap();
@@ -58,8 +58,8 @@ fn changed_file_domains_fail_without_replaying_the_completed_prefix() {
         "Select-String '^a' 'input.txt'; 'once' >> 'trace.txt'; Select-String '^a' 'input.txt'",
         &context,
     );
-    // The later source follows an effect and must not borrow a stale file proof.
-    assert!(plan.is_err());
+    // Both reads are runtime validated, without borrowing a source snapshot.
+    assert!(plan.is_ok());
     let plan = native_pwsh::plan(
         "'once'; Get-Content 'input.txt' | Select-Object @{n='Line';e={$_}}; 'unreachable' >> 'trace.txt'",
         &context,
@@ -121,6 +121,28 @@ fn runtime_sources_do_not_need_content_snapshots_and_faults_never_replay() {
         std::fs::read(fixture.path().join("trace.txt")).unwrap(),
         b"once\r\n"
     );
+}
+
+#[test]
+fn unsupported_runtime_unicode_pattern_fails_without_replay() {
+    let fixture = support::FreshWorkingDirectory::new().unwrap();
+    std::fs::write(fixture.path().join("input.txt"), "雪 alpha\r\n").unwrap();
+    let actual = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+        .current_dir(fixture.path())
+        .env("TEMP", fixture.path()).env("TMP", fixture.path())
+        .args(["--mode", "auto", "-nop", "-noni", "-Command",
+            "'once' >> 'trace.txt'; Get-Content 'input.txt' | Select-String '.'; 'unreachable' >> 'suffix.txt'"])
+        .output().unwrap();
+    assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+    assert!(
+        String::from_utf8_lossy(&actual.stderr).contains("dot, negative classes"),
+        "{actual:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+        b"once\r\n"
+    );
+    assert!(!fixture.path().join("suffix.txt").exists());
 }
 
 #[test]

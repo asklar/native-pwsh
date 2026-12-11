@@ -2,8 +2,9 @@
 // Licensed under the MIT License.
 
 //! Deliberately bounded regex/closed-model predicates, not a .NET regex emulator.
-//! regex::bytes avoids Unicode folding; admission requires printable ASCII
-//! input, and the frontend pins the existing en-US ICU profile for ignore-case.
+//! regex::bytes avoids unqualified Unicode folding. Operators retain ASCII input;
+//! Select-String separately qualifies Unicode literal/positive-ASCII spans and
+//! case-invariant CJK tokens. Ignore-case pins the existing en-US ICU profile.
 //! See https://docs.rs/regex/1/regex/bytes/struct.RegexBuilder.html and
 //! https://learn.microsoft.com/dotnet/standard/base-types/grouping-constructs-in-regular-expressions.
 
@@ -23,16 +24,24 @@ pub(crate) fn insensitive(operator: BinaryOp) -> bool {
 }
 
 fn excluded() -> EngineError {
-    EngineError::new("regex requires the qualified ASCII pattern/input domain")
+    EngineError::new("regex requires the qualified bounded pattern/input domain")
 }
 
 pub(crate) fn compile(pattern: &str, operator: BinaryOp) -> Result<Regex, EngineError> {
-    if pattern.len() > 1024 || !pattern.is_ascii() {
+    if pattern.len() > 1024 {
         return Err(excluded());
     }
     let bytes = pattern.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            let character = pattern[i..].chars().next().ok_or_else(excluded)?;
+            if !literal_cjk(character) {
+                return Err(excluded());
+            }
+            i += character.len_utf8();
+            continue;
+        }
         match bytes[i] {
             b'\\' => {
                 i += 1;
@@ -131,6 +140,41 @@ pub(crate) fn compile(pattern: &str, operator: BinaryOp) -> Result<Regex, Engine
         return Err(excluded());
     }
     Ok(regex)
+}
+
+pub(crate) fn literal_cjk(character: char) -> bool {
+    matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+pub(crate) fn unicode_span_pattern(pattern: &str) -> bool {
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '.' => return false,
+            '\\' => {
+                if characters
+                    .next()
+                    .is_none_or(|character| "dDwWsS".contains(character))
+                {
+                    return false;
+                }
+            }
+            '[' => {
+                let mut first = true;
+                for character in characters.by_ref() {
+                    if first && character == '^' {
+                        return false;
+                    }
+                    first = false;
+                    if character == ']' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn input_text(value: &Value) -> Result<String, EngineError> {
