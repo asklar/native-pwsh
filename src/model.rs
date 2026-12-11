@@ -227,6 +227,7 @@ pub enum BinaryOp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AssignOp {
     Set,
+    Bind,
     Add,
     Subtract,
 }
@@ -286,6 +287,21 @@ pub struct Pipeline {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
+    Function {
+        name: String,
+        parameters: Vec<(String, Option<Expr>)>,
+        body: Script,
+    },
+    Loop {
+        initial: Script,
+        condition: Expr,
+        body: Script,
+        repeat: Script,
+        at_least_once: bool,
+        until: bool,
+    },
+    Break,
+    Continue,
     Pipeline(Pipeline),
     Assignment {
         target: Variable,

@@ -111,6 +111,44 @@ pub fn cases() -> &'static [Case] {
         native!("streams-merge-after-file", "streams:v1", "Write-Error 'catalog boom' > 'merged.txt' 2>&1; Get-Content 'merged.txt' -Raw"),
         native!("streams-merge-null", "streams:v1", "Write-Error 'catalog boom' 2>&1 > $null; $?"),
         fallback!("streams-effectful-first", "streams:v1", "'once' >> 'trace.txt'; 1,2 | ForEach-Object { $_; 'unreachable' >> 'trace.txt' } | Select-Object -First 1"),
+        native!("language-function-parameters", "language:v1", "function Emit-Values { param($first='default',$second=$first) $first; $second }; Emit-Values; Emit-Values -second 'named' 'positional'; Emit-Values -first:'colon'"),
+        native!("language-function-default-scope", "language:v1", "function Emit-Defaults { param($first=$second,$second=2) \"$first,$second\" }; $second=5; Emit-Defaults; Emit-Defaults -second 7; $second"),
+        native!("language-function-dynamic-scope", "language:v1", "function Read-Outer { $value }; function Invoke-Outer { param($value) Read-Outer; $value='child'; Read-Outer }; $value='parent'; Invoke-Outer 'argument'; $value"),
+        native!("language-function-return-stream", "language:v1", "function Emit-Result { param($value) 'before'; if ($value) { return @(1,2) }; 'after' }; Emit-Result $true; Emit-Result $false; 'caller'"),
+        native!("language-function-return-cardinality", "language:v1", "function Emit-Empty { return }; function Emit-One { return ,@(1,2) }; function Emit-Null {return $null}; $empty=@(Emit-Empty); $one=@(Emit-One); $nulls=@(Emit-Null); $empty.Count; $one.Count; $nulls.Count; Emit-One"),
+        native!("language-function-composition", "language:v1", "function Emit-Number { param($value) return ($value+1) }; function Emit-Twice { param($value) Emit-Number $value; Emit-Number ($value+1) }; Emit-Twice 4 | Measure-Object | Select-Object -ExpandProperty Count"),
+        native!("language-function-nested-argument", "language:v1", "function Emit-Value { param($value) $value }; Emit-Value (Emit-Value 'nested'); Write-Output (Emit-Value 'argument')"),
+        native!("language-function-filesystem", "language:v1", "function Write-Entry { param($name,$value='default') Set-Content -LiteralPath 'entry.txt' -Value $value; Get-Content -LiteralPath 'entry.txt'; $name }; Write-Entry 'first' 'text'; Write-Entry -name 'second'"),
+        native!("language-for-continue", "language:v1", "for($i=0;$i -lt 5;$i++){if($i -eq 1){continue};if($i -eq 4){break};$i};$i"),
+        native!("language-while-composition", "language:v1", "$m=@(1,2,3) | Measure-Object; $i=0; while($i -lt $m.Count){$i+=1;Write-Output $i};$i"),
+        native!("language-do-while", "language:v1", "$i=0;do {$i+=1;if($i -eq 2){continue};$i} while($i -lt 3);$i"),
+        native!("language-do-until", "language:v1", "$i=3;do {$i-=1;$i} until($i -le 0);$i"),
+        native!("language-loop-zero-and-once", "language:v1", "$i=0;while($false){$i+=1};$i;do {$i+=1} while($false);$i"),
+        native!("language-nested-loop-boundaries", "language:v1", "for($i=0;$i -lt 3;$i++){for($j=0;$j -lt 3;$j++){if($j -eq 1){break};\"$i,$j\"};if($i -eq 1){continue};'tail'}"),
+        native!("language-foreach-local-control", "language:v1", "$sum=0;foreach($value in @(1,2,3,4)){if($value -eq 2){continue};if($value -eq 4){break};$sum+=$value;$value};$sum;$value"),
+        native!("language-function-loop-return", "language:v1", "function Emit-Until { param($limit=3) for($i=0;$i -lt $limit;$i++){if($i -eq 2){return 'done'};$i};'end' }; Emit-Until; 'caller'"),
+        native!("language-loop-output-capture", "language:v1", "$i=0;$values=@(while($i -lt 3){$i+=1;$i});$values.Count;$values[0];$values[2];$i"),
+        native!("language-loop-effects-order", "language:v1", "for($i=0;$i -lt 3;$i++){Add-Content -LiteralPath 'ordered.txt' -Value \"$i\";if($i -eq 1){continue};Get-Content -LiteralPath 'ordered.txt'};Get-Content -LiteralPath 'ordered.txt'"),
+        native!("language-integer-branch-proof", "language:v1", "$i=0;$total=0;while($i -lt 3){if($i -eq 0){$total+=2}else{$total+=1};$i++};$total;$i -is [string];$i -is [object]"),
+        native!("language-function-unused", "language:v1", "function Emit-Unused { param($value='unused') $value }; 'done'"),
+        native!("language-function-status-binding", "language:v1", "function Emit-Status {param($first,$second=$?) \"$first,$second,$?\"};Write-Error 'suppressed' 2>$null;Emit-Status $?;Write-Error 'suppressed' 2>$null;Emit-Status $? $?"),
+        native!("language-function-callback", "language:v1", "function Emit-Value {param($value) 'before';return $value;'after'};@(1,2) | ForEach-Object {Emit-Value $_;'callback'}"),
+        native!("language-function-exit-boundary", "language:v1", "function Stop-Invocation {'inside';exit 17};'before';Stop-Invocation;'after'"),
+        native!("language-foreach-runtime-content", "language:v1", "$lines=Get-Content -LiteralPath 'data\\lines.txt';foreach($line in $lines){Write-Output $line};'after'"),
+        native!("language-foreach-runtime-files", "language:v1", "$files=Get-ChildItem 'src' -File;$sum=0;foreach($file in $files){if($file.Length -gt 0){$sum+=$file.Length;$file.Name}};$sum"),
+        native!("language-runtime-array-index", "language:v1", "$i=0;$values=@(while($i -lt 3){$i++;$i});for($j=0;$j -lt $values.Count;$j++){$values[$j]};$values[-1]"),
+        native!("language-empty-loop-capture", "language:v1", "$values=@(while($true){break});$values.Count;$i=0;$values=@(do {$i++;continue} while($i -lt 2));$values.Count;$i"),
+        fallback!("language-fallback-recursive", "language:v1", "function Invoke-Recursive { if($false){Invoke-Recursive};'done' }; 'once' >> 'trace.txt'; Invoke-Recursive"),
+        fallback!("language-fallback-mutual-recursive", "language:v1", "function Invoke-First {if($false){Invoke-Second};'first'};function Invoke-Second {Invoke-First};'once' >> 'trace.txt';Invoke-First"),
+        fallback!("language-fallback-nested-definition", "language:v1", "function Invoke-Outer {if($false){function Invoke-Inner {'inner'}};'outer'};'once' >> 'trace.txt';Invoke-Outer"),
+        fallback!("language-fallback-dynamic-call", "language:v1", "function Emit-Value {'value'};'once' >> 'trace.txt';if($false){$name='Emit-Value';& $name};'done'"),
+        fallback!("language-fallback-unused-body", "language:v1", "function Invoke-Unused {if($false){Get-Date}};'once' >> 'trace.txt';'done'"),
+        fallback!("language-fallback-dead-loop", "language:v1", "'once' >> 'trace.txt';while($false){Get-Date};'done'"),
+        fallback!("language-fallback-nonlocal-control", "language:v1", "function Stop-Outer {break};'once' >> 'trace.txt';if($false){foreach($i in @(1)){Stop-Outer}};'done'"),
+        fallback!("language-fallback-labeled-control", "language:v1", "'once' >> 'trace.txt';if($false){:outer while($true){break outer}};'done'"),
+        fallback!("language-fallback-type-changing-loop", "language:v1", "'once' >> 'trace.txt';$i=0;while($i -lt 1){$i='text'};'done'"),
+        fallback!("language-fallback-argument-scope", "language:v1", "function Emit-Value {param($value) $value};'once' >> 'trace.txt';$x='old';Emit-Value $($x='new';$x);$x"),
+        fallback!("language-fallback-early-stop-effects", "language:v1", "function Emit-Effect {'effect' >> 'effect.txt';1;2};'once' >> 'trace.txt';Emit-Effect | Select-Object -First 1"),
         native!("integration-json-types", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o -is [pscustomobject]; $o -is [hashtable]; $o -isnot [pscustomobject]; $null -is [pscustomobject]"),
         native!("integration-json-regex-captures", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o.Name -cmatch '^(?<Service>a)(pi)$'; $Matches['Service']; $Matches[1]"),
         native!("integration-json-where-regex", "integration:parity", "ConvertFrom-Json -InputObject '[{\"Name\":\"api\"},{\"Name\":\"web\"}]' | Where-Object Name -Match '^a' | Select-Object -ExpandProperty Name"),
@@ -721,7 +759,7 @@ impl Sandbox {
         if matches!(backend, Backend::Native) && case.route == ExpectedRoute::Fallback {
             let key = (executable.to_path_buf(), case.id);
             if !self.checked_fallbacks.contains(&key) {
-                if case.id.starts_with("json-") {
+                if case.id.starts_with("json-") || case.feature == "language:v1" {
                     self.reject_native_before_effects(executable, case)?;
                 }
                 let mut explain = self.command(executable);

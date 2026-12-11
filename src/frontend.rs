@@ -44,6 +44,7 @@ struct Token {
     start: usize,
     end: usize,
     bare_dot: bool,
+    semicolon: bool,
 }
 
 fn unsupported(reason: &str, offset: usize) -> Unsupported {
@@ -487,6 +488,7 @@ impl<'a> Lexer<'a> {
                 start,
                 end: self.offset,
                 bare_dot,
+                semicolon: ch == ';',
             });
         }
         tokens.push(Token {
@@ -494,6 +496,7 @@ impl<'a> Lexer<'a> {
             start: self.offset,
             end: self.offset,
             bare_dot: false,
+            semicolon: false,
         });
         Ok(tokens)
     }
@@ -640,7 +643,7 @@ pub fn parse(source: &str) -> Result<Script, Unsupported> {
     if source.len() > 1024 * 1024 {
         return Err(Unsupported::new("source limit exceeded"));
     }
-    parse_depth(source, 0)
+    crate::language::lower(parse_depth(source, 0)?)
 }
 
 fn parse_depth(source: &str, depth: usize) -> Result<Script, Unsupported> {
@@ -657,6 +660,7 @@ fn parse_depth(source: &str, depth: usize) -> Result<Script, Unsupported> {
         tokens,
         cursor: 0,
         depth,
+        parameter_default: false,
     };
     let result = parser.script(TokenKind::End)?;
     if parser.kind() != &TokenKind::End {
@@ -669,6 +673,7 @@ struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
     depth: usize,
+    parameter_default: bool,
 }
 
 impl Parser {
@@ -702,6 +707,20 @@ impl Parser {
     }
     fn separators(&mut self) {
         while self.eat(&TokenKind::Separator) {}
+    }
+    fn newlines(&mut self) {
+        while self.kind() == &TokenKind::Separator && !self.tokens[self.cursor].semicolon {
+            self.next();
+        }
+    }
+    fn semicolon(&mut self) -> Result<(), Unsupported> {
+        self.newlines();
+        if !self.tokens[self.cursor].semicolon {
+            return Err(self.error("for clauses require semicolons"));
+        }
+        self.expect(&TokenKind::Separator)?;
+        self.newlines();
+        Ok(())
     }
     fn keyword(&self, name: &str) -> bool {
         matches!(self.kind(), TokenKind::Word(word) if word.eq_ignore_ascii_case(name))
@@ -746,6 +765,72 @@ impl Parser {
         Ok(result)
     }
     fn statement(&mut self) -> Result<Statement, Unsupported> {
+        if self.keyword("function") {
+            self.next();
+            let TokenKind::Word(name) = self.next() else {
+                return Err(self.error("function requires a static name"));
+            };
+            if !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return Err(self.error("scoped function names are unsupported"));
+            }
+            self.expect(&TokenKind::Brace)?;
+            self.separators();
+            let mut parameters = Vec::new();
+            if self.keyword("param") {
+                self.next();
+                self.expect(&TokenKind::Open)?;
+                self.newlines();
+                while self.kind() != &TokenKind::Close {
+                    let TokenKind::Variable(Variable::Local(name)) = self.next() else {
+                        return Err(self.error("only simple untyped parameters are supported"));
+                    };
+                    if parameters.iter().any(|(old, _)| old == &name) {
+                        return Err(self.error("duplicate function parameter"));
+                    }
+                    let default = if self.eat(&TokenKind::Assign(AssignOp::Set)) {
+                        self.parameter_default = true;
+                        let value = self.expression(0)?;
+                        self.parameter_default = false;
+                        Some(value)
+                    } else {
+                        None
+                    };
+                    parameters.push((name, default));
+                    self.newlines();
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.newlines();
+                }
+                self.expect(&TokenKind::Close)?;
+                self.separators();
+            }
+            let body = self.nested(|parser| parser.script(TokenKind::EndBrace))?;
+            self.expect(&TokenKind::EndBrace)?;
+            return Ok(Statement::Function {
+                name: name.to_ascii_lowercase(),
+                parameters,
+                body,
+            });
+        }
+        if self.keyword("break") || self.keyword("continue") {
+            let is_break = self.keyword("break");
+            self.next();
+            if !self.end_statement() {
+                return Err(self.error("labeled loop control is unsupported"));
+            }
+            return Ok(if is_break {
+                Statement::Break
+            } else {
+                Statement::Continue
+            });
+        }
+        if self.keyword("while") || self.keyword("for") || self.keyword("do") {
+            return self.loop_statement();
+        }
         if self.keyword("if") {
             return self.if_statement();
         }
@@ -774,6 +859,31 @@ impl Parser {
             }));
         }
         if let TokenKind::Variable(target) = self.kind().clone() {
+            if matches!(
+                self.tokens.get(self.cursor + 1).map(|t| &t.kind),
+                Some(TokenKind::Plus | TokenKind::Minus)
+            ) && self.tokens.get(self.cursor + 1).map(|t| &t.kind)
+                == self.tokens.get(self.cursor + 2).map(|t| &t.kind)
+                && self.tokens[self.cursor + 1].end == self.tokens[self.cursor + 2].start
+            {
+                self.next();
+                let op = if self.next() == TokenKind::Plus {
+                    AssignOp::Add
+                } else {
+                    AssignOp::Subtract
+                };
+                self.next();
+                return Ok(Statement::Assignment {
+                    target,
+                    op,
+                    value: Script {
+                        statements: vec![Statement::Pipeline(Pipeline {
+                            stages: vec![Stage::Expression(Expr::Literal(Value::Int(1)))],
+                            redirections: Vec::new(),
+                        })],
+                    },
+                });
+            }
             if let Some(Token {
                 kind: TokenKind::Assign(op),
                 ..
@@ -794,6 +904,82 @@ impl Parser {
             }
         }
         Ok(Statement::Pipeline(self.pipeline()?))
+    }
+    fn loop_condition(&mut self) -> Result<Expr, Unsupported> {
+        self.expect(&TokenKind::Open)?;
+        let value = self.pipeline()?;
+        self.expect(&TokenKind::Close)?;
+        Ok(match value.stages.as_slice() {
+            [Stage::Expression(expr)] if value.redirections.is_empty() => expr.clone(),
+            _ => Expr::Subexpression(Script {
+                statements: vec![Statement::Pipeline(value)],
+            }),
+        })
+    }
+    fn loop_statement(&mut self) -> Result<Statement, Unsupported> {
+        let is_for = self.keyword("for");
+        let is_do = self.keyword("do");
+        self.next();
+        let mut initial = Script::default();
+        let mut repeat = Script::default();
+        let (condition, body, until) = if is_do {
+            self.newlines();
+            let body = self.block()?;
+            self.newlines();
+            let until = self.keyword("until");
+            if !until && !self.keyword("while") {
+                return Err(self.error("do requires while or until"));
+            }
+            self.next();
+            (self.loop_condition()?, body, until)
+        } else if is_for {
+            self.expect(&TokenKind::Open)?;
+            self.newlines();
+            if self.kind() != &TokenKind::Separator {
+                initial.statements.push(self.statement()?);
+            }
+            if initial.statements.iter().any(|statement| {
+                !matches!(
+                    statement,
+                    Statement::Assignment { .. } | Statement::Pipeline(_)
+                )
+            }) {
+                return Err(self.error("for initialization requires an assignment or pipeline"));
+            }
+            self.semicolon()?;
+            let condition = if self.kind() == &TokenKind::Separator {
+                Expr::Literal(Value::Bool(true))
+            } else {
+                self.expression(0)?
+            };
+            self.semicolon()?;
+            if self.kind() != &TokenKind::Close {
+                repeat.statements.push(self.statement()?);
+            }
+            if repeat.statements.iter().any(|statement| {
+                !matches!(
+                    statement,
+                    Statement::Assignment { .. } | Statement::Pipeline(_)
+                )
+            }) {
+                return Err(self.error("for repetition requires an assignment or pipeline"));
+            }
+            self.expect(&TokenKind::Close)?;
+            self.newlines();
+            (condition, self.block()?, false)
+        } else {
+            let condition = self.loop_condition()?;
+            self.newlines();
+            (condition, self.block()?, false)
+        };
+        Ok(Statement::Loop {
+            initial,
+            condition,
+            body,
+            repeat,
+            at_least_once: is_do,
+            until,
+        })
     }
     fn if_statement(&mut self) -> Result<Statement, Unsupported> {
         self.next();
@@ -1171,7 +1357,7 @@ impl Parser {
                 TokenKind::Operator(op) => (3, Some(*op)),
                 TokenKind::Plus => (4, Some(BinaryOp::Add)),
                 TokenKind::Minus => (4, Some(BinaryOp::Subtract)),
-                TokenKind::Comma => (5, None),
+                TokenKind::Comma if !self.parameter_default => (5, None),
                 _ => break,
             };
             if precedence < minimum {
@@ -1426,6 +1612,8 @@ fn pure_status_tail(
 struct Validator<'a> {
     context: &'a Context,
     locals: BTreeMap<String, Shape>,
+    integer_locals: BTreeSet<String>,
+    array_locals: BTreeSet<String>,
     constants: BTreeMap<String, Value>,
     current: Option<Shape>,
     lookup_changed: bool,
@@ -1435,6 +1623,7 @@ struct Validator<'a> {
     steps: usize,
     proof_copy_bytes: usize,
     expression_depth: usize,
+    loop_boundary: Option<usize>,
     filesystem_sources: Vec<Command>,
     displays_filesystem: bool,
     display_classes: Vec<DisplayClass>,
@@ -1461,6 +1650,8 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
     let mut validator = Validator {
         context,
         locals: BTreeMap::new(),
+        integer_locals: BTreeSet::new(),
+        array_locals: BTreeSet::new(),
         constants: context
             .environment
             .iter()
@@ -1479,6 +1670,7 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
         steps: 0,
         proof_copy_bytes: 0,
         expression_depth: 0,
+        loop_boundary: None,
         filesystem_sources: Vec::new(),
         displays_filesystem: false,
         display_classes: Vec::new(),
@@ -1501,6 +1693,54 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
 }
 
 impl Validator<'_> {
+    fn array_expr(&self, expr: &Expr) -> bool {
+        if let Some(value) = constant_expr(expr, &self.constants) {
+            return matches!(value, Value::Array(_));
+        }
+        match ungroup(expr) {
+            Expr::Array(_) | Expr::Collect(_) | Expr::Literal(Value::Array(_)) => true,
+            Expr::Variable(Variable::Local(name)) => self.array_locals.contains(name),
+            _ => false,
+        }
+    }
+
+    fn integer_expr(&self, expr: &Expr) -> bool {
+        if let Some(value) = constant_expr(expr, &self.constants) {
+            return matches!(value, Value::Int(_));
+        }
+        match ungroup(expr) {
+            Expr::Variable(Variable::Local(name)) => self.integer_locals.contains(name),
+            Expr::Unary(UnaryOp::Negate, value) => self.integer_expr(value),
+            Expr::Binary(left, BinaryOp::Add | BinaryOp::Subtract, right) => {
+                self.integer_expr(left) && self.integer_expr(right)
+            }
+            Expr::Member(value, name) => {
+                if self.array_expr(value)
+                    && matches!(name.to_ascii_lowercase().as_str(), "count" | "length")
+                {
+                    return true;
+                }
+                let shape = match ungroup(value) {
+                    Expr::Variable(Variable::Local(name)) if name == "_" || name == "psitem" => {
+                        self.current
+                    }
+                    Expr::Variable(Variable::Local(name)) => self.locals.get(name).copied(),
+                    _ => None,
+                };
+                matches!(
+                    (shape, name.to_ascii_lowercase().as_str()),
+                    (Some(Shape::MeasureRecord), "count")
+                        | (Some(Shape::FileRecord | Shape::ProfileRecord), "length")
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn integer_script(&self, script: &Script) -> bool {
+        matches!(script.statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
+            if redirections.is_empty() && matches!(stages.as_slice(), [Stage::Expression(value)] if self.integer_expr(value)))
+    }
     fn prove_regex(
         &mut self,
         left: &Value,
@@ -1558,8 +1798,16 @@ impl Validator<'_> {
     ) -> Result<(), Unsupported> {
         let left_value = constant_expr(left, &self.constants);
         let right_value = constant_expr(right, &self.constants);
-        let left_kind = comparison_kind(left, &self.constants, self.current);
-        let right_kind = comparison_kind(right, &self.constants, self.current);
+        let left_kind = if self.integer_expr(left) {
+            Some(Comparable::Int)
+        } else {
+            comparison_kind(left, &self.constants, self.current)
+        };
+        let right_kind = if self.integer_expr(right) {
+            Some(Comparable::Int)
+        } else {
+            comparison_kind(right, &self.constants, self.current)
+        };
         let unknown_left_string = left_value.is_none() && left_kind == Some(Comparable::Ascii);
         let unknown_right_string = right_value.is_none() && right_kind == Some(Comparable::Ascii);
         let string_values = |value: &Value| match value {
@@ -1644,6 +1892,8 @@ impl Validator<'_> {
         proven: Option<&Value>,
     ) -> Result<Shape, Unsupported> {
         let old_current = self.current;
+        let old_integers = self.integer_locals.clone();
+        let old_arrays = self.array_locals.clone();
         let old_row = self.current_object_row;
         let old_item = self.constants.remove("_");
         let old_alias = self.constants.remove("psitem");
@@ -1697,6 +1947,9 @@ impl Validator<'_> {
         }
         self.current = old_current;
         self.current_object_row = old_row;
+        self.integer_locals
+            .retain(|name| old_integers.contains(name));
+        self.array_locals.retain(|name| old_arrays.contains(name));
         result
     }
 
@@ -1855,20 +2108,84 @@ impl Validator<'_> {
                             pure_status_tail(statement, &self.locals, &self.constants)
                         })));
             let shape = match statement {
+                Statement::Function { .. } => return Err(Unsupported::new("unlowered function")),
+                Statement::Break | Statement::Continue => {
+                    if self
+                        .loop_boundary
+                        .is_none_or(|depth| self.expression_depth > depth)
+                    {
+                        return Err(Unsupported::new(
+                            "loop control in a value subexpression requires fallback",
+                        ));
+                    }
+                    Shape::Scalar
+                }
+                Statement::Loop {
+                    initial,
+                    condition,
+                    body,
+                    repeat,
+                    ..
+                } => {
+                    self.script(initial, display, false)?;
+                    let mut writes = BTreeSet::new();
+                    loop_writes(body, &mut writes, false)?;
+                    loop_writes(repeat, &mut writes, false)?;
+                    if expr_mutates_bindings(condition) {
+                        return Err(Unsupported::new(
+                            "loop conditions cannot mutate variable bindings",
+                        ));
+                    }
+                    let before = self.locals.clone();
+                    let before_integers = self.integer_locals.clone();
+                    let before_arrays = self.array_locals.clone();
+                    for name in &writes {
+                        self.constants.remove(name);
+                    }
+                    self.expr(condition)?;
+                    let boundary = self.loop_boundary;
+                    self.loop_boundary = Some(self.expression_depth);
+                    let shape = self.script(body, display, false)?;
+                    self.script(repeat, display, false)?;
+                    self.loop_boundary = boundary;
+                    for name in &writes {
+                        if self.locals.get(name).copied().unwrap_or(Shape::Scalar)
+                            != before.get(name).copied().unwrap_or(Shape::Scalar)
+                            || (before_integers.contains(name)
+                                && !self.integer_locals.contains(name))
+                            || (before_arrays.contains(name) && !self.array_locals.contains(name))
+                        {
+                            return Err(Unsupported::new(
+                                "loop assignments require stable primitive type invariants",
+                            ));
+                        }
+                        self.constants.remove(name);
+                    }
+                    self.integer_locals
+                        .retain(|name| before_integers.contains(name));
+                    self.array_locals
+                        .retain(|name| before_arrays.contains(name));
+                    self.expr(condition)?;
+                    shape
+                }
                 Statement::Pipeline(pipeline) => {
                     self.pipeline(pipeline, display, final_external)?
                 }
                 Statement::Assignment { target, value, op } => {
                     self.variable(target, true)?;
                     let shape = self.script(value, false, false)?;
+                    let integer = self.integer_script(value);
+                    let array = matches!(value.statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
+                        if redirections.is_empty() && matches!(stages.as_slice(), [Stage::Expression(value)] if self.array_expr(value)));
                     let mut constant = constant_assignment(value, &self.constants);
-                    if *op != AssignOp::Set {
+                    if !matches!(op, AssignOp::Set | AssignOp::Bind) {
                         let before = match target {
                             Variable::Local(name) => {
                                 self.constants.get(&name.to_ascii_lowercase()).cloned()
                             }
                             Variable::Env(_) => None,
                         };
+                        let exact_operands = before.is_some() && constant.is_some();
                         constant = before.zip(constant).and_then(|(left, right)| {
                             constant_arithmetic(
                                 left,
@@ -1880,12 +2197,26 @@ impl Validator<'_> {
                                 right,
                             )
                         });
-                        if constant.is_none() {
+                        if constant.is_none()
+                            && (exact_operands
+                                || !(matches!(target, Variable::Local(name) if self.integer_locals.contains(name))
+                                    && integer))
+                        {
                             return Err(Unsupported::new("compound arithmetic requires statically proven values without overflow"));
                         }
                     }
                     match target {
                         Variable::Local(name) => {
+                            if array && matches!(op, AssignOp::Set | AssignOp::Bind) {
+                                self.array_locals.insert(name.clone());
+                            } else {
+                                self.array_locals.remove(name);
+                            }
+                            if integer {
+                                self.integer_locals.insert(name.to_ascii_lowercase());
+                            } else {
+                                self.integer_locals.remove(&name.to_ascii_lowercase());
+                            }
                             self.locals.insert(name.to_ascii_lowercase(), shape);
                             if let Some(value) = constant {
                                 self.constants.insert(name.to_ascii_lowercase(), value);
@@ -1918,6 +2249,10 @@ impl Validator<'_> {
                     otherwise,
                 } => {
                     let before = clone_locals(&self.locals, &mut self.proof_copy_bytes)?;
+                    let before_integers = self.integer_locals.clone();
+                    let before_arrays = self.array_locals.clone();
+                    let mut integer_states = Vec::new();
+                    let mut array_states = Vec::new();
                     let before_constants =
                         clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
                     let mut states = Vec::new();
@@ -1927,6 +2262,8 @@ impl Validator<'_> {
                     let mut branch_display = Vec::new();
                     for (condition, body) in branches {
                         self.locals = clone_locals(&before, &mut self.proof_copy_bytes)?;
+                        self.integer_locals = before_integers.clone();
+                        self.array_locals = before_arrays.clone();
                         self.constants =
                             clone_constants(&before_constants, &mut self.proof_copy_bytes)?;
                         self.display_classes = before_display.clone();
@@ -1934,6 +2271,8 @@ impl Validator<'_> {
                         let branch_shape = self.script(body, display, false)?;
                         shape = Some(shape.map_or(branch_shape, |old| combine(old, branch_shape)));
                         states.push(clone_locals(&self.locals, &mut self.proof_copy_bytes)?);
+                        integer_states.push(self.integer_locals.clone());
+                        array_states.push(self.array_locals.clone());
                         constant_states.push(clone_constants(
                             &self.constants,
                             &mut self.proof_copy_bytes,
@@ -1945,10 +2284,14 @@ impl Validator<'_> {
                         }
                     }
                     self.locals = before;
+                    self.integer_locals = before_integers;
+                    self.array_locals = before_arrays;
                     self.constants = before_constants;
                     self.display_classes = before_display;
                     let other_shape = self.script(otherwise, display, false)?;
                     states.push(clone_locals(&self.locals, &mut self.proof_copy_bytes)?);
+                    integer_states.push(self.integer_locals.clone());
+                    array_states.push(self.array_locals.clone());
                     constant_states.push(clone_constants(
                         &self.constants,
                         &mut self.proof_copy_bytes,
@@ -1960,6 +2303,10 @@ impl Validator<'_> {
                     }
                     self.display_classes = branch_display;
                     self.merge_locals(&states);
+                    self.integer_locals
+                        .retain(|name| integer_states.iter().all(|state| state.contains(name)));
+                    self.array_locals
+                        .retain(|name| array_states.iter().all(|state| state.contains(name)));
                     self.constants.retain(|name, value| {
                         constant_states
                             .iter()
@@ -1990,7 +2337,63 @@ impl Validator<'_> {
                             "foreach requires a finite value collection",
                         ));
                     }
-                    if let Some(value) = constant_expr(iterable, &self.constants) {
+                    let boundary = self.loop_boundary;
+                    self.loop_boundary = Some(self.expression_depth);
+                    let result = if has_loop_control(body)
+                        || constant_expr(iterable, &self.constants).is_none()
+                    {
+                        let values = match constant_expr(iterable, &self.constants) {
+                            Some(value) => match value {
+                                Value::Array(values) => values,
+                                Value::Null | Value::NoOutput => Vec::new(),
+                                value => vec![value],
+                            },
+                            None if !matches!(shape, Shape::Unknown | Shape::Block) => Vec::new(),
+                            None => {
+                                return Err(Unsupported::new(
+                                    "foreach requires a closed collection domain",
+                                ))
+                            }
+                        };
+                        let mut writes = BTreeSet::new();
+                        loop_writes(body, &mut writes, false)?;
+                        writes.insert(variable.clone());
+                        let before = self.locals.clone();
+                        let before_integers = self.integer_locals.clone();
+                        let before_arrays = self.array_locals.clone();
+                        for name in &writes {
+                            self.constants.remove(name);
+                        }
+                        self.locals.insert(variable.clone(), shape);
+                        self.integer_locals.remove(variable);
+                        self.array_locals.remove(variable);
+                        if !values.is_empty()
+                            && values.iter().all(|value| matches!(value, Value::Int(_)))
+                        {
+                            self.integer_locals.insert(variable.clone());
+                        }
+                        let result = self.script(body, display, false)?;
+                        for name in &writes {
+                            if name != variable
+                                && (self.locals.get(name).copied().unwrap_or(Shape::Scalar)
+                                    != before.get(name).copied().unwrap_or(Shape::Scalar)
+                                    || (before_integers.contains(name)
+                                        && !self.integer_locals.contains(name))
+                                    || (before_arrays.contains(name)
+                                        && !self.array_locals.contains(name)))
+                            {
+                                return Err(Unsupported::new(
+                                    "foreach control requires stable variable domains",
+                                ));
+                            }
+                            self.constants.remove(name);
+                        }
+                        self.integer_locals
+                            .retain(|name| before_integers.contains(name));
+                        self.array_locals
+                            .retain(|name| before_arrays.contains(name));
+                        result
+                    } else if let Some(value) = constant_expr(iterable, &self.constants) {
                         let values = match value {
                             Value::Array(values) => values,
                             Value::Null | Value::NoOutput => Vec::new(),
@@ -2000,6 +2403,8 @@ impl Validator<'_> {
                             return Err(Unsupported::new("foreach collection limit exceeded"));
                         }
                         let before_locals = clone_locals(&self.locals, &mut self.proof_copy_bytes)?;
+                        let before_integers = self.integer_locals.clone();
+                        let before_arrays = self.array_locals.clone();
                         let before_constants =
                             clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
                         let mut result = None;
@@ -2007,9 +2412,19 @@ impl Validator<'_> {
                             self.locals.insert(variable.to_ascii_lowercase(), shape);
                             self.script(body, display, false)?;
                             self.locals = before_locals;
+                            self.integer_locals = before_integers;
+                            self.array_locals = before_arrays;
                             self.constants = before_constants;
                         } else {
                             for value in values {
+                                self.integer_locals.remove(variable);
+                                self.array_locals.remove(variable);
+                                if matches!(value, Value::Int(_)) {
+                                    self.integer_locals.insert(variable.clone());
+                                }
+                                if matches!(value, Value::Array(_)) {
+                                    self.array_locals.insert(variable.clone());
+                                }
                                 self.locals
                                     .insert(variable.to_ascii_lowercase(), value_shape(&value));
                                 self.constants.insert(variable.to_ascii_lowercase(), value);
@@ -2022,7 +2437,9 @@ impl Validator<'_> {
                         return Err(Unsupported::new(
                             "foreach currently requires a statically finite collection",
                         ));
-                    }
+                    };
+                    self.loop_boundary = boundary;
+                    result
                 }
                 Statement::Return(value) => {
                     if self.expression_depth > 0 {
@@ -2302,7 +2719,10 @@ impl Validator<'_> {
                         }
                         _ => return Err(Unsupported::new("unsupported adapted property")),
                     }
-                } else if record_property(base_shape, name) {
+                } else if record_property(base_shape, name)
+                    || (self.array_expr(value)
+                        && matches!(name.to_ascii_lowercase().as_str(), "count" | "length"))
+                {
                     Shape::Scalar
                 } else {
                     return Err(Unsupported::new(
@@ -2325,8 +2745,9 @@ impl Validator<'_> {
                     self.depth -= 1;
                     return Ok(Shape::Scalar);
                 }
-                if matches!(value.as_ref(), Expr::Array(values) if values.len() == 1)
-                    && matches!(index.as_ref(), Expr::Literal(Value::Int(0)))
+                if (matches!(value.as_ref(), Expr::Array(values) if values.len() == 1)
+                    && matches!(index.as_ref(), Expr::Literal(Value::Int(0))))
+                    || (self.array_expr(value) && self.integer_expr(index))
                 {
                     shape
                 } else {
@@ -2358,7 +2779,11 @@ impl Validator<'_> {
             }
             Expr::Unary(op, value) => {
                 self.expr(value)?;
-                if *op == UnaryOp::Negate && constant_expr(expr, &self.constants).is_none() {
+                if *op == UnaryOp::Negate
+                    && constant_expr(expr, &self.constants).is_none()
+                    && !(self.integer_expr(value)
+                        && constant_expr(value, &self.constants).is_none())
+                {
                     return Err(Unsupported::new(
                         "negation requires a static integer without overflow",
                     ));
@@ -2390,6 +2815,7 @@ impl Validator<'_> {
                         return Err(Unsupported::new("type operands cannot mutate bindings"));
                     }
                     let left = constant_expr(left, &self.constants)
+                        .or_else(|| self.integer_expr(left).then_some(Value::Int(0)))
                         .ok_or_else(|| Unsupported::new("type input must be statically proven"))?;
                     let right = constant_expr(right, &self.constants).ok_or_else(|| {
                         Unsupported::new("type name must be statically recognized")
@@ -2405,6 +2831,9 @@ impl Validator<'_> {
                 }
                 if matches!(op, BinaryOp::Add | BinaryOp::Subtract)
                     && constant_expr(expr, &self.constants).is_none()
+                    && (!(self.integer_expr(left) && self.integer_expr(right))
+                        || (constant_expr(left, &self.constants).is_some()
+                            && constant_expr(right, &self.constants).is_some()))
                 {
                     return Err(Unsupported::new(
                         "arithmetic requires statically proven values without overflow",
@@ -2436,9 +2865,13 @@ impl Validator<'_> {
             }
             Expr::Block(script) => {
                 let locals = clone_locals(&self.locals, &mut self.proof_copy_bytes)?;
+                let integers = self.integer_locals.clone();
+                let arrays = self.array_locals.clone();
                 let constants = clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
                 self.script(script, false, false)?;
                 self.locals = locals;
+                self.integer_locals = integers;
+                self.array_locals = arrays;
                 self.constants = constants;
                 Shape::Block
             }
@@ -2502,10 +2935,22 @@ impl Validator<'_> {
                     self.expr(expr)?
                 }
                 Stage::Block(script) => {
+                    if index != 0 {
+                        return Err(Unsupported::new(
+                            "literal blocks cannot consume pipeline input",
+                        ));
+                    }
                     let locals = clone_locals(&self.locals, &mut self.proof_copy_bytes)?;
+                    let integers = self.integer_locals.clone();
+                    let arrays = self.array_locals.clone();
                     let constants = clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
+                    let expression_depth = self.expression_depth;
+                    self.expression_depth = 0;
                     let shape = self.script(script, false, false)?;
+                    self.expression_depth = expression_depth;
                     self.locals = locals;
+                    self.integer_locals = integers;
+                    self.array_locals = arrays;
                     self.constants = child_scope_constants(constants, &self.constants);
                     check_proof_pool(&self.constants)?;
                     shape
@@ -3084,6 +3529,11 @@ impl Validator<'_> {
                     }
                 })
             {
+                if self.integer_expr(value) {
+                    return Err(Unsupported::new(
+                        "content integer serialization is not in the string-only profile",
+                    ));
+                }
                 if self.expr(value)? != Shape::Scalar {
                     return Err(Unsupported::new(
                         "record serialization to text is not implemented",
@@ -3965,6 +4415,144 @@ fn unsupported_alias(name: &str) -> bool {
     )
 }
 
+pub(crate) fn function_argument_has_effects(value: &Expr) -> bool {
+    if matches!(ungroup(value), Expr::Subexpression(Script { statements })
+        if matches!(statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
+            if redirections.is_empty() && matches!(stages.as_slice(), [Stage::Block(_)])))
+    {
+        return false;
+    }
+    expr_mutates_bindings(value) || expr_has_regex(value)
+}
+
+fn has_loop_control(script: &Script) -> bool {
+    script.statements.iter().any(|statement| match statement {
+        Statement::Break | Statement::Continue | Statement::Return(_) | Statement::Exit(_) => true,
+        Statement::If {
+            branches,
+            otherwise,
+        } => branches.iter().any(|(_, body)| has_loop_control(body)) || has_loop_control(otherwise),
+        Statement::Foreach { body, .. } | Statement::Loop { body, .. } => has_loop_control(body),
+        _ => false,
+    })
+}
+
+fn loop_writes(
+    script: &Script,
+    writes: &mut BTreeSet<String>,
+    child: bool,
+) -> Result<(), Unsupported> {
+    fn expr(value: &Expr, writes: &mut BTreeSet<String>, child: bool) -> Result<(), Unsupported> {
+        match value {
+            Expr::Array(values) => {
+                for value in values {
+                    expr(value, writes, child)?;
+                }
+            }
+            Expr::Hashtable(values) => {
+                for (_, value) in values {
+                    expr(value, writes, child)?;
+                }
+            }
+            Expr::Member(value, _) | Expr::Unary(_, value) => expr(value, writes, child)?,
+            Expr::Index(left, right) | Expr::Binary(left, _, right) => {
+                expr(left, writes, child)?;
+                expr(right, writes, child)?;
+            }
+            Expr::Interpolated(parts) => {
+                for part in parts {
+                    if let StringPart::Expression(value) = part {
+                        expr(value, writes, child)?;
+                    }
+                }
+            }
+            Expr::Block(script) | Expr::Subexpression(script) | Expr::Collect(script) => {
+                loop_writes(script, writes, child)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn pipeline(
+        value: &Pipeline,
+        writes: &mut BTreeSet<String>,
+        child: bool,
+    ) -> Result<(), Unsupported> {
+        for stage in &value.stages {
+            match stage {
+                Stage::Expression(value) => expr(value, writes, child)?,
+                Stage::Block(script) => loop_writes(script, writes, true)?,
+                Stage::Command(command) => {
+                    for argument in &command.arguments {
+                        if let Argument::Positional(value) | Argument::Named(_, Some(value)) =
+                            argument
+                        {
+                            expr(value, writes, child)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    for statement in &script.statements {
+        match statement {
+            Statement::Assignment { target, value, .. } => {
+                match target {
+                    Variable::Env(_) => {
+                        return Err(Unsupported::new(
+                            "loop environment mutation requires invariant environment proofs",
+                        ))
+                    }
+                    Variable::Local(name) if !child => {
+                        writes.insert(name.clone());
+                    }
+                    _ => {}
+                }
+                loop_writes(value, writes, child)?;
+            }
+            Statement::Pipeline(value) => pipeline(value, writes, child)?,
+            Statement::If {
+                branches,
+                otherwise,
+            } => {
+                for (condition, body) in branches {
+                    expr(condition, writes, child)?;
+                    loop_writes(body, writes, child)?;
+                }
+                loop_writes(otherwise, writes, child)?;
+            }
+            Statement::Foreach {
+                variable,
+                iterable,
+                body,
+            } => {
+                if !child {
+                    writes.insert(variable.clone());
+                }
+                expr(iterable, writes, child)?;
+                loop_writes(body, writes, child)?;
+            }
+            Statement::Loop {
+                initial,
+                condition,
+                body,
+                repeat,
+                ..
+            } => {
+                loop_writes(initial, writes, child)?;
+                expr(condition, writes, child)?;
+                loop_writes(body, writes, child)?;
+                loop_writes(repeat, writes, child)?;
+            }
+            Statement::Return(Some(value)) => pipeline(value, writes, child)?,
+            Statement::Exit(Some(value)) => expr(value, writes, child)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn script_mutates_bindings(script: &Script) -> bool {
     fn expr(value: &Expr) -> bool {
         expr_mutates_bindings(value)
@@ -3972,7 +4560,7 @@ fn script_mutates_bindings(script: &Script) -> bool {
     fn pipeline(pipeline: &Pipeline) -> bool {
         pipeline.stages.iter().any(|stage| match stage {
             Stage::Expression(value) => expr(value),
-            Stage::Block(script) => script_mutates_bindings(script),
+            Stage::Block(script) => loop_writes(script, &mut BTreeSet::new(), true).is_err(),
             Stage::Command(command) => command.arguments.iter().any(|arg| match arg {
                 Argument::Positional(value) | Argument::Named(_, Some(value)) => expr(value),
                 _ => false,
@@ -3983,7 +4571,11 @@ fn script_mutates_bindings(script: &Script) -> bool {
             .any(|redirect| matches!(&redirect.target, RedirectTarget::File(value) if expr(value)))
     }
     script.statements.iter().any(|statement| match statement {
-        Statement::Assignment { .. } | Statement::Foreach { .. } => true,
+        Statement::Assignment { .. }
+        | Statement::Foreach { .. }
+        | Statement::Loop { .. }
+        | Statement::Function { .. } => true,
+        Statement::Break | Statement::Continue => false,
         Statement::Pipeline(value) => pipeline(value),
         Statement::Return(value) => value.as_ref().is_some_and(|value| pipeline(value)),
         Statement::Exit(value) => value.as_ref().is_some_and(expr),
@@ -4020,6 +4612,22 @@ fn expr_mutates_bindings(value: &Expr) -> bool {
 fn expr_has_regex(value: &Expr) -> bool {
     fn script(value: &Script) -> bool {
         value.statements.iter().any(|statement| match statement {
+            Statement::Function {
+                parameters, body, ..
+            } => {
+                parameters
+                    .iter()
+                    .any(|(_, value)| value.as_ref().is_some_and(expr_has_regex))
+                    || script(body)
+            }
+            Statement::Loop {
+                initial,
+                condition,
+                body,
+                repeat,
+                ..
+            } => script(initial) || expr_has_regex(condition) || script(body) || script(repeat),
+            Statement::Break | Statement::Continue => false,
             Statement::Pipeline(value) => pipeline(value),
             Statement::Assignment { value, .. } => script(value),
             Statement::If {
@@ -5344,7 +5952,7 @@ mod tests {
             "foo --%",
             "1..3",
             "1 -replace 'x'",
-            "$x++",
+            "$x++ + 1",
             "a\"b\"",
             "foreach ($x 1) {}",
             "@{a=1;a=2}",

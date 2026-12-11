@@ -5,6 +5,7 @@ pub(crate) mod eval;
 pub(crate) mod formatter;
 pub(crate) mod frontend;
 pub(crate) mod intrinsics;
+mod language;
 pub mod model;
 pub(crate) mod operators;
 pub mod process;

@@ -209,6 +209,8 @@ enum Flow {
     #[default]
     Next,
     Return,
+    Break,
+    Continue,
     Stop(NativeErrorRecord),
     Exit(i32),
 }
@@ -549,6 +551,55 @@ impl Evaluator<'_> {
         for statement in &script.statements {
             self.step()?;
             let mut run = match statement {
+                Statement::Function { .. } => {
+                    return Err(EngineError::new("unlowered function definition"))
+                }
+                Statement::Break => Run {
+                    flow: Flow::Break,
+                    ..Run::default()
+                },
+                Statement::Continue => Run {
+                    flow: Flow::Continue,
+                    ..Run::default()
+                },
+                Statement::Loop {
+                    initial,
+                    condition,
+                    body,
+                    repeat,
+                    at_least_once,
+                    until,
+                } => {
+                    let mut run = self.script(initial, capture)?;
+                    let mut first = true;
+                    while matches!(run.flow, Flow::Next) {
+                        self.step()?;
+                        if !(first && *at_least_once)
+                            && truth(&self.expression(condition)?) == *until
+                        {
+                            break;
+                        }
+                        first = false;
+                        let mut iteration = self.script(body, capture)?;
+                        run.values.append(&mut iteration.values);
+                        run.errors.append(&mut iteration.errors);
+                        match iteration.flow {
+                            Flow::Break => break,
+                            Flow::Next | Flow::Continue => {}
+                            flow => {
+                                run.flow = flow;
+                                break;
+                            }
+                        }
+                        let mut increment = self.script(repeat, capture)?;
+                        run.values.append(&mut increment.values);
+                        run.errors.append(&mut increment.errors);
+                        if !matches!(increment.flow, Flow::Next) {
+                            run.flow = increment.flow;
+                        }
+                    }
+                    run
+                }
                 Statement::Pipeline(pipeline) => self.pipeline(pipeline, capture)?,
                 Statement::Assignment { target, op, value } => {
                     // A direct expression assignment preserves a singleton/empty
@@ -559,7 +610,9 @@ impl Evaluator<'_> {
                                 (pipeline.stages.as_slice(), pipeline.redirections.is_empty())
                             {
                                 let value = self.expression(expression)?;
-                                self.success = true;
+                                if *op != AssignOp::Bind {
+                                    self.success = true;
+                                }
                                 Run {
                                     values: vec![value],
                                     ..Run::default()
@@ -573,7 +626,7 @@ impl Evaluator<'_> {
                     if matches!(run.flow, Flow::Next | Flow::Return) {
                         let rhs = collapse(std::mem::take(&mut run.values));
                         let value = match op {
-                            AssignOp::Set => rhs,
+                            AssignOp::Set | AssignOp::Bind => rhs,
                             AssignOp::Add => {
                                 let left = self.variable(target)?;
                                 self.arithmetic(left, BinaryOp::Add, rhs)?
@@ -619,9 +672,13 @@ impl Evaluator<'_> {
                         let mut iteration = self.script(body, capture)?;
                         run.values.append(&mut iteration.values);
                         run.errors.append(&mut iteration.errors);
-                        if !matches!(iteration.flow, Flow::Next) {
-                            run.flow = iteration.flow;
-                            break;
+                        match iteration.flow {
+                            Flow::Break => break,
+                            Flow::Next | Flow::Continue => {}
+                            flow => {
+                                run.flow = flow;
+                                break;
+                            }
                         }
                     }
                     run
@@ -3008,7 +3065,7 @@ fn pipeline_size(pipeline: &Pipeline, depth: usize) -> Result<(usize, usize), En
     Ok(total)
 }
 
-fn script_size(script: &Script, depth: usize) -> Result<(usize, usize), EngineError> {
+pub(crate) fn script_size(script: &Script, depth: usize) -> Result<(usize, usize), EngineError> {
     if depth == 0 {
         return Err(EngineError::new("value depth limit exceeded"));
     }
@@ -3016,6 +3073,33 @@ fn script_size(script: &Script, depth: usize) -> Result<(usize, usize), EngineEr
     for statement in &script.statements {
         add_size(&mut total, (1, std::mem::size_of::<Statement>()))?;
         match statement {
+            Statement::Function {
+                name,
+                parameters,
+                body,
+            } => {
+                add_size(&mut total, (0, name.len()))?;
+                for (name, value) in parameters {
+                    add_size(&mut total, (0, name.len()))?;
+                    if let Some(value) = value {
+                        add_size(&mut total, expression_size(value, depth - 1)?)?;
+                    }
+                }
+                add_size(&mut total, script_size(body, depth - 1)?)?;
+            }
+            Statement::Loop {
+                initial,
+                condition,
+                body,
+                repeat,
+                ..
+            } => {
+                add_size(&mut total, script_size(initial, depth - 1)?)?;
+                add_size(&mut total, expression_size(condition, depth - 1)?)?;
+                add_size(&mut total, script_size(body, depth - 1)?)?;
+                add_size(&mut total, script_size(repeat, depth - 1)?)?;
+            }
+            Statement::Break | Statement::Continue => {}
             Statement::Pipeline(pipeline) => {
                 add_size(&mut total, pipeline_size(pipeline, depth - 1)?)?
             }
