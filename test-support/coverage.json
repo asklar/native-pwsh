@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 270, "native": 216, "fallback": 54 },
+  "counts": { "total": 275, "native": 220, "fallback": 55 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -203,6 +203,7 @@
     ]
   },
   "features": [
+    { "feature": "integration:parity", "nativeCases": ["integration-json-types", "integration-json-regex-captures", "integration-json-where-regex", "integration-json-regex-roundtrip"], "fallbackCases": ["integration-selected-type-fallback"] },
     { "feature": "invocation:pwsh-options", "nativeCases": ["cli-command-full", "cli-command-short", "cli-command-case", "cli-command-tail", "cli-command-option-tail", "cli-command-repeated-switches", "cli-command-exit"], "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"] },
     { "feature": "Add-Content", "nativeCases": ["add-content"], "fallbackCases": [] },
     { "feature": "ConvertFrom-Json", "nativeCases": ["json-from-array", "json-from-null", "json-object-ordered-display", "json-object-array-display", "json-object-array-different-fields", "json-object-mixed-array", "json-object-display-across-statements", "json-object-property", "json-object-expand", "json-from-depth", "json-from-noenumerate", "json-from-single-enumerate", "json-from-single-noenumerate", "json-from-empty-enumerate", "json-from-empty-noenumerate", "json-from-null-pipeline", "json-from-integer-bounds", "json-from-variable-source", "json-from-noenumerate-false", "json-from-noenumerate-count", "json-from-default-enumeration-count", "json-object-numeric-expand", "json-object-callback", "json-object-projection", "json-object-filter", "json-from-empty-pipeline"], "fallbackCases": ["json-fallback-duplicate-key", "json-fallback-case-key", "json-fallback-empty-key", "json-fallback-unicode-key", "json-fallback-float", "json-fallback-bigint", "json-fallback-date", "json-fallback-microsoft-date", "json-fallback-as-hashtable", "json-fallback-depth-parse", "json-fallback-malformed", "json-fallback-nested-display", "json-fallback-nested-write-output", "json-fallback-depth-zero"] },
@@ -283,6 +284,12 @@
     { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] }
   ],
   "unsupportedGaps": [
+    {
+      "feature": "unproven adapted object type identity",
+      "reason": "Plain JSON objects retain verified PSCustomObject identity through Json display metadata; ObjectKind::Selected alone cannot establish CLR identity. Type tests on other unproven adapted objects still delegate before effects.",
+      "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
+      "fallbackCases": ["integration-selected-type-fallback"]
+    },
     {
       "feature": "host invocation modes outside the native command contract",
       "reason": "File, encoded-command, stdin-source and alternate output-format modes delegate the original argv. Unsupported source inside a compatible command delegates before effects; the effectful prefix runs exactly once. Native support requires explicit -NoProfile. Tests do not execute user profiles.",

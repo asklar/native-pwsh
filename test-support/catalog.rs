@@ -80,6 +80,11 @@ macro_rules! cli {
 
 pub fn cases() -> &'static [Case] {
     &[
+        native!("integration-json-types", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o -is [pscustomobject]; $o -is [hashtable]; $o -isnot [pscustomobject]; $null -is [pscustomobject]"),
+        native!("integration-json-regex-captures", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o.Name -cmatch '^(?<Service>a)(pi)$'; $Matches['Service']; $Matches[1]"),
+        native!("integration-json-where-regex", "integration:parity", "ConvertFrom-Json -InputObject '[{\"Name\":\"api\"},{\"Name\":\"web\"}]' | Where-Object Name -Match '^a' | Select-Object -ExpandProperty Name"),
+        native!("integration-json-regex-roundtrip", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; if ($o.Name -match '^a') { ConvertTo-Json -InputObject $o -Compress }"),
+        fallback!("integration-selected-type-fallback", "integration:parity", "'once' >> 'trace.txt'; Get-Item 'alpha.txt' | Select-Object Name | ForEach-Object { $_ -is [pscustomobject] }"),
         cli!("cli-command-full", "Write-Output 'ready'", Native,
             ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ready'"]),
         cli!("cli-command-short", "Write-Output 'ready'", Native,

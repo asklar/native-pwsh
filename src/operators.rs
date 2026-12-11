@@ -242,7 +242,16 @@ pub(crate) fn type_test(
     if matches!(left, Value::NoOutput)
         || (matches!(kind, 5 | 6)
             && matches!(left, Value::Int(value) if i32::try_from(*value).is_ok()))
-        || (kind == 7 && matches!(left, Value::Object(_) | Value::ErrorRecord(_)))
+        || (kind == 7
+            && matches!(left, Value::Object(_) | Value::ErrorRecord(_))
+            && !matches!(
+                left,
+                Value::Object(NativeObject {
+                    kind: ObjectKind::Selected,
+                    display: Some(ObjectDisplay::Json { .. }),
+                    ..
+                })
+            ))
     {
         return Err(EngineError::new(
             "type provenance is outside the closed native model",
@@ -263,7 +272,15 @@ pub(crate) fn type_test(
                     })
             ),
             5 => matches!(left, Value::Int(_)),
-            6 | 7 => false,
+            6 => false,
+            7 => matches!(
+                left,
+                Value::Object(NativeObject {
+                    kind: ObjectKind::Selected,
+                    display: Some(ObjectDisplay::Json { .. }),
+                    ..
+                })
+            ),
             8 => matches!(left, Value::Block(_)),
             _ => unreachable!(),
         };
