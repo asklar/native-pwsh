@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 595, "native": 524, "fallback": 71 },
+  "counts": { "total": 597, "native": 525, "fallback": 72 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -210,7 +210,7 @@
   },
   "features": [
     { "feature": "search:v1", "nativeCases": ["search-runtime-unicode-regex", "search-direct-unicode-file", "search-simple-cjk", "search-sensitive-unicode", "search-capture-state", "search-cjk-quantifier", "search-utf16-file", "search-after-location", "search-unicode-prefix-spans"], "fallbackCases": ["search-unicode-culture-boundary", "search-unicode-dot-boundary", "search-simple-culture-boundary", "search-missing-path-binding"] },
-    { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision", "stats-count-integer-type", "stats-zero-type-provenance", "stats-runtime-count-provenance", "stats-count-adapter-types", "stats-match-line-type", "stats-integer-promotion", "stats-integer-negative-boundary", "stats-capture-integer-key-type"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
+    { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision", "stats-count-integer-type", "stats-zero-type-provenance", "stats-runtime-count-provenance", "stats-count-adapter-types", "stats-match-line-type", "stats-integer-promotion", "stats-integer-negative-boundary", "stats-capture-integer-key-type", "stats-unsigned-line-arithmetic"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known", "stats-unknown-clr-boundary"] },
     {
       "feature": "language:v1",
       "nativeCases": ["language-function-parameters", "language-function-default-scope", "language-function-dynamic-scope", "language-function-return-stream", "language-function-return-cardinality", "language-function-composition", "language-function-nested-argument", "language-function-filesystem", "language-for-continue", "language-while-composition", "language-do-while", "language-do-until", "language-loop-zero-and-once", "language-nested-loop-boundaries", "language-foreach-local-control", "language-function-loop-return", "language-loop-output-capture", "language-loop-effects-order", "language-integer-branch-proof", "language-function-unused", "language-function-status-binding", "language-function-callback", "language-function-exit-boundary", "language-foreach-runtime-content", "language-foreach-runtime-files", "language-runtime-array-index", "language-empty-loop-capture"],
@@ -376,7 +376,7 @@
       "feature": "closed-model type provenance",
       "reason": "Explicit Int32/Int64/UInt64 variants preserve equal-valued literal/count, JSON/file-length and MatchInfo line-number provenance through arithmetic, projections and serialization. DateTime now has a closed representation. Historical int-provenance and DateTime sources require native execution; a separate Version predicate proves other CLR identities still delegate before effects.",
       "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
-      "fallbackCases": ["fallback-type-unimplemented-clr"]
+      "fallbackCases": ["fallback-type-unimplemented-clr", "stats-unknown-clr-boundary"]
     },
     {
       "feature": "membership domains and coercions",

@@ -977,6 +977,12 @@ impl Evaluator<'_> {
                 let value = self.expression(expression)?;
                 match operator {
                     UnaryOp::Not => Ok(Value::Bool(!truth(&value))),
+                    UnaryOp::Negate if matches!(value, Value::UInt64(_)) => {
+                        let Value::UInt64(number) = value else {
+                            unreachable!()
+                        };
+                        Ok(Value::Float(-(number as f64)))
+                    }
                     UnaryOp::Negate if matches!(value, Value::Int32(_)) => {
                         let Value::Int32(number) = value else {
                             unreachable!()
@@ -2780,6 +2786,38 @@ pub(crate) fn arithmetic(
     right: Value,
 ) -> Result<Value, EngineError> {
     match (left, right) {
+        (Value::UInt64(left), Value::UInt64(right)) => {
+            let value = if operator == BinaryOp::Add {
+                left.checked_add(right)
+            } else {
+                left.checked_sub(right)
+            };
+            Ok(value.map(Value::UInt64).unwrap_or_else(|| {
+                Value::Float(if operator == BinaryOp::Add {
+                    left as f64 + right as f64
+                } else {
+                    left as f64 - right as f64
+                })
+            }))
+        }
+        (Value::UInt64(left), right @ (Value::Int32(_) | Value::Int(_))) => {
+            let right = right.as_integer().unwrap();
+            if right < 0 {
+                return Err(EngineError::new(
+                    "negative signed/unsigned arithmetic requires the unsupported Decimal domain",
+                ));
+            }
+            arithmetic(Value::UInt64(left), operator, Value::UInt64(right as u64))
+        }
+        (left @ (Value::Int32(_) | Value::Int(_)), Value::UInt64(right)) => {
+            let left = left.as_integer().unwrap();
+            if left < 0 {
+                return Err(EngineError::new(
+                    "negative signed/unsigned arithmetic requires the unsupported Decimal domain",
+                ));
+            }
+            arithmetic(Value::UInt64(left as u64), operator, Value::UInt64(right))
+        }
         (Value::Int32(left), Value::Int32(right)) => {
             let value = if operator == BinaryOp::Add {
                 left.checked_add(right)

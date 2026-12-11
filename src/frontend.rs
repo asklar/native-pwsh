@@ -2880,17 +2880,23 @@ impl Validator<'_> {
                 }
             }
             Expr::Unary(op, value) => {
-                self.expr(value)?;
+                let value_shape = self.expr(value)?;
                 if *op == UnaryOp::Negate
                     && constant_expr(expr, &self.constants).is_none()
                     && !(self.integer_expr(value)
                         && constant_expr(value, &self.constants).is_none())
+                    && !(matches!(value_shape, Shape::Integer | Shape::Float)
+                        && constant_expr(value, &self.constants).is_none())
                 {
                     return Err(Unsupported::new(
-                        "negation requires a static integer without overflow",
+                        "negation requires a proven value or closed numeric input",
                     ));
                 }
-                Shape::Scalar
+                if *op == UnaryOp::Negate && matches!(value_shape, Shape::Integer | Shape::Float) {
+                    value_shape
+                } else {
+                    Shape::Scalar
+                }
             }
             Expr::Binary(left, op, right) => {
                 let left_shape = self.expr(left)?;
@@ -2938,17 +2944,30 @@ impl Validator<'_> {
                 } else if is_wildcard(*op) {
                     self.prove_wildcard(left, *op, right, left_shape)?;
                 }
+                let runtime_numeric = (constant_expr(left, &self.constants).is_none()
+                    || constant_expr(right, &self.constants).is_none())
+                    && (self.integer_expr(left)
+                        || matches!(left_shape, Shape::Integer | Shape::Float))
+                    && (self.integer_expr(right)
+                        || matches!(right_shape, Shape::Integer | Shape::Float));
                 if matches!(op, BinaryOp::Add | BinaryOp::Subtract)
                     && constant_expr(expr, &self.constants).is_none()
                     && (!(self.integer_expr(left) && self.integer_expr(right))
                         || (constant_expr(left, &self.constants).is_some()
                             && constant_expr(right, &self.constants).is_some()))
+                    && !runtime_numeric
                 {
                     return Err(Unsupported::new(
                         "arithmetic requires statically proven values without overflow",
                     ));
                 }
-                if matches!(op, BinaryOp::Add) {
+                if matches!(op, BinaryOp::Add | BinaryOp::Subtract) && runtime_numeric {
+                    if left_shape == Shape::Float || right_shape == Shape::Float {
+                        Shape::Float
+                    } else {
+                        Shape::Integer
+                    }
+                } else if matches!(op, BinaryOp::Add) {
                     combine(left_shape, right_shape)
                 } else {
                     Shape::Scalar
@@ -5541,6 +5560,7 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             .collect::<Option<BTreeMap<_, _>>>()
             .map(Value::Record),
         Expr::Unary(UnaryOp::Negate, value) => match constant_expr(value, constants)? {
+            Value::UInt64(value) => Some(Value::Float(-(value as f64))),
             Value::Int32(value) => Some(
                 value
                     .checked_neg()
@@ -5683,8 +5703,8 @@ fn constant_arithmetic(left: Value, op: BinaryOp, right: Value) -> Option<Value>
     proof_value_cost(&right, MAX_PROOF_VALUE.checked_sub(left_cost)?, 0)?;
     match (left, right) {
         (
-            left @ (Value::Int32(_) | Value::Int(_) | Value::Float(_)),
-            right @ (Value::Int32(_) | Value::Int(_) | Value::Float(_)),
+            left @ (Value::Int32(_) | Value::Int(_) | Value::UInt64(_) | Value::Float(_)),
+            right @ (Value::Int32(_) | Value::Int(_) | Value::UInt64(_) | Value::Float(_)),
         ) => crate::eval::arithmetic(left, op, right).ok(),
         (Value::String(mut left), right) if op == BinaryOp::Add => {
             let right = right.text().ok()?;

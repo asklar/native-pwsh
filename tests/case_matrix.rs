@@ -85,7 +85,11 @@ fn statistics_cases_match_pinned_oracle() {
     let mut sandbox = Sandbox::new().unwrap();
     let mut failures = Vec::new();
     for case in cases().iter().filter(|case| {
-        case.feature == "statistics:v1" || case.id == "v1-measure-fractional-fallback"
+        case.feature == "statistics:v1"
+            || matches!(
+                case.id,
+                "v1-measure-fractional-fallback" | "fallback-type-unknown-clr"
+            )
     }) {
         let actual = sandbox.run(executable, case, Backend::Native).unwrap();
         let expected = sandbox

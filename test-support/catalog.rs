@@ -113,6 +113,8 @@ pub fn cases() -> &'static [Case] {
         native!("source-lines-directory-later", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt','subdir' | Select-Object -First 1"),
         native!("source-lines-zero-missing", "streams:source-v1", "Get-Content -LiteralPath 'missing.txt' -TotalCount 0; $?"),
         fallback!("source-lines-effectful-first", "streams:source-v1", "'once' >> 'trace.txt'; Get-Content -LiteralPath 'data\\lines.txt' | ForEach-Object { $_; 'unreachable' >> 'trace.txt' } | Select-Object -First 1"),
+        native!("stats-unsigned-line-arithmetic", "statistics:v1", "$m='a' | Select-String 'a'; $n=$m.LineNumber + 1; $n; $n -is [ulong]; $z=$m.LineNumber - 1; $z; $z -is [ulong]; $d=$m.LineNumber - 2; $d; $d -is [double]; $negative=-$m.LineNumber; $negative -is [double]"),
+        fallback!("stats-unknown-clr-boundary", "statistics:v1", "'once' >> 'trace.txt'; 1 -is [decimal]"),
         native!("search-runtime-unicode-regex", "search:v1", "Set-Content 'search.txt' @('雪 alpha','雪 ALPHA','雪 beta'); Get-Content 'search.txt' | Select-String 'alpha|beta' -Raw"),
         native!("search-direct-unicode-file", "search:v1", "Set-Content 'search.txt' @('雪 alpha','雪 ALPHA','雪 beta'); Select-String '^雪' 'search.txt' -Raw"),
         native!("search-simple-cjk", "search:v1", "Set-Content 'search.txt' @('雪 alpha','雪 beta'); Select-String '雪' 'search.txt' -SimpleMatch -Raw"),
