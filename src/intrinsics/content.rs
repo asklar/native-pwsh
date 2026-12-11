@@ -3,9 +3,9 @@
 
 use crate::model::*;
 use crate::sinks::{bounded_extend, NEWLINE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub fn spec(name: &str) -> Option<CommandSpec> {
@@ -226,7 +226,10 @@ fn detected_encoding(bytes: &[u8], default: Encoding) -> Result<(Encoding, usize
 
 fn decode(bytes: &[u8], default: Encoding, limit: usize) -> Result<String, EngineError> {
     let (encoding, skip) = detected_encoding(bytes, default)?;
-    let bytes = &bytes[skip..];
+    decode_payload(&bytes[skip..], encoding, limit)
+}
+
+fn decode_payload(bytes: &[u8], encoding: Encoding, limit: usize) -> Result<String, EngineError> {
     let text = match encoding {
         Encoding::Utf8 => String::from_utf8(bytes.to_vec()).map_err(|_| {
             EngineError::new("Invalid UTF-8 content; lossy decoding is unsupported")
@@ -493,6 +496,9 @@ fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, Eng
     if raw && arg(args, "totalcount").is_some() {
         return Err(EngineError::new("Raw and TotalCount cannot be combined"));
     }
+    if count == 0 {
+        return Ok(CommandOutput::default());
+    }
     let mut output = CommandOutput::default();
     let mut used = 0;
     for path in paths {
@@ -517,6 +523,252 @@ fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, Eng
         }
     }
     Ok(output)
+}
+
+/// PowerShell binds all content readers before delivering the first object.
+/// Open them without reading; only the active reader gets a decoder buffer.
+pub(crate) struct LineSource {
+    files: std::vec::IntoIter<(PathBuf, File)>,
+    errors: VecDeque<String>,
+    active: Option<(PathBuf, LineReader)>,
+    encoding: Encoding,
+    count: usize,
+    remaining: usize,
+    error_bytes: usize,
+}
+
+impl LineSource {
+    pub(crate) fn new(args: &BoundArgs, context: &Context) -> Result<Self, EngineError> {
+        if flag(args, "raw") {
+            return Err(EngineError::new("Raw content is not a line stream"));
+        }
+        let encoding = encoding(args)?;
+        let count = match arg(args, "totalcount") {
+            None => usize::MAX,
+            Some(Value::Int(value)) if *value >= 0 => {
+                usize::try_from(*value).map_err(|_| EngineError::new("TotalCount is too large"))?
+            }
+            _ => return Err(EngineError::new("TotalCount must be a nonnegative integer")),
+        };
+        let paths = paths(args, 0, "path", context)?;
+        if paths.len() > context.limits.max_values {
+            return Err(EngineError::new("Content reader count limit exceeded"));
+        }
+        let literal = arg(args, "literalpath").is_some();
+        let value = arg(args, "literalpath")
+            .or_else(|| arg(args, "path"))
+            .or_else(|| args.positional.first())
+            .ok_or_else(|| EngineError::new("Missing filesystem path"))?;
+        let mut originals = Vec::new();
+        strings(value, &mut originals)?;
+        let mut files = Vec::new();
+        let mut errors = VecDeque::new();
+        let mut error_bytes = 0usize;
+        for (path, original) in paths.into_iter().zip(originals) {
+            // Unlike Select -First 0, Get-Content -TotalCount 0 does no IO.
+            if count == 0 {
+                break;
+            }
+            context.check_cancelled()?;
+            let opened = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    Err(format!(
+                        "Unable to get content because it is a directory: '{}'. Please use 'Get-ChildItem' instead.",
+                        path.display()
+                    ))
+                }
+                Ok(_) => File::open(&path).map_err(|error| {
+                    Self::source_open_message(&path, &original, literal, error)
+                }),
+                Err(error) => Err(Self::source_open_message(&path, &original, literal, error)),
+            };
+            match opened {
+                Ok(file) => files.push((path, file)),
+                Err(message) => {
+                    error_bytes = error_bytes
+                        .checked_add(message.len())
+                        .filter(|bytes| *bytes <= context.limits.max_output_bytes)
+                        .ok_or_else(|| EngineError::new("Output byte limit exceeded"))?;
+                    if errors.len() >= context.limits.max_values {
+                        return Err(EngineError::new("Output value limit exceeded"));
+                    }
+                    errors.push_back(message);
+                }
+            }
+        }
+        Ok(Self {
+            files: files.into_iter(),
+            errors,
+            active: None,
+            encoding,
+            count,
+            remaining: 0,
+            error_bytes,
+        })
+    }
+
+    pub(crate) fn next(&mut self, context: &Context) -> Result<Option<CommandOutput>, EngineError> {
+        loop {
+            context.check_cancelled()?;
+            if let Some(message) = self.errors.pop_front() {
+                return Ok(Some(CommandOutput {
+                    errors: vec![message],
+                    ..CommandOutput::default()
+                }));
+            }
+            if self.active.is_none() {
+                let Some((path, file)) = self.files.next() else {
+                    return Ok(None);
+                };
+                match LineReader::new(file, self.encoding) {
+                    Ok(reader) => {
+                        self.active = Some((path, reader));
+                        self.remaining = self.count;
+                    }
+                    Err(error) => return self.read_error(&path, error, context).map(Some),
+                }
+            }
+            if self.remaining == 0 {
+                self.active = None;
+                continue;
+            }
+            let (path, reader) = self.active.as_mut().unwrap();
+            match reader.next_line(context) {
+                Ok(Some(line)) => {
+                    self.remaining -= 1;
+                    return Ok(Some(CommandOutput {
+                        values: vec![Value::String(line)],
+                        ..CommandOutput::default()
+                    }));
+                }
+                Ok(None) => self.active = None,
+                Err(error) => {
+                    let path = path.clone();
+                    self.active = None;
+                    return self.read_error(&path, error, context).map(Some);
+                }
+            }
+        }
+    }
+
+    fn source_open_message(
+        path: &Path,
+        original: &str,
+        literal: bool,
+        error: std::io::Error,
+    ) -> String {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ) {
+            let display = if literal {
+                original.to_owned()
+            } else {
+                path.display().to_string()
+            };
+            format!("Cannot find path '{display}' because it does not exist.")
+        } else {
+            format!("'{}': {error}", path.display())
+        }
+    }
+
+    fn read_error(
+        &mut self,
+        path: &Path,
+        error: ReadError,
+        context: &Context,
+    ) -> Result<CommandOutput, EngineError> {
+        match error {
+            ReadError::Engine(error) => Err(error),
+            ReadError::File(error) => {
+                let mut output = CommandOutput::default();
+                file_error(path, error, &mut output, &mut self.error_bytes, context)?;
+                Ok(output)
+            }
+        }
+    }
+}
+
+struct LineReader {
+    input: BufReader<File>,
+    encoding: Encoding,
+    skip_lf: bool,
+}
+
+impl LineReader {
+    fn new(file: File, default: Encoding) -> Result<Self, ReadError> {
+        let mut input = BufReader::new(file);
+        let (encoding, skip) =
+            detected_encoding(input.fill_buf().map_err(ReadError::File)?, default)
+                .map_err(ReadError::Engine)?;
+        input.consume(skip);
+        Ok(Self {
+            input,
+            encoding,
+            skip_lf: false,
+        })
+    }
+
+    fn unit(&mut self) -> Result<Option<u16>, ReadError> {
+        fn byte(input: &mut BufReader<File>) -> Result<Option<u8>, ReadError> {
+            let value = input.fill_buf().map_err(ReadError::File)?.first().copied();
+            if value.is_some() {
+                input.consume(1);
+            }
+            Ok(value)
+        }
+        let Some(first) = byte(&mut self.input)? else {
+            return Ok(None);
+        };
+        if self.encoding == Encoding::Utf8 {
+            return Ok(Some(first.into()));
+        }
+        let second = byte(&mut self.input)?.ok_or_else(|| {
+            ReadError::Engine(EngineError::new("Invalid UTF-16 content: odd byte count"))
+        })?;
+        Ok(Some(if self.encoding == Encoding::Utf16Le {
+            u16::from_le_bytes([first, second])
+        } else {
+            u16::from_be_bytes([first, second])
+        }))
+    }
+
+    fn next_line(&mut self, context: &Context) -> Result<Option<String>, ReadError> {
+        let mut bytes = Vec::new();
+        loop {
+            context.check_cancelled().map_err(ReadError::Engine)?;
+            let unit = self.unit()?;
+            if std::mem::take(&mut self.skip_lf) && unit == Some(10) {
+                continue;
+            }
+            match unit {
+                None if bytes.is_empty() => return Ok(None),
+                None | Some(10 | 13) => {
+                    self.skip_lf = unit == Some(13);
+                    return decode_payload(&bytes, self.encoding, context.limits.max_output_bytes)
+                        .map(Some)
+                        .map_err(ReadError::Engine);
+                }
+                Some(unit) => {
+                    let pair;
+                    let byte = [unit as u8];
+                    let extra = match self.encoding {
+                        Encoding::Utf8 => byte.as_slice(),
+                        Encoding::Utf16Le => {
+                            pair = unit.to_le_bytes();
+                            pair.as_slice()
+                        }
+                        Encoding::Utf16Be => {
+                            pair = unit.to_be_bytes();
+                            pair.as_slice()
+                        }
+                    };
+                    bounded_extend(&mut bytes, extra, context.limits.max_output_bytes)
+                        .map_err(ReadError::Engine)?;
+                }
+            }
+        }
+    }
 }
 
 fn content_text(
@@ -972,6 +1224,17 @@ mod tests {
                 std::fs::remove_dir(root).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn totalcount_zero_does_not_open_files_on_the_batch_path_either() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        let mut args = fixture.args();
+        args.named.insert("totalcount".into(), Value::Int(0));
+        let result = execute("get-content", &args, &[], &mut context).unwrap();
+        assert!(result.values.is_empty() && result.errors.is_empty());
+        assert!(!fixture.0.exists());
     }
 
     #[test]

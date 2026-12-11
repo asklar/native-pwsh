@@ -245,3 +245,218 @@ fn whole_source_refusal_happens_before_any_stream_prefix_effect() {
     .is_err());
     assert!(!fixture.path().join("trace.txt").exists());
 }
+
+#[test]
+fn content_first_reads_only_the_requested_prefix_under_a_small_budget() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let path = fixture.path().join("large.txt");
+    let mut contents = b"\r\nfirst\r\n".to_vec();
+    contents.resize(1024 * 1024, b'x');
+    std::fs::write(&path, contents).unwrap();
+    let mut context = context(fixture.path());
+    let script = plan(
+        "Get-Content 'large.txt' | Where-Object { $_ } | ForEach-Object { $_ } | Select-Object -First 1; $?",
+        &context,
+    )
+    .unwrap();
+    context.limits.max_output_bytes = 16 * 1024;
+    let mut output = native_pwsh::CapturedOutput::default();
+    assert!(execute(script, &mut context, &mut output).unwrap().success);
+    assert_eq!(
+        output.stdout,
+        format!("first{0}True{0}", if cfg!(windows) { "\r\n" } else { "\n" }).as_bytes()
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn content_first_zero_still_drains_and_bounds_an_oversized_line_without_replay() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let path = fixture.path().join("large.txt");
+    let mut contents = b"first\n".to_vec();
+    contents.resize(128 * 1024, b'x');
+    std::fs::write(&path, contents).unwrap();
+    let mut context = context(fixture.path());
+    let script = plan(
+        "'once' >> 'trace.txt'; Get-Content 'large.txt' | Select-Object -First 0; 'not-run' >> 'after.txt'",
+        &context,
+    )
+    .unwrap();
+    context.limits.max_output_bytes = 16 * 1024;
+    let mut output = native_pwsh::CapturedOutput::default();
+    let error = execute(script, &mut context, &mut output).unwrap_err();
+    assert!(error.message.contains("byte limit"), "{error}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("trace.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!fixture.path().join("after.txt").exists());
+    assert_content_handle_closed(&path);
+}
+
+fn assert_content_handle_closed(path: &Path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    options
+        .open(path)
+        .expect("reader must close before returning from execute");
+}
+
+#[test]
+fn content_source_stops_and_closes_on_downstream_failure_and_cancellation() {
+    for cancel in [false, true] {
+        let fixture = FreshWorkingDirectory::new().unwrap();
+        let path = fixture.path().join("large.txt");
+        let mut bytes = b"first\n".to_vec();
+        bytes.resize(128 * 1024, b'x');
+        std::fs::write(&path, bytes).unwrap();
+        let later = fixture.path().join("later.txt");
+        std::fs::write(&later, b"later\n").unwrap();
+        let mut context = context(fixture.path());
+        let script = plan(
+            "'once' >> 'trace.txt'; Get-Content -LiteralPath 'large.txt','later.txt' | ForEach-Object { $_ }; 'not-run' >> 'after.txt'",
+            &context,
+        )
+        .unwrap();
+        context.limits.max_output_bytes = 16 * 1024;
+        let error = if cancel {
+            let mut output = CancelOutput(context.cancelled.clone());
+            execute(script, &mut context, &mut output).unwrap_err()
+        } else {
+            execute(script, &mut context, &mut FailOutput).unwrap_err()
+        };
+        assert_eq!(
+            error.message,
+            if cancel {
+                "execution cancelled"
+            } else {
+                "injected downstream failure"
+            }
+        );
+        assert!(!fixture.path().join("after.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.path().join("trace.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_content_handle_closed(&path);
+        assert_content_handle_closed(&later);
+    }
+}
+
+#[test]
+fn content_stop_unwinds_all_readers_without_executing_later_statements() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    for path in ["first.txt", "later.txt"] {
+        std::fs::write(fixture.path().join(path), b"first\nsecond\n").unwrap();
+    }
+    let mut context = context(fixture.path());
+    let script = plan(
+        "Get-Content -LiteralPath 'first.txt','later.txt' | ForEach-Object { $_; Write-Error 'stop' -ErrorAction Stop }; 'not-run' >> 'after.txt'",
+        &context,
+    )
+    .unwrap();
+    let mut output = native_pwsh::CapturedOutput::default();
+    let completion = execute(script, &mut context, &mut output).unwrap();
+    assert_eq!(completion.exit_code, 1);
+    assert!(!completion.success);
+    assert!(!fixture.path().join("after.txt").exists());
+    assert_eq!(
+        output.stdout,
+        format!("first{}", if cfg!(windows) { "\r\n" } else { "\n" }).as_bytes()
+    );
+    for path in ["first.txt", "later.txt"] {
+        assert_content_handle_closed(&fixture.path().join(path));
+    }
+}
+
+#[test]
+fn content_delivery_backpressure_defers_reading_the_next_bound_path() {
+    struct InspectReads {
+        next_path: std::path::PathBuf,
+        delivered: usize,
+    }
+    impl Output for InspectReads {
+        fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if stream == Stream::Output && !bytes.is_empty() {
+                self.delivered += 1;
+                let expected = match self.delivered {
+                    1 => {
+                        std::fs::write(&self.next_path, b"updated after first delivery\n").unwrap();
+                        "first"
+                    }
+                    2 => "updated after first delivery",
+                    _ => panic!("unexpected source delivery"),
+                };
+                assert_eq!(
+                    bytes,
+                    format!("{expected}{}", if cfg!(windows) { "\r\n" } else { "\n" }).as_bytes()
+                );
+            }
+            if stream == Stream::Error {
+                assert!(bytes.is_empty());
+            }
+            Ok(())
+        }
+    }
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    std::fs::write(fixture.path().join("first.txt"), b"first\n").unwrap();
+    std::fs::write(
+        fixture.path().join("later.txt"),
+        b"must not be read eagerly\n",
+    )
+    .unwrap();
+    let mut context = context(fixture.path());
+    let script = plan(
+        "Get-Content -LiteralPath 'first.txt','later.txt' | ForEach-Object { $_ }",
+        &context,
+    )
+    .unwrap();
+    let mut output = InspectReads {
+        next_path: fixture.path().join("later.txt"),
+        delivered: 0,
+    };
+    assert!(execute(script, &mut context, &mut output).unwrap().success);
+    assert_eq!(output.delivered, 2);
+}
+
+#[test]
+fn content_open_failure_is_nonterminating_and_not_replayed() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let mut context = context(fixture.path());
+    let script = plan(
+        "'once' >> 'trace.txt'; Get-Content 'missing.txt' | ForEach-Object { 'not-run' >> 'callback.txt'; $_ }; $?; 'after'",
+        &context,
+    )
+    .unwrap();
+    let mut output = native_pwsh::CapturedOutput::default();
+    assert!(execute(script, &mut context, &mut output).unwrap().success);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "False{0}after{0}",
+            if cfg!(windows) { "\r\n" } else { "\n" }
+        )
+        .as_bytes()
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("Get-Content: "));
+    assert!(!fixture.path().join("callback.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.path().join("trace.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}

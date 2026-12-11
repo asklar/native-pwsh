@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Executes the admitted subset without fallback or replay. Pipelines buffer bounded
-//! source batches; compatible transform tails pass one object's output downstream
-//! before requesting the next object. Top-level statements flush before the next starts.
+//! Executes the admitted subset without fallback or replay. Compatible transform
+//! tails pull Get-Content lines on demand or traverse a bounded source batch,
+//! delivering one object's bounded output before requesting the next object.
+//! Top-level statements flush before the next starts.
 //! Resource budgets count cumulative work, including intermediate object copies.
 //! Numeric aggregation is exact-integer-only; object display is delegated to the
 //! per-invocation formatter without changing internal pipeline values.
@@ -220,6 +221,11 @@ struct Run {
     values: Vec<Value>,
     errors: Vec<NativeErrorRecord>,
     flow: Flow,
+}
+
+enum StreamSource {
+    Buffered(Run),
+    Lines(crate::intrinsics::content::LineSource),
 }
 
 struct Evaluator<'a> {
@@ -1161,6 +1167,21 @@ impl Evaluator<'_> {
                     if let Some(command_spec) = command_spec {
                         let args = self.bind(command, command_spec)?;
                         self.success = true;
+                        if index == 0
+                            && name == "get-content"
+                            && !args.flag("raw")
+                            && (pipeline.stages.len() == 1 || has_streaming_tail(pipeline))
+                        {
+                            let source =
+                                crate::intrinsics::content::LineSource::new(&args, self.context)?;
+                            return self.stream_tail(
+                                pipeline,
+                                StreamSource::Lines(source),
+                                sink,
+                                capture,
+                                true,
+                            );
+                        }
                         if spec(&name).is_some() {
                             let (output, flow) = self.transform(&name, &args, &run.values)?;
                             pipeline_success &= self.success;
@@ -1273,7 +1294,13 @@ impl Evaluator<'_> {
             }
             if index == 0 && matches!(run.flow, Flow::Next) && has_streaming_tail(pipeline) {
                 run.errors = upstream_errors;
-                return self.stream_tail(pipeline, run, sink, capture, pipeline_success);
+                return self.stream_tail(
+                    pipeline,
+                    StreamSource::Buffered(run),
+                    sink,
+                    capture,
+                    pipeline_success,
+                );
             }
             if !matches!(run.flow, Flow::Next) {
                 break;
@@ -1306,7 +1333,7 @@ impl Evaluator<'_> {
     fn stream_tail(
         &mut self,
         pipeline: &Pipeline,
-        mut source: Run,
+        source: StreamSource,
         mut sink: crate::sinks::PreparedSink,
         capture: bool,
         mut success: bool,
@@ -1329,6 +1356,10 @@ impl Evaluator<'_> {
             stages.push((name, args, first));
         }
         let mut result = Run::default();
+        let (mut source, mut lines) = match source {
+            StreamSource::Buffered(source) => (source, None),
+            StreamSource::Lines(lines) => (Run::default(), Some(lines)),
+        };
         if capture {
             result.errors = std::mem::take(&mut source.errors);
         } else {
@@ -1341,6 +1372,44 @@ impl Evaluator<'_> {
             self.step()?;
             let index = pending.len() - 1;
             let Some(item) = pending[index].next() else {
+                if index == 0 {
+                    if let Some(lines) = &mut lines {
+                        if let Some(mut output) = lines.next(self.context)? {
+                            for value in &output.values {
+                                self.account(value)?;
+                            }
+                            for message in output.errors {
+                                output.error_records.push(self.error_record(
+                                    "Get-Content",
+                                    message,
+                                    false,
+                                )?);
+                            }
+                            for error in &output.error_records {
+                                self.account_error(error)?;
+                            }
+                            if !output.error_records.is_empty() {
+                                success = false;
+                                if stages.is_empty() {
+                                    self.stream_chunk(
+                                        &mut sink,
+                                        capture,
+                                        Vec::new(),
+                                        output.error_records,
+                                        &mut result,
+                                    )?;
+                                } else if capture {
+                                    result.errors.extend(output.error_records);
+                                } else {
+                                    self.host_errors(&output.error_records)?;
+                                }
+                            }
+                            pending[0] = output.values.into_iter();
+                            continue;
+                        }
+                    }
+                    lines = None;
+                }
                 pending.pop();
                 continue;
             };
@@ -1386,6 +1455,7 @@ impl Evaluator<'_> {
                 _ => false,
             };
             if stop || !matches!(flow, Flow::Next) {
+                lines = None;
                 for frame in &mut pending {
                     *frame = Vec::new().into_iter();
                 }

@@ -260,11 +260,20 @@ impl Fixture {
     }
 
     fn paired_native(&self, source: &str) -> Context {
+        self.paired_native_with_limits(source, native_pwsh::Limits::default())
+    }
+
+    fn paired_native_with_limits(&self, source: &str, limits: native_pwsh::Limits) -> Context {
         self.reset();
         let reference = self.reference(source).output().unwrap();
         let expected_files = snapshot(&self.root);
         self.reset();
         let mut context = self.context();
+        context.limits = limits;
+        // Fixture::command supplies this same rendering environment to pwsh.
+        context.set_env("NO_COLOR", Some("1".into()));
+        context.set_env("TERM", Some("dumb".into()));
+        context.rendering.ansi = false;
         let native_plan = plan(source, &context)
             .unwrap_or_else(|reason| panic!("Expected native eligibility: {reason}\n{source}"));
         let mut actual = CapturedOutput::default();
@@ -1099,6 +1108,76 @@ fn directory_ascii_collation_profile_is_exact_or_rejected_before_output() {
         }
         fixture.paired_cli("auto", source);
     }
+}
+
+#[test]
+fn content_pull_source_matches_pwsh_with_bounded_prefix_and_decoding() {
+    let mut fixture = Fixture::new("content-pull-source");
+    let text = "\r\nalpha\rbeta\n\n雪🦀\r\n\u{feff}end";
+    let mut large = b"\r\nfirst\r\n".to_vec();
+    large.resize(256 * 1024, b'x');
+    let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+    utf8_bom.extend_from_slice(text.as_bytes());
+    let mut utf16_le = vec![0xff, 0xfe];
+    let mut utf16_be = vec![0xfe, 0xff];
+    for unit in text.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+        utf16_be.extend_from_slice(&unit.to_be_bytes());
+    }
+    let unicode_no_bom = utf16_le[2..].to_vec();
+    let mut boundary_le = vec![0xff, 0xfe];
+    let mut boundary_be = vec![0xfe, 0xff];
+    for unit in format!("{}🦀\r\nnext", "a".repeat(4094)).encode_utf16() {
+        boundary_le.extend_from_slice(&unit.to_le_bytes());
+        boundary_be.extend_from_slice(&unit.to_be_bytes());
+    }
+    let boundary = format!("{}雪🦀\r\nnext\rlast\n", "a".repeat(8190));
+    let mut invalid_tail = b"first\r\n".to_vec();
+    invalid_tail.resize(32 * 1024, 0xff);
+    for (name, bytes) in [
+        ("large.txt", large),
+        ("text.txt", text.as_bytes().to_vec()),
+        ("utf8-bom.txt", utf8_bom),
+        ("utf16-le.txt", utf16_le),
+        ("utf16-be.txt", utf16_be),
+        ("unicode-no-bom.txt", unicode_no_bom),
+        ("boundary.txt", boundary.into_bytes()),
+        ("boundary-le.txt", boundary_le),
+        ("boundary-be.txt", boundary_be),
+        ("invalid-tail.txt", invalid_tail),
+        ("alias.txt", b"truncated before source opens\n".to_vec()),
+    ] {
+        fixture.initial.insert(PathBuf::from(name), Some(bytes));
+    }
+    for source in [
+        "Get-Content 'large.txt' | Where-Object { $_ } | ForEach-Object { $_ } | Select-Object -First 1; $?",
+        "Get-Content 'large.txt' -TotalCount 1; $?",
+        "Get-Content 'large.txt' -TotalCount 0; $?; 'done'",
+        "Get-Content 'invalid-tail.txt' | Select-Object -First 1; $?",
+        "Get-Content -LiteralPath 'text.txt','never-opened.txt' | Select-Object -First 1; $?",
+        "Get-Content -LiteralPath 'text.txt','listing' | Select-Object -First 1; $?",
+        "Get-Content -LiteralPath 'text.txt','never-opened.txt' -TotalCount 0; $?",
+        "Get-Content 'not-found.txt' 2> 'missing.txt'; $?; Get-Content 'missing.txt' -Raw",
+        "Get-Content -LiteralPath 'text.txt','never-opened.txt' | Select-Object -First 1 2> 'last.txt'; $?; Get-Content 'last.txt' -Raw",
+        "Get-Content 'text.txt' | ForEach-Object { $_; Write-Error 'catalog boom' -ErrorAction Stop }; 'not-run'",
+        "Get-Content 'text.txt'",
+        "Get-Content 'utf8-bom.txt' | ForEach-Object { $_ }",
+        "Get-Content 'utf16-le.txt' | Where-Object { $_ } | ForEach-Object { $_ }",
+        "Get-Content 'utf16-be.txt' | ForEach-Object { $_ }",
+        "Get-Content 'unicode-no-bom.txt' -Encoding Unicode | ForEach-Object { $_ }",
+        "Get-Content 'utf8-bom.txt' -Encoding Unicode | ForEach-Object { $_ }",
+        "Get-Content 'text.txt','utf8-bom.txt' -TotalCount 2 | ForEach-Object { $_ }",
+        "Get-Content 'text.txt' | Select-Object -First 3 > 'prefix.txt'; Get-Content 'prefix.txt' -Raw",
+        "Get-Content 'alias.txt' > 'alias.txt'; $?",
+    ] {
+        fixture.paired_native_with_limits(
+            source,
+            native_pwsh::Limits { max_output_bytes: 16 * 1024, ..native_pwsh::Limits::default() },
+        );
+    }
+    fixture.paired_native("Get-Content 'boundary.txt' | ForEach-Object { $_ }");
+    fixture.paired_native("Get-Content 'boundary-le.txt' | ForEach-Object { $_ }");
+    fixture.paired_native("Get-Content 'boundary-be.txt' | ForEach-Object { $_ }");
 }
 
 #[test]

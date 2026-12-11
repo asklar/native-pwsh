@@ -102,6 +102,17 @@ macro_rules! filesystem_case {
 
 pub fn cases() -> &'static [Case] {
     const CASES: &[Case] = &[
+        native!("source-lines-filter-first", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' | Where-Object { $_ } | ForEach-Object { $_ } | Select-Object -First 1; $?"),
+        native!("source-lines-redirect", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' | Select-Object -First 2 > 'prefix.txt'; Get-Content 'prefix.txt' -Raw"),
+        native!("source-lines-totalcount", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' -TotalCount 1 | ForEach-Object { $_ }"),
+        native!("source-lines-zero", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' -TotalCount 0 | Select-Object -First 0; $?; 'done'"),
+        native!("source-lines-capture", "streams:source-v1", "$lines=Get-Content -LiteralPath 'data\\lines.txt' | ForEach-Object { $_ } | Select-Object -First 2; $lines"),
+        native!("source-lines-empty", "streams:source-v1", "Get-Content 'empty.txt' | Select-Object -First 1; $?; 'done'"),
+        native!("source-lines-paths", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt','empty.txt' -TotalCount 1 | ForEach-Object { $_ }"),
+        native!("source-lines-missing-later", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt','missing.txt' | Select-Object -First 1"),
+        native!("source-lines-directory-later", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt','subdir' | Select-Object -First 1"),
+        native!("source-lines-zero-missing", "streams:source-v1", "Get-Content -LiteralPath 'missing.txt' -TotalCount 0; $?"),
+        fallback!("source-lines-effectful-first", "streams:source-v1", "'once' >> 'trace.txt'; Get-Content -LiteralPath 'data\\lines.txt' | ForEach-Object { $_; 'unreachable' >> 'trace.txt' } | Select-Object -First 1"),
         native!("streams-filter-map-first", "streams:v1", "1,2,3 | Where-Object { $_ -gt 1 } | ForEach-Object { $_ + 2 } | Select-Object -First 1; $?"),
         native!("streams-write-output-first", "streams:v1", "1,2,3 | ForEach-Object { Write-Output $_ } | Select-Object -First 1"),
         native!("streams-interpolation-first", "streams:v1", "'a','b' | ForEach-Object { \"item:$_\" } | Select-Object -First 1"),

@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 480, "native": 419, "fallback": 61 },
+  "counts": { "total": 491, "native": 429, "fallback": 62 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -11,9 +11,10 @@
   "evidence": "Every listed case has executable case_matrix differential assertions against real pwsh. A declared route is not a successful test result. Native rows require native-only execution; fallback rows are not native coverage. Test/benchmark results are separate evidence and must identify the exact catalog revision.",
   "streamingQualification": {
     "native": "Compatible Where/ForEach/Select tails with literal/block arguments advance one input object's bounded output batch at a time. Positive First propagates stop through these tails only when upstream callbacks are proven effect-free; First 0 drains. Last-command redirections do not capture upstream errors. File formatting state spans chunks; 2>&1 follows the final success destination in either textual order.",
-    "limits": "Sources, individual callbacks and selected-object autoformatting still use bounded batches; this is not end-to-end file/native-byte streaming or effectful callback short-circuit parity. Dynamic tail argument binding remains on the bounded batch path. No execution-time fallback or replay is introduced.",
+    "limits": "Get-Content line mode now pulls bounded decoded lines through the same transform-tail iterator stack, including standalone line output and TotalCount. Like pwsh, paths are bound/opened before first delivery unless TotalCount is 0, so an unread later missing path still diagnoses and fails pipeline status. Reader count is bounded by the admitted path list/max_values; only the active reader allocates a fixed decoder buffer. BOM/default UTF8/Unicode decoding and CR/LF boundaries are retained across reads; positive First stops reading and closes all source handles before later lines. Raw content, other sources, individual callbacks and selected-object autoformatting still use bounded batches; this is not native-byte streaming or effectful callback short-circuit parity. Dynamic tail argument binding remains on the bounded batch path. No execution-time fallback or replay is introduced.",
     "hostBoundary": "Output::write synchronously consumes a byte slice or fails. Blocking applies backpressure; host errors latch and prevent reentry during formatter cleanup. Native-only tests inject downstream failure/cancellation and a bounded acknowledged slow sink. This typed API contract is not external production-host integration evidence.",
-    "faultTests": ["tests\\streams.rs", "src\\sinks.rs", "src\\eval.rs"]
+    "faultTests": ["tests\\streams.rs", "tests\\conformance.rs", "src\\sinks.rs", "src\\eval.rs"],
+    "sourceEvidence": "Pinned-oracle native-only pairs include a 256 KiB source under a 16 KiB native budget, empty-line filtering before First, TotalCount 0/1, BOM UTF8/UTF16LE/UTF16BE, split multibyte/surrogate decoding, CR/LF boundaries, capture/redirection, missing unread later paths, and an unconsumed invalid tail. Native-only faults verify bounded oversized lines, First 0 draining, cancellation/downstream failure, deferred reading of later bound paths, nonterminating source-open failure, no replay, and exclusive reopening after reader cleanup. Missing-path/directory diagnostics are qualified; general OS file-error diagnostic byte parity is not claimed. Consumed malformed encodings retain explicit native errors rather than lossy replacement; UTF32 remains unsupported."
   },
   "advertisedCmdletFamilies": [
     "Get-ChildItem", "Get-Item", "Test-Path", "Resolve-Path", "Join-Path",
@@ -298,14 +299,19 @@
       "feature": "streams:v1",
       "nativeCases": ["streams-filter-map-first", "streams-write-output-first", "streams-interpolation-first", "streams-nested-first", "streams-noenumerate", "streams-expand-first", "streams-first-zero", "streams-first-downstream", "streams-callback-order", "streams-file-table", "streams-capture-table", "streams-error-continue", "streams-error-file", "streams-stop-no-replay", "streams-exit", "streams-merge-before-file", "streams-merge-after-file", "streams-merge-null"],
       "fallbackCases": ["streams-effectful-first"]
+    },
+    {
+      "feature": "streams:source-v1",
+      "nativeCases": ["source-lines-filter-first", "source-lines-redirect", "source-lines-totalcount", "source-lines-zero", "source-lines-capture", "source-lines-empty", "source-lines-paths", "source-lines-missing-later", "source-lines-directory-later", "source-lines-zero-missing"],
+      "fallbackCases": ["source-lines-effectful-first"]
     }
   ],
   "unsupportedGaps": [
     {
       "feature": "effectful early-stop and end-to-end streaming",
-      "reason": "Effectful callback interruption inside a callback is not implemented. Whole-source preflight still delegates these First pipelines before prefix effects; the explicit gap case verifies exactly one prefix write. Source commands, each callback and selected-object automatic formatting remain bounded batch boundaries, and unsupported/dynamic tail bindings retain that path rather than retrying execution.",
+      "reason": "Effectful interruption inside a callback is not implemented: ForEach { $_; 'unreachable' >> 'trace.txt' } must stop before that append when downstream First accepts $_. Native callbacks still collect one body's output before delivery, so eagerly executing the append would be incorrect. Both explicit gap cases verify oracle trace bytes contain only the whole-source prefix once. Get-Content line mode now pulls on demand; Raw/other sources, each callback and selected-object formatting remain bounded batch boundaries. Unsupported/dynamic tail bindings retain that path rather than retrying execution.",
       "specification": ["src\\frontend.rs", "src\\eval.rs", "src\\sinks.rs", "tests\\streams.rs"],
-      "fallbackCases": ["streams-effectful-first"]
+      "fallbackCases": ["streams-effectful-first", "source-lines-effectful-first"]
     },
     {
       "feature": "advanced or dynamically bound scripting",
