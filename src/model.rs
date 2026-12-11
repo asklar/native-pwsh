@@ -53,6 +53,7 @@ pub enum ObjectKind {
     Selected,
     Measure,
     Match,
+    RegexCaptures,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +216,12 @@ pub enum BinaryOp {
     CGe,
     CLt,
     CLe,
+    Match,
+    NotMatch,
+    CMatch,
+    CNotMatch,
+    Is,
+    IsNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

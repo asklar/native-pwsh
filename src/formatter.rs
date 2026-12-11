@@ -151,6 +151,7 @@ pub fn supports_value(value: &Value) -> bool {
         Value::Object(object) => {
             object.fields.values().all(supports_value)
                 && match object.kind {
+                    ObjectKind::RegexCaptures => false,
                     ObjectKind::FileSystem => {
                         matches!(object.display, Some(ObjectDisplay::FileSystem { attributes, .. }) if attributes & 0x400 == 0)
                     }
@@ -345,6 +346,9 @@ impl OutputSession {
         }
         match value {
             Value::Object(object) => match object.kind {
+                ObjectKind::RegexCaptures => {
+                    return Err(EngineError::new("capture-map display is not qualified"))
+                }
                 ObjectKind::FileSystem => self.file(object, text)?,
                 ObjectKind::PathInfo => {
                     if self.view != Some(View::Path) {

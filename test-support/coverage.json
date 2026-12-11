@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 237, "native": 196, "fallback": 41 },
+  "counts": { "total": 270, "native": 216, "fallback": 54 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -68,7 +68,13 @@
       { "context": "Write-Output parenthesized expression arguments", "nativeCaseIds": ["comparison-output-expression-context"] },
       { "context": "Where-Object script-block predicates", "nativeCaseIds": ["comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive"] },
       { "context": "Where-Object positional/named Property and Value", "nativeCaseIds": ["comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive"] },
-      { "context": "null equality and null collection retention", "nativeCaseIds": ["comparison-null-equality"] }
+      { "context": "null equality and null collection retention", "nativeCaseIds": ["comparison-null-equality"] },
+      { "context": "shared regex scalar/collection expressions and capture-key semantics", "nativeCaseIds": ["regex-aliases", "regex-grammar", "regex-captures", "regex-empty-null", "regex-original-collection-values"] },
+      { "context": "regex assignment, if, foreach and command arguments", "nativeCaseIds": ["regex-assignment-if-foreach"] },
+      { "context": "regex state preservation, short-circuiting and child scope", "nativeCaseIds": ["regex-state-preservation", "regex-short-circuit-state", "regex-child-scope"] },
+      { "context": "regex Where script blocks and property forms", "nativeCaseIds": ["operator-where-regex-family", "operator-where-regex-block-state", "operator-where-regex-collection"] },
+      { "context": "closed-model type expressions, assignment, if and foreach", "nativeCaseIds": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach"] },
+      { "context": "type Where script blocks and property forms", "nativeCaseIds": ["operator-where-type-family"] }
     ],
     "calculatedSelect": { "nativeCaseIds": [], "fallbackCaseIds": ["fallback-select-calculated-property"], "reason": "Calculated property binding is not supported; it is not silently projected or reported as native operator coverage." }
   },
@@ -102,6 +108,9 @@
       "membership": "Primitive scalar/collection values with printable ASCII strings and qualified coercions; rich-object/nested-array identity and unproven culture/number conversion delegate.",
       "comparisons": "Scalar Boolean or collection-left filtering that retains original values. Primitive equality shares qualified membership coercions; relational numeric text is integral decimal only. String ordering is restricted to ASCII alphanumerics with invariant primary/case-sensitive tertiary ordering (lowercase before uppercase), not ordinal ordering. Unknown/unqualified string ordering, punctuation/culture domains and rich identity comparisons delegate.",
       "wildcards": "Shared bounded UTF-16 wildcard matching for *, ?, character sets/ranges and backtick escapes. Scalar input yields a Boolean; collection input yields matching strings. Malformed patterns delegate; pattern length is bounded to 4096 UTF-16 units and class range expansion to 65536.",
+      "regex": "Shared -match/-notmatch, i/c aliases, scalar Boolean versus collection filtering with original elements. Statically proven primitive input only: null/bool/int and printable ASCII strings; patterns are bounded printable ASCII (1024 bytes), basic classes/alternation/anchors/greedy atom quantifiers, optional groups and distinct ASCII named captures. Backreferences, lookarounds, inline options, repeated groups, lazy/possessive quantifiers, class subtraction, Unicode/control inputs, and unproven patterns delegate. At most 32 groups; scalar capture payload is bounded to 16 KiB. Ignore-case requires the existing pinned Windows en-US ICU profile. Rust regex is not substituted for general .NET Regex.",
+      "captures": "Successful scalar matches (also successful underlying -notmatch) replace $Matches; scalar failures and collection matches preserve it. Native access requires proven scalar initialization and supports static integer/named-string dictionary indexing plus Count/Length, not general hashtable display/member adaptation/assignment. Named capture keys are ASCII-case-insensitive strings; unnamed keys are integers, so string '0' does not mean integer 0. Captures are never folded into domain proofs. Child blocks isolate state; callbacks share caller state but cannot establish a new post-callback initialization proof. Multiple value arguments containing regex expressions delegate until argument evaluation order has a state-aware proof.",
+      "types": "Shared -is/-isnot with static type literals or recognized type-name strings, for proven native string/bool/null/array/hashtable and wide int64 values. Records remain hashtables, not CLR PSCustomObjects. Object/string/bool/array/object[]/hashtable/int/int32/long/int64 and qualified aliases are bounded model predicates, not arbitrary CLR reflection. Int32-range integer provenance for int/long queries delegates rather than pretending i64 storage identifies PowerShell Int32; NoOutput, unknown CLR types and unproven rich-object identities delegate.",
       "selectedObjects": "The exact GCI / Select-Object -Property FullName repros retain Selected objects and use qualified string-field PS conversion, not an injected ExpandProperty projection. Arbitrary nested/rich Selected or FileSystem conversion is not blanket support.",
       "culture": "Unicode/culture-dependent pattern/value domains outside the helper's proof profile delegate rather than substituting an unqualified ordinal comparison."
     },
@@ -119,7 +128,9 @@
       { "form": "EQ/NE/GT/GE/LT/LE property operators, named and positional", "nativeCaseIds": ["comparison-where-property-default"] },
       { "form": "IEQ/INE/IGT/IGE/ILT/ILE aliases", "nativeCaseIds": ["comparison-where-property-insensitive"] },
       { "form": "CEQ/CNE/CGT/CGE/CLT/CLE and case-sensitive string properties", "nativeCaseIds": ["comparison-where-property-sensitive"] },
-      { "form": "actual Length data and missing/null property", "nativeCaseIds": ["membership-where-length-data", "membership-where-missing-null"] }
+      { "form": "actual Length data and missing/null property", "nativeCaseIds": ["membership-where-length-data", "membership-where-missing-null"] },
+      { "form": "Match/NotMatch/CMatch/CNotMatch and explicit IMatch/INotMatch aliases", "nativeCaseIds": ["operator-where-regex-family", "fallback-where-regex-set"] },
+      { "form": "Is/IsNot with bracketed type literal or recognized string", "nativeCaseIds": ["operator-where-type-family", "fallback-where-type-set"] }
     ],
     "sets": [
       { "name": "EqualSet", "operator": "EQ", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
@@ -139,10 +150,10 @@
       { "name": "CaseSensitiveLikeSet", "operator": "CLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
       { "name": "NotLikeSet", "operator": "NotLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
       { "name": "CaseSensitiveNotLikeSet", "operator": "CNotLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
-      { "name": "MatchSet", "operator": "Match", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-regex-set"] },
-      { "name": "CaseSensitiveMatchSet", "operator": "CMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
-      { "name": "NotMatchSet", "operator": "NotMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
-      { "name": "CaseSensitiveNotMatchSet", "operator": "CNotMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "MatchSet", "operator": "Match", "codePresent": true, "nativeCaseIds": ["operator-where-regex-family", "fallback-where-regex-set"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveMatchSet", "operator": "CMatch", "codePresent": true, "nativeCaseIds": ["operator-where-regex-family"], "fallbackCaseIds": [] },
+      { "name": "NotMatchSet", "operator": "NotMatch", "codePresent": true, "nativeCaseIds": ["operator-where-regex-family"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotMatchSet", "operator": "CNotMatch", "codePresent": true, "nativeCaseIds": ["operator-where-regex-family"], "fallbackCaseIds": [] },
       { "name": "ContainsSet", "operator": "Contains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-tags", "membership-where-named-tags"], "fallbackCaseIds": [] },
       { "name": "CaseSensitiveContainsSet", "operator": "CContains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-sensitive"], "fallbackCaseIds": [] },
       { "name": "NotContainsSet", "operator": "NotContains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-negated"], "fallbackCaseIds": [] },
@@ -151,13 +162,11 @@
       { "name": "CaseSensitiveInSet", "operator": "CIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
       { "name": "NotInSet", "operator": "NotIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
       { "name": "CaseSensitiveNotInSet", "operator": "CNotIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
-      { "name": "IsSet", "operator": "Is", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-type-set"] },
-      { "name": "IsNotSet", "operator": "IsNot", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "IsSet", "operator": "Is", "codePresent": true, "nativeCaseIds": ["operator-where-type-family", "fallback-where-type-set"], "fallbackCaseIds": [] },
+      { "name": "IsNotSet", "operator": "IsNot", "codePresent": true, "nativeCaseIds": ["operator-where-type-family"], "fallbackCaseIds": [] },
       { "name": "Not", "operator": "Not", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-presence-set"] }
     ],
     "remainingSetFamilies": [
-      { "family": "regex", "sets": ["MatchSet", "CaseSensitiveMatchSet", "NotMatchSet", "CaseSensitiveNotMatchSet"], "representativeFallbackCaseIds": ["fallback-where-regex-set"] },
-      { "family": "type checks", "sets": ["IsSet", "IsNotSet"], "representativeFallbackCaseIds": ["fallback-where-type-set"] },
       { "family": "presence/Not", "sets": ["Not"], "representativeFallbackCaseIds": ["fallback-where-presence-set"] }
     ]
   },
@@ -233,8 +242,18 @@
     },
     { "feature": "language:null", "nativeCases": ["null-and-booleans"], "fallbackCases": [] },
     { "feature": "language:redirection", "nativeCases": ["redirection-append", "redirection-object"], "fallbackCases": [] },
+    {
+      "feature": "language:regex",
+      "nativeCases": ["regex-aliases", "regex-grammar", "regex-captures", "regex-empty-null", "regex-state-preservation", "regex-original-collection-values", "regex-assignment-if-foreach", "regex-child-scope", "regex-short-circuit-state", "regex-native-error-no-replay"],
+      "fallbackCases": ["fallback-regex-backreference", "fallback-regex-lookahead-dead", "fallback-regex-options-nested", "fallback-regex-repeated-captures", "fallback-regex-unicode-fold", "fallback-regex-unicode-pattern", "fallback-regex-utf16-dot", "fallback-regex-final-newline", "fallback-regex-invalid", "fallback-regex-uninitialized-captures", "fallback-regex-skipped-initialization", "fallback-regex-capture-proof", "fallback-regex-operand-mutation"]
+    },
     { "feature": "language:scope", "nativeCases": ["block-child-scope"], "fallbackCases": [] },
     { "feature": "language:status", "nativeCases": ["success-status"], "fallbackCases": [] },
+    {
+      "feature": "language:types",
+      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach"],
+      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unknown-clr"]
+    },
     { "feature": "language:variables", "nativeCases": ["variables-case-insensitive"], "fallbackCases": [] },
     {
       "feature": "language:wildcards",
@@ -257,8 +276,8 @@
     { "feature": "Test-Path", "nativeCases": ["test-path-leaf", "test-path-container", "test-path-missing"], "fallbackCases": [] },
     {
       "feature": "Where-Object",
-      "nativeCases": ["where-object", "where-alias", "where-question-alias", "where-named-filter-script", "where-numeric-callback-known-limitation", "comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive", "comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive", "fallback-where-comparison-set", "membership-where-block-tags", "membership-where-simplified-tags", "membership-where-block-inverse", "membership-where-simplified-negated", "membership-where-block-conjunction", "membership-where-simplified-sensitive", "membership-where-named-tags", "membership-where-missing-null", "membership-where-length-data", "membership-where-property-operator-family", "like-where-scalar-block", "like-selected-object-block", "like-selected-property-named", "like-selected-property-positional", "like-where-property-operator-family"],
-      "fallbackCases": ["fallback-where-regex-set", "fallback-where-type-set", "fallback-where-presence-set"]
+      "nativeCases": ["where-object", "where-alias", "where-question-alias", "where-named-filter-script", "where-numeric-callback-known-limitation", "comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive", "comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive", "fallback-where-comparison-set", "membership-where-block-tags", "membership-where-simplified-tags", "membership-where-block-inverse", "membership-where-simplified-negated", "membership-where-block-conjunction", "membership-where-simplified-sensitive", "membership-where-named-tags", "membership-where-missing-null", "membership-where-length-data", "membership-where-property-operator-family", "like-where-scalar-block", "like-selected-object-block", "like-selected-property-named", "like-selected-property-positional", "like-where-property-operator-family", "fallback-where-regex-set", "fallback-where-type-set", "operator-where-regex-family", "operator-where-regex-block-state", "operator-where-regex-collection", "operator-where-type-family"],
+      "fallbackCases": ["fallback-where-presence-set"]
     },
     { "feature": "Write-Error", "nativeCases": ["write-error", "write-error-continue", "write-error-stop", "write-error-suppressed", "write-error-merged"], "fallbackCases": [] },
     { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] }
@@ -289,10 +308,22 @@
       "fallbackCases": []
     },
     {
-      "feature": "Where-Object parameter sets beyond the qualified 25-set family",
-      "reason": "The pinned oracle exposes 32 sets. Code-present families are ScriptBlockSet, eight membership, four wildcard and twelve comparison property sets, with qualified native-required examples. Four regex sets, Is/IsNot, and presence/Not remain explicit gaps. Full InputObject/common-parameter/default implicit-EQ/omitted-Value/false-operator-switch parity is not claimed. The historical fallback-where-comparison-set ID now requires Native after the shared comparison/binding implementation; its source is unchanged.",
+      "feature": "Where-Object parameter sets beyond the qualified 31-set family",
+      "reason": "The pinned oracle exposes 32 sets. ScriptBlockSet, eight membership, four wildcard, twelve comparison, four bounded regex and Is/IsNot property sets have native-required examples. Presence/Not remains a gap. Full InputObject/common-parameter/default implicit-EQ/omitted-Value/false-operator-switch parity is not claimed. Historical fallback-where-comparison-set, fallback-where-regex-set and fallback-where-type-set IDs now require Native; their sources are unchanged.",
       "specification": ["src\\frontend.rs", "src\\eval.rs", "pwsh-cmdlet-parameter-reference.json (offline development reference)"],
-      "fallbackCases": ["fallback-where-regex-set", "fallback-where-type-set", "fallback-where-presence-set"]
+      "fallbackCases": ["fallback-where-presence-set"]
+    },
+    {
+      "feature": "regex engine, culture and capture proof boundaries",
+      "reason": "Only the bounded printable-ASCII primitive domain is admitted. Unsupported constructs are rejected throughout the source, including nested/dead branches, before effects. Real oracle contracts separately demonstrate final-LF anchor, UTF-16 dot, Unicode class and Turkish-I differences. Scalar success updates Matches in the evaluator, not by replay or proof-time state. Capture reads require proven initialization; captured strings cannot become a guessed regex/domain proof. An operator runtime resource-failure contract verifies auto mode never replays the invocation.",
+      "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\eval.rs", "tests\\operators_contract.rs", "https://docs.rs/regex/1/regex/bytes/struct.RegexBuilder.html", "https://learn.microsoft.com/dotnet/standard/base-types/grouping-constructs-in-regular-expressions"],
+      "fallbackCases": ["fallback-regex-backreference", "fallback-regex-lookahead-dead", "fallback-regex-options-nested", "fallback-regex-repeated-captures", "fallback-regex-unicode-fold", "fallback-regex-unicode-pattern", "fallback-regex-utf16-dot", "fallback-regex-final-newline", "fallback-regex-invalid", "fallback-regex-uninitialized-captures", "fallback-regex-skipped-initialization", "fallback-regex-capture-proof", "fallback-regex-operand-mutation"]
+    },
+    {
+      "feature": "closed-model type provenance",
+      "reason": "Static type-name recognition is not CLR emulation. Primitive/container/wide-int cases are qualified; Int32-range integer provenance for int/long queries and unknown CLR types delegate. Records are not labeled PSCustomObjects; unproven rich-object identities remain excluded.",
+      "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
+      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unknown-clr"]
     },
     {
       "feature": "membership domains and coercions",

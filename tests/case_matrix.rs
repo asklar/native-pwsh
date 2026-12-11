@@ -61,23 +61,27 @@ fn shared_case_matrix_matches_pwsh_without_fallback_masking_native_gaps() {
                         }
                     }
                 }
-                if matches!(
-                    case.id,
-                    "fallback-throw-once"
-                        | "fallback-dotnet-once"
-                        | "fallback-unknown-select-property"
-                        | "fallback-membership-unicode"
-                        | "fallback-membership-numeric-format"
-                        | "fallback-like-invalid-bracket"
-                        | "fallback-like-invalid-range"
-                        | "fallback-where-comparison-set"
-                        | "fallback-where-regex-set"
-                        | "fallback-where-type-set"
-                        | "fallback-where-presence-set"
-                        | "fallback-select-calculated-property"
-                        | "native-error-no-replay"
-                        | "cli-fallback-source"
-                ) {
+                if case.id.starts_with("fallback-regex-")
+                    || case.id.starts_with("fallback-type-")
+                    || case.id == "regex-native-error-no-replay"
+                    || matches!(
+                        case.id,
+                        "fallback-throw-once"
+                            | "fallback-dotnet-once"
+                            | "fallback-unknown-select-property"
+                            | "fallback-membership-unicode"
+                            | "fallback-membership-numeric-format"
+                            | "fallback-like-invalid-bracket"
+                            | "fallback-like-invalid-range"
+                            | "fallback-where-comparison-set"
+                            | "fallback-where-regex-set"
+                            | "fallback-where-type-set"
+                            | "fallback-where-presence-set"
+                            | "fallback-select-calculated-property"
+                            | "native-error-no-replay"
+                            | "cli-fallback-source"
+                    )
+                {
                     for (backend, observation) in [("native", &native), ("pwsh", &pwsh)] {
                         let trace = &observation.filesystem["work\\trace.txt"]["bytes"];
                         let expected = serde_json::json!(b"once\r\n".as_slice());
@@ -129,6 +133,41 @@ fn shared_case_matrix_matches_pwsh_without_fallback_masking_native_gaps() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+#[test]
+fn shared_regex_and_type_operator_cases_match_the_pinned_oracle() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    let mut failures = Vec::new();
+    for case in cases().iter().filter(|case| {
+        matches!(case.feature, "language:regex" | "language:types")
+            || case.id.starts_with("operator-where-")
+            || matches!(
+                case.id,
+                "fallback-where-regex-set" | "fallback-where-type-set"
+            )
+    }) {
+        let native = sandbox.run(executable, case, Backend::Native).unwrap();
+        let pwsh = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        if let Err(error) = compare(case, &native, &pwsh) {
+            failures.push(error);
+        }
+        if case.source.starts_with("'once'") {
+            for observation in [&native, &pwsh] {
+                assert_eq!(
+                    observation.filesystem["work\\trace.txt"]["bytes"],
+                    serde_json::json!(b"once\r\n".as_slice()),
+                    "{}: prefix must execute exactly once",
+                    case.id
+                );
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        }
+    }
 }
 
 #[test]

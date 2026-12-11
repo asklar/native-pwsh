@@ -6,6 +6,7 @@ pub(crate) mod formatter;
 pub(crate) mod frontend;
 pub(crate) mod intrinsics;
 pub mod model;
+pub(crate) mod operators;
 pub mod process;
 pub(crate) mod sinks;
 

@@ -23,6 +23,12 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
             "where-object" => (
                 &[
                     ("filterscript", Value),
+                    ("match", Switch),
+                    ("notmatch", Switch),
+                    ("cmatch", Switch),
+                    ("cnotmatch", Switch),
+                    ("is", Switch),
+                    ("isnot", Switch),
                     ("property", Value),
                     ("value", Value),
                     ("contains", Switch),
@@ -389,6 +395,30 @@ impl Evaluator<'_> {
         wildcard(left, operator, pattern)
     }
 
+    fn test_regex(
+        &mut self,
+        left: &Value,
+        operator: BinaryOp,
+        pattern: &Value,
+    ) -> Result<Value, EngineError> {
+        let (_, bytes) = size(left, self.context.limits.max_depth)?;
+        let work = bytes
+            .checked_mul(pattern.text()?.len().max(1))
+            .ok_or_else(|| EngineError::new("regex step limit exceeded"))?;
+        self.steps = self
+            .steps
+            .checked_add(work)
+            .filter(|steps| *steps <= self.context.limits.max_steps)
+            .ok_or_else(|| EngineError::new("regex step limit exceeded"))?;
+        self.context.check_cancelled()?;
+        let (value, captures) = crate::operators::regex(left, operator, pattern)?;
+        self.account(&value)?;
+        if let Some(captures) = captures {
+            self.assign(&Variable::Local("matches".into()), captures)?;
+        }
+        Ok(value)
+    }
+
     fn where_property(
         &mut self,
         args: &BoundArgs,
@@ -404,7 +434,11 @@ impl Evaluator<'_> {
             let value = self
                 .adapted_property(item, &property)?
                 .unwrap_or(Value::Null);
-            let matches = if matches!(
+            let matches = if crate::operators::is_regex(operator) {
+                truth(&self.test_regex(&value, operator, &needle)?)
+            } else if matches!(operator, BinaryOp::Is | BinaryOp::IsNot) {
+                truth(&crate::operators::type_test(&value, operator, &needle)?)
+            } else if matches!(
                 operator,
                 BinaryOp::Like | BinaryOp::NotLike | BinaryOp::CLike | BinaryOp::CNotLike
             ) {
@@ -743,6 +777,10 @@ impl Evaluator<'_> {
                 let value = self.expression(expression)?;
                 let index = self.expression(index)?;
                 match value {
+                    Value::Object(ref object) if object.kind == ObjectKind::RegexCaptures => {
+                        let value = crate::operators::capture_index(object, &index)?;
+                        self.clone_value(&value)
+                    }
                     Value::Record(_) => match value.property(&index.text()?) {
                         Some(value) => self.clone_value(value),
                         None => Ok(Value::Null),
@@ -814,6 +852,13 @@ impl Evaluator<'_> {
                 }
                 let right = self.expression(right)?;
                 match operator {
+                    BinaryOp::Match
+                    | BinaryOp::NotMatch
+                    | BinaryOp::CMatch
+                    | BinaryOp::CNotMatch => self.test_regex(&left, *operator, &right),
+                    BinaryOp::Is | BinaryOp::IsNot => {
+                        crate::operators::type_test(&left, *operator, &right)
+                    }
                     BinaryOp::And | BinaryOp::Or => Ok(Value::Bool(truth(&right))),
                     BinaryOp::Add | BinaryOp::Subtract => self.arithmetic(left, *operator, right),
                     BinaryOp::Contains
@@ -1511,6 +1556,12 @@ pub(crate) fn where_filter(args: &BoundArgs) -> Result<(String, BinaryOp, Value)
     let mut selected = None;
     for (name, operator) in [
         ("contains", BinaryOp::Contains),
+        ("match", BinaryOp::Match),
+        ("notmatch", BinaryOp::NotMatch),
+        ("cmatch", BinaryOp::CMatch),
+        ("cnotmatch", BinaryOp::CNotMatch),
+        ("is", BinaryOp::Is),
+        ("isnot", BinaryOp::IsNot),
         ("notcontains", BinaryOp::NotContains),
         ("in", BinaryOp::In),
         ("notin", BinaryOp::NotIn),
@@ -1980,7 +2031,7 @@ fn ps_string(value: &Value) -> Result<String, EngineError> {
                 .ok_or_else(|| EngineError::new("PathInfo conversion requires Path"))?
                 .text(),
             ObjectKind::Measure => Ok("Microsoft.PowerShell.Commands.GenericMeasureInfo".into()),
-            ObjectKind::Match => Err(EngineError::new(
+            ObjectKind::Match | ObjectKind::RegexCaptures => Err(EngineError::new(
                 "MatchInfo wildcard conversion is not admitted",
             )),
         },
@@ -2170,6 +2221,9 @@ fn arithmetic(left: Value, operator: BinaryOp, right: Value) -> Result<Value, En
 
 fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
     match (value, name.to_ascii_lowercase().as_str()) {
+        (Value::Object(object), "count") if object.kind == ObjectKind::RegexCaptures => {
+            Ok(Value::Int(object.fields.len() as i64))
+        }
         (Value::Array(values), "count" | "length") => i64::try_from(values.len())
             .map(Value::Int)
             .map_err(|_| EngineError::new("array is too long")),

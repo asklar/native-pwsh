@@ -440,6 +440,12 @@ impl<'a> Lexer<'a> {
                     }
                     match word.to_ascii_lowercase().as_str() {
                         "-eq" | "-ieq" => TokenKind::Operator(BinaryOp::Eq),
+                        "-match" | "-imatch" => TokenKind::Operator(BinaryOp::Match),
+                        "-notmatch" | "-inotmatch" => TokenKind::Operator(BinaryOp::NotMatch),
+                        "-cmatch" => TokenKind::Operator(BinaryOp::CMatch),
+                        "-cnotmatch" => TokenKind::Operator(BinaryOp::CNotMatch),
+                        "-is" => TokenKind::Operator(BinaryOp::Is),
+                        "-isnot" => TokenKind::Operator(BinaryOp::IsNot),
                         "-ne" | "-ine" => TokenKind::Operator(BinaryOp::Ne),
                         "-gt" | "-igt" => TokenKind::Operator(BinaryOp::Gt),
                         "-ge" | "-ige" => TokenKind::Operator(BinaryOp::Ge),
@@ -538,6 +544,12 @@ fn valid_identifier(name: &str) -> bool {
 fn predicate_parameter(operator: BinaryOp) -> Option<&'static str> {
     Some(match operator {
         BinaryOp::Eq => "eq",
+        BinaryOp::Match => "match",
+        BinaryOp::NotMatch => "notmatch",
+        BinaryOp::CMatch => "cmatch",
+        BinaryOp::CNotMatch => "cnotmatch",
+        BinaryOp::Is => "is",
+        BinaryOp::IsNot => "isnot",
         BinaryOp::Ne => "ne",
         BinaryOp::Gt => "gt",
         BinaryOp::Ge => "ge",
@@ -997,6 +1009,8 @@ impl Parser {
                                 matches!(
                                     name,
                                     "contains"
+                                        | "match"
+                                        | "notmatch"
                                         | "notcontains"
                                         | "in"
                                         | "notin"
@@ -1023,7 +1037,17 @@ impl Parser {
                 }
             }
             let begin = self.cursor;
-            arguments.push(Argument::Positional(self.argument_expression()?));
+            let argument = if crate::intrinsics::canonical(&name) == "where-object"
+                && self.kind() == &TokenKind::Bracket
+                && arguments.iter().any(|arg| {
+                    matches!(arg,
+                    Argument::Named(name, _) if matches!(name.as_str(), "is" | "isnot"))
+                }) {
+                self.type_literal()?
+            } else {
+                self.argument_expression()?
+            };
+            arguments.push(Argument::Positional(argument));
             if self.tokens[self.cursor - 1].end == self.tokens[self.cursor].start
                 && !self.end_statement()
                 && !matches!(self.kind(), TokenKind::Pipe | TokenKind::Redirect(..))
@@ -1087,6 +1111,18 @@ impl Parser {
     fn expression(&mut self, minimum: u8) -> Result<Expr, Unsupported> {
         self.nested(|parser| parser.expression_inner(minimum))
     }
+    fn type_literal(&mut self) -> Result<Expr, Unsupported> {
+        self.expect(&TokenKind::Bracket)?;
+        let TokenKind::Word(mut name) = self.next() else {
+            return Err(self.error("expected a static type name"));
+        };
+        if self.eat(&TokenKind::Bracket) {
+            self.expect(&TokenKind::EndBracket)?;
+            name.push_str("[]");
+        }
+        self.expect(&TokenKind::EndBracket)?;
+        Ok(Expr::Literal(Value::String(name)))
+    }
     fn expression_inner(&mut self, minimum: u8) -> Result<Expr, Unsupported> {
         let mut left = if self.eat(&TokenKind::Not) {
             Expr::Unary(UnaryOp::Not, Box::new(self.expression(6)?))
@@ -1132,7 +1168,13 @@ impl Parser {
             }
             self.next();
             self.separators();
-            let right = self.expression(precedence + 1)?;
+            let right = if matches!(op, Some(BinaryOp::Is | BinaryOp::IsNot))
+                && self.kind() == &TokenKind::Bracket
+            {
+                self.type_literal()?
+            } else {
+                self.expression(precedence + 1)?
+            };
             left = if let Some(op) = op {
                 Expr::Binary(Box::new(left), op, Box::new(right))
             } else {
@@ -1310,6 +1352,9 @@ fn pure_status_tail(
         locals: &BTreeMap<String, Shape>,
         constants: &BTreeMap<String, Value>,
     ) -> bool {
+        if expr_has_regex(value) {
+            return false;
+        }
         let value = ungroup(value);
         match value {
             Expr::Literal(value) => scalar(value),
@@ -1445,6 +1490,25 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
 }
 
 impl Validator<'_> {
+    fn prove_regex(
+        &mut self,
+        left: &Value,
+        operator: BinaryOp,
+        right: &Value,
+    ) -> Result<(), Unsupported> {
+        if crate::operators::insensitive(operator) {
+            crate::eval::validate_wildcard_profile(self.context)
+                .map_err(|error| Unsupported::new(error.message))?;
+        }
+        let (_, captures) = crate::operators::regex(left, operator, right)
+            .map_err(|error| Unsupported::new(error.message))?;
+        if captures.is_some() {
+            // This is only an initialization fact, never a folded capture value.
+            self.constants
+                .insert("proof:matches".into(), Value::Bool(true));
+        }
+        Ok(())
+    }
     fn prove_membership(
         &self,
         left: &Expr,
@@ -1572,6 +1636,7 @@ impl Validator<'_> {
         let old_row = self.current_object_row;
         let old_item = self.constants.remove("_");
         let old_alias = self.constants.remove("psitem");
+        let matches_initialized = self.constants.contains_key("proof:matches");
         let result = (|| {
             if let Some(value) = proven {
                 let values = match value {
@@ -1581,6 +1646,9 @@ impl Validator<'_> {
                 };
                 let mut shape = None;
                 for value in values {
+                    if !matches_initialized {
+                        self.constants.remove("proof:matches");
+                    }
                     let cost = proof_value_cost(value, MAX_PROOF_VALUE, 0)
                         .and_then(|bytes| bytes.checked_mul(2))
                         .ok_or_else(|| Unsupported::new("callback value proof budget exceeded"))?;
@@ -1622,7 +1690,7 @@ impl Validator<'_> {
     }
 
     fn validate_property_filter(
-        &self,
+        &mut self,
         args: &Arguments<'_>,
         input: Shape,
         proven: Option<&Value>,
@@ -1660,6 +1728,12 @@ impl Validator<'_> {
         }
         let (property, operator, value) =
             crate::eval::where_filter(&bound).map_err(|error| Unsupported::new(error.message))?;
+        if crate::operators::is_regex(operator) {
+            self.prove_regex(&Value::Array(Vec::new()), operator, &value)?;
+        } else if matches!(operator, BinaryOp::Is | BinaryOp::IsNot) {
+            crate::operators::type_test(&Value::Null, operator, &value)
+                .map_err(|error| Unsupported::new(error.message))?;
+        }
         if is_wildcard(operator) {
             crate::eval::validate_wildcard_profile(self.context)
                 .map_err(|error| Unsupported::new(error.message))?;
@@ -1681,7 +1755,12 @@ impl Validator<'_> {
                 })?;
                 let left = crate::eval::adapted_membership_property(input, &property)
                     .map_err(|error| Unsupported::new(error.message))?;
-                if is_membership(operator) {
+                if crate::operators::is_regex(operator) {
+                    self.prove_regex(&left, operator, &value)?;
+                } else if matches!(operator, BinaryOp::Is | BinaryOp::IsNot) {
+                    crate::operators::type_test(&left, operator, &value)
+                        .map_err(|error| Unsupported::new(error.message))?;
+                } else if is_membership(operator) {
                     crate::eval::membership(&left, operator, &value)
                         .map_err(|error| Unsupported::new(error.message))?;
                 } else if is_comparison(operator) {
@@ -1975,6 +2054,15 @@ impl Validator<'_> {
             return Ok(Shape::Scalar);
         };
         let name = name.to_ascii_lowercase();
+        if name == "matches" {
+            return if !assigning && self.constants.contains_key("proof:matches") {
+                Ok(Shape::Unknown)
+            } else {
+                Err(Unsupported::new(
+                    "$Matches requires proven scalar initialization; assignment is not qualified",
+                ))
+            };
+        }
         if matches!(name.as_str(), "_" | "psitem") {
             if assigning {
                 return Err(Unsupported::new(
@@ -2120,6 +2208,16 @@ impl Validator<'_> {
             }
             Expr::Member(value, name) => {
                 let base_shape = self.expr(value)?;
+                if matches!(ungroup(value), Expr::Variable(Variable::Local(name)) if name == "matches")
+                {
+                    if !matches!(name.to_ascii_lowercase().as_str(), "count" | "length") {
+                        return Err(Unsupported::new(
+                            "named captures require dictionary indexing, not member adaptation",
+                        ));
+                    }
+                    self.depth -= 1;
+                    return Ok(Shape::Scalar);
+                }
                 if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "gettype"
@@ -2189,6 +2287,18 @@ impl Validator<'_> {
             Expr::Index(value, index) => {
                 let shape = self.expr(value)?;
                 self.expr(index)?;
+                if matches!(ungroup(value), Expr::Variable(Variable::Local(name)) if name == "matches")
+                {
+                    if !matches!(constant_expr(index, &self.constants), Some(Value::Int(_)))
+                        && !matches!(constant_expr(index, &self.constants), Some(Value::String(key)) if key.is_ascii())
+                    {
+                        return Err(Unsupported::new(
+                            "capture index must be a static integer or string",
+                        ));
+                    }
+                    self.depth -= 1;
+                    return Ok(Shape::Scalar);
+                }
                 if matches!(value.as_ref(), Expr::Array(values) if values.len() == 1)
                     && matches!(index.as_ref(), Expr::Literal(Value::Int(0)))
                 {
@@ -2231,8 +2341,36 @@ impl Validator<'_> {
             }
             Expr::Binary(left, op, right) => {
                 let left_shape = self.expr(left)?;
+                let initialized = self.constants.get("proof:matches").cloned();
                 let right_shape = self.expr(right)?;
-                if is_comparison(*op) {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    self.constants.remove("proof:matches");
+                    if let Some(value) = initialized {
+                        self.constants.insert("proof:matches".into(), value);
+                    }
+                }
+                if crate::operators::is_regex(*op) {
+                    if expr_mutates_bindings(left) || expr_mutates_bindings(right) {
+                        return Err(Unsupported::new("regex operands cannot mutate bindings"));
+                    }
+                    let left = constant_expr(left, &self.constants)
+                        .ok_or_else(|| Unsupported::new("regex input must be statically proven"))?;
+                    let right = constant_expr(right, &self.constants).ok_or_else(|| {
+                        Unsupported::new("regex pattern must be statically proven")
+                    })?;
+                    self.prove_regex(&left, *op, &right)?;
+                } else if matches!(op, BinaryOp::Is | BinaryOp::IsNot) {
+                    if expr_mutates_bindings(left) || expr_mutates_bindings(right) {
+                        return Err(Unsupported::new("type operands cannot mutate bindings"));
+                    }
+                    let left = constant_expr(left, &self.constants)
+                        .ok_or_else(|| Unsupported::new("type input must be statically proven"))?;
+                    let right = constant_expr(right, &self.constants).ok_or_else(|| {
+                        Unsupported::new("type name must be statically recognized")
+                    })?;
+                    crate::operators::type_test(&left, *op, &right)
+                        .map_err(|error| Unsupported::new(error.message))?;
+                } else if is_comparison(*op) {
                     self.prove_comparison(left, *op, right)?;
                 } else if is_membership(*op) {
                     self.prove_membership(left, *op, right)?;
@@ -2356,7 +2494,8 @@ impl Validator<'_> {
                         ));
                     }
                     self.incoming_object_rows = object_rows;
-                    self.command(
+                    let matches_initialized = self.constants.contains_key("proof:matches");
+                    let shape = self.command(
                         command,
                         shape,
                         index > 0,
@@ -2365,7 +2504,13 @@ impl Validator<'_> {
                             && pipeline.redirections.is_empty(),
                         proven_input.as_ref(),
                         merged_write_error,
-                    )?
+                    )?;
+                    // Proven pipeline input is an over-approximation after
+                    // filtering. Do not infer that a callback actually ran.
+                    if !matches_initialized {
+                        self.constants.remove("proof:matches");
+                    }
+                    shape
                 }
             };
             if matches!(stage, Stage::Command(command) if crate::intrinsics::canonical(&command.name) == "where-object")
@@ -2599,6 +2744,17 @@ impl Validator<'_> {
         if name == "sort-object" || (name == "measure-object" && args.literal_flag("sum")) {
             return Err(Unsupported::new(
                 "sorting and sums require a future statically proven input-domain plan",
+            ));
+        }
+        if args.positional.len() + args.named.len() > 1
+            && args
+                .positional
+                .iter()
+                .chain(args.named.values())
+                .any(|expr| !matches!(expr, Expr::Block(_)) && expr_has_regex(expr))
+        {
+            return Err(Unsupported::new(
+                "multiple arguments with regex effects require an evaluation-order plan",
             ));
         }
         for expr in args.positional.iter().chain(args.named.values()) {
@@ -3041,6 +3197,7 @@ fn value_shape(value: &Value) -> Shape {
             ObjectKind::Selected => Shape::SelectedRecord,
             ObjectKind::Measure => Shape::MeasureRecord,
             ObjectKind::Match => Shape::MatchRecord,
+            ObjectKind::RegexCaptures => Shape::Unknown,
         },
         Value::Record(fields) => {
             if fields
@@ -3514,6 +3671,52 @@ fn expr_mutates_bindings(value: &Expr) -> bool {
     }
 }
 
+fn expr_has_regex(value: &Expr) -> bool {
+    fn script(value: &Script) -> bool {
+        value.statements.iter().any(|statement| match statement {
+            Statement::Pipeline(value) => pipeline(value),
+            Statement::Assignment { value, .. } => script(value),
+            Statement::If {
+                branches,
+                otherwise,
+            } => {
+                branches
+                    .iter()
+                    .any(|(condition, body)| expr_has_regex(condition) || script(body))
+                    || script(otherwise)
+            }
+            Statement::Foreach { iterable, body, .. } => expr_has_regex(iterable) || script(body),
+            Statement::Return(value) => value.as_ref().is_some_and(|value| pipeline(value)),
+            Statement::Exit(value) => value.as_ref().is_some_and(expr_has_regex),
+        })
+    }
+    fn pipeline(value: &Pipeline) -> bool {
+        value.stages.iter().any(|stage| match stage {
+            Stage::Expression(value) => expr_has_regex(value),
+            Stage::Block(value) => script(value),
+            Stage::Command(command) => command.arguments.iter().any(|argument| match argument {
+                Argument::Positional(value) | Argument::Named(_, Some(value)) => expr_has_regex(value),
+                _ => false,
+            }),
+        }) || value.redirections.iter().any(|redirect|
+            matches!(&redirect.target, RedirectTarget::File(value) if expr_has_regex(value)))
+    }
+    match value {
+        Expr::Binary(_, operator, _) if crate::operators::is_regex(*operator) => true,
+        Expr::Binary(left, _, right) | Expr::Index(left, right) => {
+            expr_has_regex(left) || expr_has_regex(right)
+        }
+        Expr::Member(value, _) | Expr::Unary(_, value) => expr_has_regex(value),
+        Expr::Array(values) => values.iter().any(expr_has_regex),
+        Expr::Hashtable(values) => values.iter().any(|(_, value)| expr_has_regex(value)),
+        Expr::Interpolated(parts) => parts
+            .iter()
+            .any(|part| matches!(part, StringPart::Expression(value) if expr_has_regex(value))),
+        Expr::Subexpression(value) | Expr::Collect(value) | Expr::Block(value) => script(value),
+        _ => false,
+    }
+}
+
 fn proof_value_cost(value: &Value, limit: usize, depth: usize) -> Option<usize> {
     if depth >= MAX_DEPTH || limit < PROOF_NODE_BYTES {
         return None;
@@ -3839,6 +4042,23 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             &constant_expr(right, constants)?,
         )
         .ok(),
+        Expr::Binary(left, operator, right) if crate::operators::is_regex(*operator) => {
+            crate::operators::regex(
+                &constant_expr(left, constants)?,
+                *operator,
+                &constant_expr(right, constants)?,
+            )
+            .ok()
+            .map(|(value, _)| value)
+        }
+        Expr::Binary(left, operator @ (BinaryOp::Is | BinaryOp::IsNot), right) => {
+            crate::operators::type_test(
+                &constant_expr(left, constants)?,
+                *operator,
+                &constant_expr(right, constants)?,
+            )
+            .ok()
+        }
         Expr::Member(value, name) => {
             let value = constant_expr(value, constants)?;
             if let Some(value) = value.property(name) {
@@ -3991,8 +4211,10 @@ fn comparison_kind(
 }
 
 fn stage_is_effect_free(stage: &Stage, constants: &BTreeMap<String, Value>) -> bool {
-    let safe_expr =
-        |expr: &Expr| matches!(expr, Expr::Variable(_)) || constant_expr(expr, constants).is_some();
+    let safe_expr = |expr: &Expr| {
+        !expr_has_regex(expr)
+            && (matches!(expr, Expr::Variable(_)) || constant_expr(expr, constants).is_some())
+    };
     match stage {
         Stage::Expression(expr) => safe_expr(expr),
         Stage::Command(command) => {
@@ -4475,6 +4697,8 @@ mod tests {
             "'text' -like '['",
             "'text' -like '[z-a]'",
             "Where-Object -Property Tags -Contains 'x'",
+            "'text' -match 't(?=ext)'",
+            "1 -is [int]",
         ] {
             let source = format!("'prefix'; {tail}");
             assert!(
@@ -4482,13 +4706,7 @@ mod tests {
                 "{source}"
             );
         }
-        for source in [
-            "'text' -match 't.*'",
-            "'text' -replace 'x','y'",
-            "1 -is [int]",
-        ] {
-            assert!(parse(source).is_err(), "{source}");
-        }
+        assert!(parse("'text' -replace 'x','y'").is_err());
     }
 
     #[test]
@@ -4736,7 +4954,7 @@ mod tests {
             "foo @args",
             "foo --%",
             "1..3",
-            "1 -match 'x'",
+            "1 -replace 'x'",
             "$x++",
             "a\"b\"",
             "foreach ($x 1) {}",
