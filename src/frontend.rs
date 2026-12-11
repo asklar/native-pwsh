@@ -1472,6 +1472,9 @@ impl Parser {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     Scalar,
+    Text,
+    Integer,
+    Boolean,
     FlatRecord,
     ProfileRecord,
     FileRecord,
@@ -1493,6 +1496,8 @@ fn combine(left: Shape, right: Shape) -> Shape {
         Shape::SelectedStrings(left & right)
     } else if left == right {
         left
+    } else if scalar_shape(left) && scalar_shape(right) {
+        Shape::Scalar
     } else if matches!(left, Shape::Block | Shape::Unknown | Shape::JsonData)
         || matches!(right, Shape::Block | Shape::Unknown | Shape::JsonData)
     {
@@ -1525,8 +1530,16 @@ fn display_mask(shape: Shape) -> u8 {
 }
 
 fn text_shape(shape: Shape) -> bool {
-    matches!(shape, Shape::Scalar | Shape::ErrorRecord)
+    scalar_shape(shape)
+        || matches!(shape, Shape::ErrorRecord)
         || matches!(shape, Shape::Mixed(mask) if mask & !64 == 0)
+}
+
+fn scalar_shape(shape: Shape) -> bool {
+    matches!(
+        shape,
+        Shape::Scalar | Shape::Text | Shape::Integer | Shape::Boolean
+    )
 }
 
 fn external_statement(statement: &Statement) -> bool {
@@ -1563,7 +1576,7 @@ fn pure_status_tail(
         match value {
             Expr::Literal(value) => scalar(value),
             Expr::Variable(Variable::Local(name)) => {
-                locals.get(name).copied().unwrap_or(Shape::Scalar) == Shape::Scalar
+                scalar_shape(locals.get(name).copied().unwrap_or(Shape::Scalar))
             }
             Expr::Unary(_, value) => expr(value, locals, constants),
             Expr::Binary(left, _, right) => {
@@ -2467,7 +2480,7 @@ impl Validator<'_> {
                         ));
                     }
                     if let Some(value) = value {
-                        if self.expr(value)? != Shape::Scalar
+                        if !scalar_shape(self.expr(value)?)
                             || !(matches!(constant_expr(value, &self.constants), Some(Value::Int(value)) if i32::try_from(value).is_ok())
                                 || (self.externals > 0
                                     && matches!(value, Expr::Variable(Variable::Local(name)) if name == "lastexitcode")))
@@ -2654,7 +2667,7 @@ impl Validator<'_> {
                         ));
                     }
                     let shape = self.expr(value)?;
-                    flat &= shape == Shape::Scalar;
+                    flat &= scalar_shape(shape);
                     supported &= !matches!(shape, Shape::Unknown | Shape::Block | Shape::JsonData);
                 }
                 if !supported {
@@ -2760,7 +2773,7 @@ impl Validator<'_> {
                     || (self.array_expr(value)
                         && matches!(name.to_ascii_lowercase().as_str(), "count" | "length"))
                 {
-                    Shape::Scalar
+                    runtime_property(base_shape, name).unwrap_or(Shape::Integer)
                 } else {
                     return Err(Unsupported::new(
                         "property is not proven to be an implemented data field",
@@ -3093,16 +3106,6 @@ impl Validator<'_> {
                     .ok()
                 }
                 Stage::Command(command)
-                    if !self.filesystem_changed
-                        && !self.lookup_changed
-                        && matches!(
-                            crate::intrinsics::canonical(&command.name).as_str(),
-                            "get-content" | "get-childitem" | "get-item"
-                        ) =>
-                {
-                    prove_read_command(command, self.context, &self.constants).ok()
-                }
-                Stage::Command(command)
                     if matches!(
                         crate::intrinsics::canonical(&command.name).as_str(),
                         "convertto-json" | "convertfrom-json"
@@ -3207,7 +3210,7 @@ impl Validator<'_> {
     }
 
     fn display(&mut self, shape: Shape) -> Result<(), Unsupported> {
-        if shape == Shape::Scalar {
+        if scalar_shape(shape) {
             return Ok(());
         }
         if shape == Shape::JsonData {
@@ -3412,7 +3415,11 @@ impl Validator<'_> {
                 let mut blocks = Vec::new();
                 calculation_blocks(expr, &mut blocks)?;
                 for block in blocks {
-                    self.validate_callback(block, input, proven_input)?;
+                    if proven_input.is_some() {
+                        self.validate_callback(block, input, proven_input)?;
+                    } else {
+                        runtime_calculation(block, input, &self.constants)?;
+                    }
                 }
                 continue;
             }
@@ -3681,7 +3688,7 @@ impl Validator<'_> {
             }
         }
         if matches!(name.as_str(), "set-content" | "add-content") {
-            if piped && input != Shape::Scalar {
+            if piped && !scalar_shape(input) {
                 return Err(Unsupported::new(
                     "record serialization to text is not implemented",
                 ));
@@ -3707,7 +3714,7 @@ impl Validator<'_> {
                         "content integer serialization is not in the string-only profile",
                     ));
                 }
-                if self.expr(value)? != Shape::Scalar {
+                if !scalar_shape(self.expr(value)?) {
                     return Err(Unsupported::new(
                         "record serialization to text is not implemented",
                     ));
@@ -3737,27 +3744,30 @@ impl Validator<'_> {
                     "Select-String file proof cannot follow filesystem or lookup mutations",
                 ));
             }
-            let input = match proven_input {
+            let values = match proven_input {
                 Some(Value::Array(values)) => values.as_slice(),
                 Some(value) => std::slice::from_ref(value),
                 None if file_input => &[],
+                None if input == Shape::Text => &[],
                 None => {
                     return Err(Unsupported::new(
                         "Select-String requires a bounded pipeline or file input proof",
                     ))
                 }
             };
-            let result = crate::intrinsics::execute(
-                "select-string",
-                &bound,
-                input,
-                &mut self.context.clone(),
-            )
-            .map_err(|error| Unsupported::new(error.message))?;
-            if !result.errors.is_empty() || !result.error_records.is_empty() {
-                return Err(Unsupported::new(
-                    "Select-String source requires diagnostic-free input",
-                ));
+            if !file_input && proven_input.is_some() {
+                let result = crate::intrinsics::execute(
+                    "select-string",
+                    &bound,
+                    values,
+                    &mut self.context.clone(),
+                )
+                .map_err(|error| Unsupported::new(error.message))?;
+                if !result.errors.is_empty() || !result.error_records.is_empty() {
+                    return Err(Unsupported::new(
+                        "Select-String source requires diagnostic-free input",
+                    ));
+                }
             }
         }
         if let Some(encoding) = args.named.get("encoding") {
@@ -3777,6 +3787,14 @@ impl Validator<'_> {
                         .iter()
                         .any(|key| args.literal_flag(key)) =>
             {
+                if proven_input.is_none() && piped {
+                    validate_runtime_transform(command, input, self.context, &self.constants)?;
+                    return Ok(if name == "sort-object" {
+                        input
+                    } else {
+                        Shape::MeasureRecord
+                    });
+                }
                 let empty = Value::Array(Vec::new());
                 let values = prove_transform_command(
                     command,
@@ -3791,6 +3809,10 @@ impl Validator<'_> {
                 })
             }
             "select-object" if calculated => {
+                if proven_input.is_none() {
+                    validate_runtime_projection(command, input, &self.constants)?;
+                    return Ok(Shape::SelectedRecord);
+                }
                 let values =
                     prove_transform_command(command, proven_input, self.context, &self.constants)?;
                 Ok(value_shape(&values))
@@ -3866,7 +3888,7 @@ impl Validator<'_> {
                         "expanded property is not an implemented data field",
                     ));
                 }
-                Ok(Shape::Scalar)
+                Ok(runtime_property(input, &property).unwrap_or(Shape::Scalar))
             }
             "select-object" => {
                 let property = validation_args
@@ -3922,10 +3944,11 @@ impl Validator<'_> {
                 }
             }
             "get-item" | "new-item" => Ok(Shape::FileRecord),
+            "get-content" => Ok(Shape::Text),
             "get-location" => Ok(Shape::PathRecord),
             "measure-object" => Ok(Shape::MeasureRecord),
             "get-childitem" => Ok(if args.literal_flag("name") {
-                Shape::Scalar
+                Shape::Text
             } else if crate::intrinsics::filesystem::names_are_ascii(
                 &validation_command,
                 self.context,
@@ -3935,7 +3958,7 @@ impl Validator<'_> {
                 Shape::FileRecord
             }),
             "resolve-path" => Ok(if args.literal_flag("relative") {
-                Shape::Scalar
+                Shape::Text
             } else {
                 Shape::PathRecord
             }),
@@ -4086,6 +4109,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
         return true;
     }
     match shape {
+        Shape::Text => name == "length",
         Shape::FileRecord | Shape::ProfileRecord => matches!(
             name.as_str(),
             "name" | "fullname" | "psiscontainer" | "length"
@@ -4466,27 +4490,145 @@ fn prove_transform_command(
         .map_err(|error| Unsupported::new(error.message))
 }
 
-fn prove_read_command(
+fn validate_runtime_transform(
     command: &Command,
+    input: Shape,
     context: &Context,
     constants: &BTreeMap<String, Value>,
-) -> Result<Value, Unsupported> {
+) -> Result<(), Unsupported> {
     let name = crate::intrinsics::canonical(&command.name);
-    if !matches!(name.as_str(), "get-content" | "get-childitem" | "get-item") {
-        return Err(Unsupported::new("proof command is not read-only"));
-    }
     let args = proof_arguments(command, constants)?;
-    let result = crate::intrinsics::execute(&name, &args, &[], &mut context.clone())
-        .map_err(|error| Unsupported::new(error.message))?;
-    if !result.errors.is_empty() || !result.error_records.is_empty() {
+    let properties =
+        crate::eval::property_names(&args).map_err(|error| Unsupported::new(error.message))?;
+    if name == "measure-object" && properties.len() > 1 {
+        return Err(Unsupported::new("only one measure property is supported"));
+    }
+    let kinds = if properties.is_empty() {
+        vec![Some(input)]
+    } else {
+        properties
+            .iter()
+            .map(|property| runtime_property(input, property))
+            .collect()
+    };
+    for kind in kinds {
+        match (name.as_str(), kind) {
+            ("sort-object", Some(Shape::Text)) => {
+                crate::intrinsics::filesystem::ordering_keys(&[], context)
+                    .map_err(|error| Unsupported::new(error.message))?;
+            }
+            ("sort-object", Some(Shape::Integer | Shape::Boolean)) => {}
+            ("measure-object", Some(Shape::Integer | Shape::Boolean)) => {}
+            _ => return Err(Unsupported::new("runtime transform requires closed homogeneous scalar fields; coercion needs a value proof")),
+        }
+    }
+    Ok(())
+}
+
+fn runtime_property(input: Shape, name: &str) -> Option<Shape> {
+    let name = name.to_ascii_lowercase();
+    match (input, name.as_str()) {
+        (Shape::FileRecord | Shape::ProfileRecord, "name" | "fullname")
+        | (Shape::PathRecord, "path" | "providerpath")
+        | (Shape::MatchRecord, "line" | "path") => Some(Shape::Text),
+        (Shape::FileRecord | Shape::ProfileRecord | Shape::Text, "length")
+        | (Shape::MeasureRecord, "count")
+        | (Shape::MatchRecord, "linenumber") => Some(Shape::Integer),
+        (Shape::FileRecord | Shape::ProfileRecord, "psiscontainer") => Some(Shape::Boolean),
+        (Shape::SelectedStrings(mask), _) if mask & selected_field(&name) != 0 => Some(Shape::Text),
+        _ => None,
+    }
+}
+
+fn runtime_calculation(
+    script: &Script,
+    input: Shape,
+    constants: &BTreeMap<String, Value>,
+) -> Result<Shape, Unsupported> {
+    fn kind(expr: &Expr, input: Shape, constants: &BTreeMap<String, Value>) -> Option<Shape> {
+        if let Some(value) = constant_expr(expr, constants) {
+            return match value {
+                Value::String(_) => Some(Shape::Text),
+                Value::Int(_) => Some(Shape::Integer),
+                Value::Bool(_) => Some(Shape::Boolean),
+                Value::Null | Value::NoOutput => Some(Shape::Scalar),
+                _ => None,
+            };
+        }
+        match expr {
+            Expr::Variable(Variable::Local(name)) if name == "_" || name == "psitem" => Some(input),
+            Expr::Member(value, name) => runtime_property(kind(value, input, constants)?, name),
+            Expr::Unary(UnaryOp::Not, value) => {
+                kind(value, input, constants)?;
+                Some(Shape::Boolean)
+            }
+            Expr::Unary(UnaryOp::Negate, value)
+                if kind(value, input, constants)? == Shape::Integer =>
+            {
+                Some(Shape::Integer)
+            }
+            Expr::Binary(left, op @ (BinaryOp::Add | BinaryOp::Subtract), right) => {
+                match (
+                    kind(left, input, constants)?,
+                    kind(right, input, constants)?,
+                ) {
+                    (Shape::Integer, Shape::Integer) => Some(Shape::Integer),
+                    (Shape::Text, right) if *op == BinaryOp::Add && scalar_shape(right) => {
+                        Some(Shape::Text)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Interpolated(parts)
+                if parts.iter().all(|part| match part {
+                    StringPart::Text(_) => true,
+                    StringPart::Expression(value) => {
+                        kind(value, input, constants).is_some_and(scalar_shape)
+                    }
+                }) =>
+            {
+                Some(Shape::Text)
+            }
+            _ => None,
+        }
+    }
+    let [Statement::Pipeline(pipeline)] = script.statements.as_slice() else {
         return Err(Unsupported::new(
-            "content domain proof requires diagnostic-free input",
+            "runtime calculation requires one pure expression",
+        ));
+    };
+    let [Stage::Expression(expression)] = pipeline.stages.as_slice() else {
+        return Err(Unsupported::new(
+            "runtime calculation requires one pure expression",
+        ));
+    };
+    kind(expression, input, constants).filter(|shape| scalar_shape(*shape))
+        .ok_or_else(|| Unsupported::new("calculation requires closed scalar types; value-sensitive operations need a value proof"))
+}
+
+fn validate_runtime_projection(
+    command: &Command,
+    input: Shape,
+    constants: &BTreeMap<String, Value>,
+) -> Result<(), Unsupported> {
+    let args = proof_arguments(command, constants)?;
+    if args.get("expandproperty").is_some() {
+        return Err(Unsupported::new(
+            "combined calculated and expanded projections are unsupported",
         ));
     }
-    let value = Value::Array(result.values);
-    proof_value_cost(&value, MAX_PROOF_VALUE, 0)
-        .ok_or_else(|| Unsupported::new("read proof value budget exceeded"))?;
-    Ok(value)
+    for (name, script) in
+        crate::eval::selection_properties(&args).map_err(|error| Unsupported::new(error.message))?
+    {
+        if let Some(script) = script {
+            runtime_calculation(&script, input, constants)?;
+        } else if runtime_property(input, &name).is_none() {
+            return Err(Unsupported::new(
+                "projection requires a closed scalar data field",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn printable_match_input(value: &Value) -> bool {
@@ -6468,7 +6610,7 @@ mod tests {
             "1,2 | Measure-Object -Average",
             "1,2 | ForEach-Object { Write-Output $_; 'effect' >> 'trace.txt' } | Select-Object -First 1",
             "$x=0; 1,2 | ForEach-Object { $x+=1 }; $x",
-            "Get-Content 'not-read' | Select-String -SimpleMatch -Quiet -Pattern 'x'",
+            "Get-Content 'not-read' | Measure-Object -Sum",
             "'x' | Select-String -SimpleMatch -Quiet -Pattern $pattern",
             "$env:NATIVE_FRONTEND_EFFECT='changed'; $(exit 1)",
             "$env:NATIVE_FRONTEND_EFFECT='changed'; $(return 1)",

@@ -1921,7 +1921,9 @@ impl Output for NativeOutput<'_> {
     }
 }
 
-fn selection_properties(args: &BoundArgs) -> Result<Vec<(String, Option<Script>)>, EngineError> {
+pub(crate) fn selection_properties(
+    args: &BoundArgs,
+) -> Result<Vec<(String, Option<Script>)>, EngineError> {
     let Some(value) = args.get("property").or_else(|| args.positional.first()) else {
         return Ok(Vec::new());
     };
@@ -2770,7 +2772,7 @@ pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
     }
 }
 
-fn property_names(args: &BoundArgs) -> Result<Vec<String>, EngineError> {
+pub(crate) fn property_names(args: &BoundArgs) -> Result<Vec<String>, EngineError> {
     if args.get("property").is_some() && !args.positional.is_empty() {
         return Err(EngineError::new("Property specified twice"));
     }

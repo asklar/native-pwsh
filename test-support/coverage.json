@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 545, "native": 477, "fallback": 68 },
+  "counts": { "total": 554, "native": 486, "fallback": 68 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -194,8 +194,8 @@
       { "command": "Select-String", "referenceParameterSets": 6, "missing": ["AllMatches", "Context", "Culture", "Exclude", "Include", "InputObject", "NoEmphasis"], "restriction": "Bounded ASCII SimpleMatch/qualified regex with List, NotMatch, Raw, Quiet and CaseSensitive over proven pipeline text or literal local files; file proofs cannot follow filesystem/location changes. No unrestricted .NET regex/CLR parity." },
       { "command": "ForEach-Object", "referenceParameterSets": 3, "missing": ["ArgumentList", "AsJob", "Begin", "End", "InputObject", "MemberName", "Parallel", "RemainingScripts", "ThrottleLimit", "TimeoutSeconds", "UseNewRunspace"], "restriction": "Qualified Process blocks only; no member invocation, parallelism, or runspace semantics." },
       { "command": "Select-Object", "referenceParameterSets": 4, "missing": ["CaseInsensitive", "ExcludeProperty", "Index", "Last", "Skip", "SkipIndex", "SkipLast", "Unique", "Wait"], "restriction": "Qualified Property/ExpandProperty/First, literal pure calculated projections and standalone bounded InputObject; effectful early-stop inputs remain gated." },
-      { "command": "Sort-Object", "referenceParameterSets": 3, "missing": ["Bottom", "CaseSensitive", "Culture", "Top"], "restriction": "Homogeneous primitive keys per column; scalar/property/multiple-property Stable, Descending and Unique ordering use pinned en-US ICU string keys. Observable property ties require Stable or Unique. Bounded source proofs include filesystem/content reads, not only constants. Standalone bounded InputObject preserves singleton array semantics." },
-      { "command": "Measure-Object", "referenceParameterSets": 2, "missing": ["AllStats", "Character", "IgnoreWhiteSpace", "Line", "StandardDeviation", "Word"], "restriction": "Count plus Sum/Minimum/Maximum and integral Average over bounded primitive integral/decimal-text/bool values with Int32-bounded inputs and running sums. Standalone bounded InputObject preserves singleton array semantics. Fractional averages and arbitrary floating-point inputs delegate." },
+      { "command": "Sort-Object", "referenceParameterSets": 3, "missing": ["Bottom", "CaseSensitive", "Culture", "Top"], "restriction": "Homogeneous primitive keys per column; scalar/property/multiple-property Stable, Descending and Unique ordering use pinned en-US ICU string keys. Runtime typed text/integer/bool and filesystem/property streams do not require content snapshots. Observable property ties require Stable or Unique. Scalar standalone InputObject is qualified; unorderable array keys delegate." },
+      { "command": "Measure-Object", "referenceParameterSets": 2, "missing": ["AllStats", "Character", "IgnoreWhiteSpace", "Line", "StandardDeviation", "Word"], "restriction": "Count plus Sum/Minimum/Maximum and integral Average over bounded primitive integral/decimal-text/bool values with Int32-bounded inputs and running sums. Runtime typed integer/bool fields need no content snapshots; string numeric coercion still needs a value proof. Standalone bounded InputObject preserves singleton array semantics. Fractional/large statistics remain guarded at runtime for typed inputs and delegate upfront for known unsupported constants." },
       { "command": "Write-Output", "referenceParameterSets": 1, "missing": [], "restriction": "InputObject/NoEnumerate names present does not imply arbitrary object conversion or every pipeline/cardinality form is admitted/tested." },
       { "command": "Write-Error", "referenceParameterSets": 3, "missing": ["Category", "CategoryActivity", "CategoryReason", "CategoryTargetName", "CategoryTargetType", "ErrorId", "ErrorRecord", "Exception", "RecommendedAction", "TargetObject"], "restriction": "Message plus qualified ErrorAction/errors/status/redirection, not exception/error-record construction or all three sets." },
       { "command": "Out-File", "referenceParameterSets": 2, "missing": ["Force", "NoClobber", "Width"], "restriction": "Qualified content/formatting/append/encoding forms; not width/overwrite policy parity." },
@@ -275,18 +275,18 @@
       "nativeCases": ["like-star", "like-question", "like-range-and-set", "like-backtick-escapes", "like-case-default", "like-case-insensitive", "like-case-sensitive", "like-null-and-empty", "like-string-collection", "like-collection-case-sensitive", "like-empty-collection"],
       "fallbackCases": ["fallback-like-invalid-bracket", "fallback-like-invalid-range"]
     },
-    { "feature": "Measure-Object", "nativeCases": ["measure-object-count", "measure-object-projection", "measure-sum-known-limitation", "v1-measure-options", "v1-measure-coercion", "v1-measure-bools", "v1-measure-null-property", "v1-measure-empty", "v1-measure-content", "v1-measure-files", "v1-measure-inputobject", "v1-measure-array-inputobject"], "fallbackCases": ["v1-measure-fractional-fallback", "v1-explicit-pipeline-fallback"] },
+    { "feature": "Measure-Object", "nativeCases": ["measure-object-count", "measure-object-projection", "measure-sum-known-limitation", "v1-measure-options", "v1-measure-coercion", "v1-measure-bools", "v1-measure-null-property", "v1-measure-empty", "v1-measure-content", "v1-measure-files", "v1-measure-inputobject", "v1-measure-array-inputobject", "v1-runtime-measure-wrapper", "v1-runtime-measure-callback"], "fallbackCases": ["v1-measure-fractional-fallback", "v1-explicit-pipeline-fallback"] },
     { "feature": "Move-Item", "nativeCases": ["move-item"], "fallbackCases": [] },
     { "feature": "New-Item", "nativeCases": ["new-item-file", "new-item-directory"], "fallbackCases": [] },
     { "feature": "Out-File", "nativeCases": ["out-file", "out-file-append"], "fallbackCases": [] },
     { "feature": "Remove-Item", "nativeCases": ["remove-item-file", "remove-item-tree"], "fallbackCases": [] },
     { "feature": "Rename-Item", "nativeCases": ["rename-item"], "fallbackCases": [] },
     { "feature": "Resolve-Path", "nativeCases": ["resolve-path-default", "resolve-path-property"], "fallbackCases": [] },
-    { "feature": "Select-Object", "nativeCases": ["select-object", "select-expand", "fallback-select-calculated-property", "v1-select-calculated-file", "v1-select-calculated-content", "v1-select-calculated-chain", "v1-select-inputobject"], "fallbackCases": ["v1-select-effect-fallback"] },
+    { "feature": "Select-Object", "nativeCases": ["select-object", "select-expand", "fallback-select-calculated-property", "v1-select-calculated-file", "v1-select-calculated-content", "v1-select-calculated-chain", "v1-select-inputobject", "v1-runtime-select-wrapper", "v1-runtime-select-length"], "fallbackCases": ["v1-select-effect-fallback"] },
     { "feature": "Select-String", "nativeCases": ["select-string-default", "select-string-property", "v1-string-regex", "v1-string-sensitive", "v1-string-notmatch", "v1-string-file", "v1-string-file-list", "v1-string-file-quiet", "v1-string-content", "v1-string-simple-file"], "fallbackCases": ["v1-string-regex-fallback", "v1-string-mutated-source-fallback"] },
     { "feature": "Set-Content", "nativeCases": ["set-content", "set-content-no-newline"], "fallbackCases": [] },
     { "feature": "Set-Location", "nativeCases": ["set-location", "set-location-glob-one", "set-location-glob-multiple", "set-location-glob-zero", "set-location-glob-files", "set-location-glob-mixed", "set-location-glob-intermediate", "set-location-escaped", "set-location-literal-brackets", "set-location-canonical-case", "set-location-error-no-replay", "set-location-glob-missing-parent", "set-location-glob-relative-content"], "fallbackCases": ["fallback-filesystem-set-location-after-write", "fallback-filesystem-set-location-after-location", "fallback-filesystem-set-location-invalid-class"] },
-    { "feature": "Sort-Object", "nativeCases": ["sort-object-known-limitation", "v1-sort-descending", "v1-sort-unique", "v1-sort-icu", "v1-sort-null", "v1-sort-property-stable", "v1-sort-multiple", "v1-sort-files", "v1-sort-content", "v1-sort-json", "v1-sort-inputobject", "v1-sort-output-input"], "fallbackCases": ["v1-sort-mixed-fallback"] },
+    { "feature": "Sort-Object", "nativeCases": ["sort-object-known-limitation", "v1-sort-descending", "v1-sort-unique", "v1-sort-icu", "v1-sort-null", "v1-sort-property-stable", "v1-sort-multiple", "v1-sort-files", "v1-sort-content", "v1-sort-json", "v1-sort-inputobject", "v1-sort-output-input", "v1-runtime-sort-wrapper", "v1-runtime-sort-created-content", "v1-runtime-sort-local", "v1-runtime-sort-callback", "v1-runtime-sort-projected"], "fallbackCases": ["v1-sort-mixed-fallback"] },
     { "feature": "Split-Path", "nativeCases": ["split-path-leaf", "split-path-parent"], "fallbackCases": [] },
     { "feature": "Test-Path", "nativeCases": ["test-path-leaf", "test-path-container", "test-path-missing", "test-path-wildcard", "test-path-wildcard-missing", "test-path-literal-brackets", "test-path-array", "test-path-wildcard-type", "test-path-mixed-type", "test-path-intermediate", "test-path-escaped-literal"], "fallbackCases": [] },
     {
@@ -340,7 +340,7 @@
     },
     {
       "feature": "Sort-Object",
-      "reason": "Homogeneous primitive columns are proven before effects, including bounded filesystem/content sources. Mixed coercion, rich/calculated keys, arbitrary culture/case options and Top/Bottom remain excluded. Observable property-key ties require Stable or Unique.",
+      "reason": "Homogeneous primitive columns use closed runtime text/integer/bool source and filesystem/property types, without executing content reads in classification; constants retain value-sensitive proof. Mixed coercion, rich/calculated keys, arbitrary culture/case options and Top/Bottom remain excluded. Observable property-key ties require Stable or Unique.",
       "specification": ["src\\frontend.rs"],
       "fallbackCases": ["v1-sort-mixed-fallback"]
     },
@@ -418,13 +418,13 @@
     },
     {
       "feature": "Select-String",
-      "reason": "Qualified bounded ASCII regex reuses the shared compiler; SimpleMatch/CaseSensitive/List/NotMatch/Raw/Quiet accept proven pipeline text or bounded literal local files, including content pipelines. General regex, Unicode linguistic matching, wildcard paths, Context/AllMatches/InputObject, and file proofs following mutations remain gaps. Resource faults never trigger replay.",
+      "reason": "Qualified bounded ASCII regex reuses the shared compiler; SimpleMatch/CaseSensitive/List/NotMatch/Raw/Quiet accept constant or runtime typed text and literal local files, including content pipelines. Classification does not read content; runtime validates bounded encoding/ASCII/work constraints without fallback/replay. General regex, Unicode linguistic matching, wildcard paths, Context/AllMatches/InputObject, and file sources following mutations remain gaps.",
       "specification": ["src\\frontend.rs", "src\\intrinsics\\content.rs"],
       "fallbackCases": ["v1-string-regex-fallback", "v1-string-mutated-source-fallback"]
     },
     {
       "feature": "Select-Object calculated properties",
-      "reason": "Literal Name/Label (n/l) and Expression (e) calculations admit one proven pure expression, with mixed plain/calculated projection order preserved. Effectful callbacks, arbitrary blocks/methods, duplicate names and arbitrary dynamic property specifications delegate before source effects.",
+      "reason": "Literal Name/Label (n/l) and Expression (e) calculations admit one pure expression over proven values or closed runtime scalar fields, with checked native runtime arithmetic and mixed plain/calculated projection order preserved. Effectful callbacks, arbitrary blocks/methods, duplicate names, value-sensitive unknown coercions and arbitrary dynamic property specifications delegate before source effects.",
       "specification": ["src\\frontend.rs", "src\\eval.rs"],
       "fallbackCases": ["v1-select-effect-fallback"]
     },

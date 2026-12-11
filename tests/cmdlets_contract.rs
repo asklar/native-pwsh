@@ -19,7 +19,7 @@ fn unsupported_cmdlet_domains_reject_the_whole_source_before_effects() {
         "1 | Select-Object @{n='X';e={ 'effect' >> 'calculation.txt'; $_ }}",
         "1 | Select-Object @{n='X';e={ $(Write-Output $_) }}",
         "Set-Content 'new.txt' 'alpha'; Select-String '^a' 'new.txt'",
-        "Get-Content 'missing.txt' | Sort-Object",
+        "Get-Content 'missing.txt' | Measure-Object -Sum",
     ] {
         let fixture = support::FreshWorkingDirectory::new().unwrap();
         let source = format!("'once' >> 'trace.txt'; {tail}");
@@ -85,6 +85,42 @@ fn sorting_and_matching_proofs_respect_bounded_work() {
         assert!(native_pwsh::plan(source, &context).is_err(), "{source}");
         assert!(!fixture.path().join("trace.txt").exists());
     }
+}
+
+#[test]
+fn runtime_sources_do_not_need_content_snapshots_and_faults_never_replay() {
+    let fixture = support::FreshWorkingDirectory::new().unwrap();
+    let context = Context::from_snapshot(fixture.path().into(), std::env::vars_os().collect());
+    for source in [
+        "Get-Content 'missing.txt' | Sort-Object",
+        "Get-Content 'missing.txt' | Measure-Object Length -Sum",
+        "Get-Content 'missing.txt' | Select-Object @{n='Size';e={$_.Length + 1}}",
+        "& { Get-Content 'missing.txt' } | Sort-Object",
+        "Select-String '^a' 'missing.txt'",
+    ] {
+        assert!(native_pwsh::plan(source, &context).is_ok(), "{source}");
+    }
+    let actual = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+        .current_dir(fixture.path())
+        .env("TEMP", fixture.path())
+        .env("TMP", fixture.path())
+        .args([
+            "--mode",
+            "auto",
+            "-nop",
+            "-noni",
+            "-Command",
+            "'once' >> 'trace.txt'; Get-Content 'missing.txt' | Sort-Object",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+    assert!(actual.stdout.is_empty(), "{actual:?}");
+    assert!(!actual.stderr.is_empty());
+    assert_eq!(
+        std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+        b"once\r\n"
+    );
 }
 
 #[test]
