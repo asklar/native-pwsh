@@ -106,6 +106,8 @@ Its stable Windows `ChildExt::main_thread_handle()` API lets both the engine
 and test/benchmark harness resume a contained suspended child directly,
 without scanning the machine's threads. Kill-on-cancel process-tree handling
 is retained; it is not a security sandbox.
+Windows child completion and console cancellation use signalled waits; no
+sleeping console-monitor thread is started for each invocation.
 
 From the standalone repository root (`F:\native-pwsh` on this machine):
 
@@ -120,6 +122,13 @@ checking before executing any statement. Auto mode delegates unsupported source
 to a real `pwsh` process, preserving the original source, environment, cwd and
 standard handles. It does not interpret an initial supported prefix first.
 Native execution errors must never trigger replay through PowerShell.
+
+For local overhead attribution, set `NATIVE_PWSH_PHASE_TIMINGS=1`. The engine
+then writes phase-duration JSON lines to stderr (context, planning, resolution,
+process creation/containment/wait and invocation). The default is off; source,
+argument and environment contents are never included. Instrumented stderr is
+diagnostic output, not byte-compatible command stderr; leave it off for normal
+commands and differential benchmarks.
 
 PowerShell-compatible invocations use `-Command`/`-c`, `-NoProfile`/`-nop`,
 `-NonInteractive`/`-noni` and `-NoLogo`/`-nol`. Names are case-insensitive and
