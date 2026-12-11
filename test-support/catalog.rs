@@ -1,0 +1,1075 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Fixed, synthetic differential workloads shared by integration tests and benchmarks.
+//! Sort, sums, and unproven numeric callback operations are explicit frontend
+//! admission limitations, not native coverage (the evaluator supports the numeric
+//! operations). Select-String uses literal -SimpleMatch.
+//! Singleton hashtables avoid PowerShell's unspecified multi-key display order.
+//! Each launch gets a newly created directory instance at the same absolute path.
+//! Timings include suspended-child job containment/thread discovery and exit
+//! observation, not just uninstrumented executable startup. Child temp paths are
+//! owned; the module-analysis cache uses the Windows NUL device, so persistent
+//! PowerShell module-cache reuse is deliberately not measured.
+
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, FileTimes, Metadata};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExpectedRoute {
+    Native,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    pub id: &'static str,
+    pub feature: &'static str,
+    pub source: &'static str,
+    pub route: ExpectedRoute,
+    pub stdin: Option<&'static [u8]>,
+    pub invocation: Option<&'static [&'static str]>,
+}
+
+macro_rules! native {
+    ($id:literal, $feature:literal, $source:literal) => {
+        Case {
+            id: $id,
+            feature: $feature,
+            source: $source,
+            route: ExpectedRoute::Native,
+            stdin: None,
+            invocation: None,
+        }
+    };
+}
+
+macro_rules! fallback {
+    ($id:literal, $feature:literal, $source:literal) => {
+        Case {
+            id: $id,
+            feature: $feature,
+            source: $source,
+            route: ExpectedRoute::Fallback,
+            stdin: None,
+            invocation: None,
+        }
+    };
+}
+
+macro_rules! cli {
+    ($id:literal, $source:literal, $route:ident, [$($argument:literal),* $(,)?]) => {
+        Case {
+            id: $id,
+            feature: "invocation:pwsh-options",
+            source: $source,
+            route: ExpectedRoute::$route,
+            stdin: None,
+            invocation: Some(&[$($argument),*]),
+        }
+    };
+}
+
+pub fn cases() -> &'static [Case] {
+    &[
+        cli!("cli-command-full", "Write-Output 'ready'", Native,
+            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ready'"]),
+        cli!("cli-command-short", "Write-Output 'ready'", Native,
+            ["-nol", "-nop", "-noni", "-c", "Write-Output 'ready'"]),
+        cli!("cli-command-case", "'ready'", Native,
+            ["-NoPro", "-NoNIn", "-NoL", "-Co", "'ready'"]),
+        cli!("cli-command-tail", "Write-Output 'tail' ; 7", Native,
+            ["-nop", "-noni", "-c", "Write-Output", "'tail'", ";", "7"]),
+        cli!("cli-command-option-tail", "Write-Output '-explain' ; '-mode'", Native,
+            ["-nop", "-noni", "-c", "Write-Output", "'-explain'", ";", "'-mode'"]),
+        cli!("cli-command-repeated-switches", "7", Native,
+            ["-nop", "-NoProfile", "-noni", "-NonInteractive", "-c", "7"]),
+        cli!("cli-command-exit", "'ready'; exit 37", Native,
+            ["-nop", "-noni", "-c", "'ready'; exit 37"]),
+        cli!("cli-fallback-source", "'once' >> 'trace.txt'; [Console]::WriteLine('fallback'); exit 17", Fallback,
+            ["-nop", "-noni", "-c", "'once' >> 'trace.txt'; [Console]::WriteLine('fallback'); exit 17"]),
+        cli!("cli-fallback-output-format", "'ready'", Fallback,
+            ["-nop", "-noni", "-OutputFormat", "XML", "-c", "'ready'"]),
+        cli!("cli-fallback-encoded", "7", Fallback,
+            ["-nop", "-noni", "-EncodedCommand", "NwA="]),
+        cli!("cli-fallback-missing-command", "<missing command>", Fallback,
+            ["-nop", "-noni", "-Command"]),
+        cli!("cli-fallback-invalid-switch", "<invalid invocation option>", Fallback,
+            ["-nop", "-noni", "-InvalidNativePwshTestOption"]),
+        cli!("cli-fallback-file", "'file'; $args; exit 23", Fallback,
+            ["-nop", "-noni", "-File", ".\\cli-script.ps1", "-mode", "-explain"]),
+        Case {
+            id: "cli-fallback-stdin-source",
+            feature: "invocation:pwsh-options",
+            source: "Write-Output 'stdin-source'",
+            route: ExpectedRoute::Fallback,
+            stdin: Some(b"Write-Output 'stdin-source'\r\n"),
+            invocation: Some(&["-nop", "-noni", "-Command", "-"]),
+        },
+        native!("gci-alias-noargs", "Get-ChildItem", "gci"),
+        native!("gci-full-noargs", "Get-ChildItem", "Get-ChildItem"),
+        native!("gci-dot", "Get-ChildItem", "gci ."),
+        native!("gci-full-dot", "Get-ChildItem", "Get-ChildItem ."),
+        native!("gci-path-dot", "Get-ChildItem", "Get-ChildItem -Path ."),
+        native!("gci-literal-dot", "Get-ChildItem", "Get-ChildItem -LiteralPath ."),
+        native!("gci-quoted-dot", "Get-ChildItem", "gci '.'"),
+        native!("gci-relative-dot", "Get-ChildItem", r"gci .\"),
+        native!("gci-relative-child", "Get-ChildItem", r"gci .\subdir"),
+        native!("gci-parent", "Get-ChildItem", "gci .."),
+        native!("gci-quoted-parent", "Get-ChildItem", "gci '..'"),
+        native!("gci-name", "Get-ChildItem", "Get-ChildItem -Name"),
+        native!("gci-file", "Get-ChildItem", "Get-ChildItem -File | Select-Object -ExpandProperty Name"),
+        native!("gci-directory", "Get-ChildItem", "Get-ChildItem -Directory | Select-Object -ExpandProperty Name"),
+        native!("gci-force", "Get-ChildItem", "Get-ChildItem -Force"),
+        native!("get-item-default", "Get-Item", "Get-Item -LiteralPath 'alpha.txt'"),
+        native!("get-item-properties", "Get-Item", "Get-Item 'alpha.txt' | Select-Object Name,Length"),
+        native!("get-item-directory", "Get-Item", "Get-Item 'subdir' | Select-Object Name,Length,Count"),
+        native!("test-path-leaf", "Test-Path", "Test-Path -LiteralPath 'alpha.txt' -PathType Leaf"),
+        native!("test-path-container", "Test-Path", "Test-Path 'subdir' -PathType Container"),
+        native!("test-path-missing", "Test-Path", "Test-Path 'missing.txt'"),
+        native!("resolve-path-default", "Resolve-Path", "Resolve-Path -LiteralPath 'alpha.txt'"),
+        native!("resolve-path-property", "Resolve-Path", "Resolve-Path '.' | Select-Object -ExpandProperty Path"),
+        native!("join-path", "Join-Path", "Join-Path -Path 'subdir' -ChildPath 'nested.txt'"),
+        native!("split-path-leaf", "Split-Path", r"Split-Path -Path 'subdir\nested.txt' -Leaf"),
+        native!("split-path-parent", "Split-Path", r"Split-Path -Path 'subdir\nested.txt' -Parent"),
+        native!("get-location-default", "Get-Location", "Get-Location"),
+        native!("get-location-property", "Get-Location", "Get-Location | Select-Object -ExpandProperty Path"),
+        native!("set-location", "Set-Location", "Set-Location 'subdir'; Get-Content 'nested.txt'; Set-Location '..'; Get-Location"),
+        native!("new-item-file", "New-Item", "New-Item -Path 'created.txt' -ItemType File | Select-Object -ExpandProperty Name"),
+        native!("new-item-directory", "New-Item", "New-Item -Path 'created-dir' -ItemType Directory | Select-Object -ExpandProperty Name"),
+        native!("copy-item", "Copy-Item", "Copy-Item -LiteralPath 'copy-source.txt' -Destination 'copied.txt'; Get-Content 'copied.txt' -Raw"),
+        native!("move-item", "Move-Item", "Move-Item -LiteralPath 'move-source.txt' -Destination 'moved.txt'; Test-Path 'move-source.txt'; Get-Content 'moved.txt' -Raw"),
+        native!("rename-item", "Rename-Item", "Rename-Item -LiteralPath 'rename-source.txt' -NewName 'renamed.txt'; Test-Path 'rename-source.txt'; Get-Content 'renamed.txt' -Raw"),
+        native!("remove-item-file", "Remove-Item", "Remove-Item -LiteralPath 'remove-source.txt'; Test-Path 'remove-source.txt'"),
+        native!("remove-item-tree", "Remove-Item", "Remove-Item -LiteralPath 'remove-tree' -Recurse; Test-Path 'remove-tree'"),
+        native!("get-content-lines", "Get-Content", "Get-Content -LiteralPath 'data\\lines.txt'"),
+        native!("get-content-raw", "Get-Content", "Get-Content -LiteralPath 'data\\lines.txt' -Raw"),
+        native!("get-content-empty", "Get-Content", "Get-Content 'empty.txt'; Get-Content 'empty.txt' -Raw"),
+        native!("set-content", "Set-Content", "Set-Content -LiteralPath 'written.txt' -Value 'snow 雪'; Get-Content 'written.txt' -Raw"),
+        native!("set-content-no-newline", "Set-Content", "Set-Content 'written.txt' -Value 'alpha' -NoNewline; Get-Content 'written.txt' -Raw"),
+        native!("add-content", "Add-Content", "Add-Content -LiteralPath 'alpha.txt' -Value 'tail'; Get-Content 'alpha.txt' -Raw"),
+        native!("select-string-default", "Select-String", "'alpha','beta','alphabet' | Select-String -Pattern 'alpha' -SimpleMatch"),
+        native!("select-string-property", "Select-String", "'alpha','beta' | Select-String -Pattern 'alpha' -SimpleMatch | Select-Object -ExpandProperty Line"),
+        native!("out-file", "Out-File", "'snow 雪' | Out-File -FilePath 'out.txt'; Get-Content 'out.txt' -Raw"),
+        native!("out-file-append", "Out-File", "'first' | Out-File 'out.txt'; 'second' | Out-File 'out.txt' -Append; Get-Content 'out.txt' -Raw"),
+        native!("where-object", "Where-Object", "Get-ChildItem -File | Where-Object { $_.Name -eq 'alpha.txt' } | Select-Object -ExpandProperty Name"),
+        native!("where-numeric-callback-known-limitation", "Where-Object", "1,2,3 | Where-Object { $_ -gt 1 }"),
+        native!("where-alias", "Where-Object", "Get-ChildItem -File | where { $_.Name -eq 'alpha.txt' } | Select-Object -ExpandProperty Name"),
+        native!("where-question-alias", "Where-Object", "Get-ChildItem -File | ? { $_.Name -eq 'alpha.txt' } | Select-Object -ExpandProperty Name"),
+        native!("where-named-filter-script", "Where-Object", "'api','web' | Where-Object -FilterScript { $_ -like 'a*' }"),
+        native!("foreach-object", "ForEach-Object", "'alpha','beta' | ForEach-Object { \"item:$_\" }"),
+        native!("foreach-numeric-callback-known-limitation", "ForEach-Object", "1,2,3 | ForEach-Object { $_ + 2 }"),
+        native!("foreach-percent", "ForEach-Object", "'alpha','beta' | % { \"item:$_\" }"),
+        native!("select-object", "Select-Object", "Get-ChildItem 'subdir' | Select-Object Name,Length"),
+        native!("select-expand", "Select-Object", "Get-Item 'alpha.txt' | Select-Object -ExpandProperty Name"),
+        native!("write-output", "Write-Output", "Write-Output -InputObject 'ready'; Write-Output 7"),
+        native!("write-output-array", "Write-Output", "Write-Output -InputObject @('alpha','beta')"),
+        native!("write-error", "Write-Error", "Write-Error 'catalog boom'"),
+        native!("write-error-continue", "Write-Error", "Write-Error 'catalog boom'; $?; 'continued'"),
+        native!("write-error-stop", "Write-Error", "Write-Error 'catalog boom' -ErrorAction Stop; 'unreachable'"),
+        native!("native-error-no-replay", "language:errors", "'once' >> 'trace.txt'; Write-Error 'catalog boom' -ErrorAction Stop; 'unreachable' >> 'trace.txt'"),
+        native!("write-error-suppressed", "Write-Error", "Write-Error 'catalog boom' 2>$null; $?; 'continued'"),
+        native!("write-error-merged", "Write-Error", "Write-Error 'catalog boom' 2>&1"),
+        native!("measure-object-count", "Measure-Object", "1,2,3 | Measure-Object"),
+        native!("measure-object-projection", "Measure-Object", "@(1,2) | Measure-Object | Select-Object -ExpandProperty Count"),
+        fallback!("sort-object-known-limitation", "Sort-Object", "3,1,2 | Sort-Object"),
+        fallback!("measure-sum-known-limitation", "Measure-Object", "1,2,3 | Measure-Object -Sum | Select-Object -ExpandProperty Sum"),
+        native!("json-to-integer", "ConvertTo-Json", "ConvertTo-Json -InputObject 7 -Compress"),
+        native!("json-to-string", "ConvertTo-Json", "ConvertTo-Json -InputObject 'snow 雪' -Compress"),
+        native!("json-to-boolean", "ConvertTo-Json", "ConvertTo-Json -InputObject $true -Compress"),
+        native!("json-from-array", "ConvertFrom-Json", "ConvertFrom-Json -InputObject '[null,true,7]'"),
+        native!("json-from-null", "ConvertFrom-Json", "ConvertFrom-Json -InputObject 'null'"),
+        fallback!("json-object-known-limitation", "ConvertFrom-Json", r#"ConvertFrom-Json -InputObject '{"Name":"value"}'"#),
+        native!("variables-case-insensitive", "language:variables", "$Word='ready'; $wORD; $count=7; $COUNT + 2"),
+        native!("environment-child-only", "language:environment", "$env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE='changed'; $env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE=$null; $null -eq $env:NATIVE_PWSH_CASE_STATE"),
+        native!("environment-empty-unicode", "language:environment", "$env:NATIVE_PWSH_CASE_STATE=''; $env:NATIVE_PWSH_CASE_STATE -eq ''; $env:NATIVE_PWSH_CASE_STATE='雪-café'; $env:NATIVE_PWSH_CASE_STATE"),
+        native!("arrays-index-count", "language:arrays", "$a=@('first','second'); $a[1]; $a.Count; $a"),
+        native!("hashtable-property", "language:hashtables", "$h=@{Name='ready'}; $h.Name; $h.Count"),
+        native!("hashtable-default", "language:hashtables", "@{Name='ready'}"),
+        native!("null-and-booleans", "language:null", "$null; $null -eq $null; $null -ne 'value'; $true; $false"),
+        native!("interpolation", "language:interpolation", "$word='snow'; $n=7; \"$word-$n 雪\"; \"result:$(1 + 2)\""),
+        native!("if-elseif-else", "language:if", "if ($false) { 'wrong' } elseif (2 -gt 1) { 'right' } else { 'wrong' }"),
+        native!("foreach-statement", "language:foreach", "foreach ($item in @('alpha','beta')) { if ($item -eq 'alpha') { $item } else { 'other' } }"),
+        native!("block-child-scope", "language:scope", "$word='outer'; & { $word='inner'; $word }; $word"),
+        native!("comparison-and-arithmetic", "language:comparison", "'ALPHA' -eq 'alpha'; 3 -ge 2; 1 -lt 2; (2 -eq 2) -and (1 -ne 3); 9 - 2; -not $false"),
+        native!("comparison-scalar-numeric-default", "language:comparison", "2 -eq 2; 2 -eq 3; 2 -ne 3; 2 -ne 2; 3 -gt 2; 2 -gt 3; 3 -ge 3; 2 -ge 3; 1 -lt 2; 2 -lt 1; 2 -le 2; 3 -le 2"),
+        native!("comparison-scalar-numeric-insensitive", "language:comparison", "2 -ieq 2; 2 -ieq 3; 2 -ine 3; 2 -ine 2; 3 -igt 2; 2 -igt 3; 3 -ige 3; 2 -ige 3; 1 -ilt 2; 2 -ilt 1; 2 -ile 2; 3 -ile 2"),
+        native!("comparison-scalar-numeric-sensitive", "language:comparison", "2 -ceq 2; 2 -ceq 3; 2 -cne 3; 2 -cne 2; 3 -cgt 2; 2 -cgt 3; 3 -cge 3; 2 -cge 3; 1 -clt 2; 2 -clt 1; 2 -cle 2; 3 -cle 2"),
+        native!("comparison-scalar-string-default", "language:comparison", "'API' -eq 'api'; 'API' -ne 'api'; 'beta' -gt 'alpha'; 'beta' -ge 'beta'; 'alpha' -lt 'beta'; 'alpha' -le 'alpha'"),
+        native!("comparison-scalar-string-insensitive", "language:comparison", "'API' -ieq 'api'; 'API' -ine 'api'; 'B' -igt 'a'; 'beta' -ige 'beta'; 'a' -ilt 'B'; 'alpha' -ile 'alpha'"),
+        native!("comparison-scalar-string-sensitive", "language:comparison", "'API' -ceq 'api'; 'API' -cne 'api'; 'A' -cgt 'a'; 'A' -cge 'a'; 'a' -clt 'A'; 'a' -cle 'A'; 'a' -cgt 'a'; 'a' -clt 'a'; 'a' -cge 'a'; 'a' -cle 'a'"),
+        native!("comparison-collection-numeric-default", "language:comparison", "@(1,2,3) -eq 2; @(1,2,3) -ne 2; @(1,2,3) -gt 2; @(1,2,3) -ge 2; @(1,2,3) -lt 2; @(1,2,3) -le 2"),
+        native!("comparison-collection-numeric-insensitive", "language:comparison", "@(1,2,3) -ieq 2; @(1,2,3) -ine 2; @(1,2,3) -igt 2; @(1,2,3) -ige 2; @(1,2,3) -ilt 2; @(1,2,3) -ile 2"),
+        native!("comparison-collection-numeric-sensitive", "language:comparison", "@(1,2,3) -ceq 2; @(1,2,3) -cne 2; @(1,2,3) -cgt 2; @(1,2,3) -cge 2; @(1,2,3) -clt 2; @(1,2,3) -cle 2"),
+        native!("comparison-collection-string-default", "language:comparison", "@('A','a','b') -eq 'a'; @('A','a','b') -ne 'a'; @('A','a','b') -gt 'a'; @('A','a','b') -ge 'a'; @('A','a','b') -lt 'b'; @('A','a','b') -le 'a'"),
+        native!("comparison-collection-string-insensitive", "language:comparison", "@('A','a','b') -ieq 'a'; @('A','a','b') -ine 'a'; @('A','a','b') -igt 'a'; @('A','a','b') -ige 'a'; @('A','a','b') -ilt 'b'; @('A','a','b') -ile 'a'"),
+        native!("comparison-collection-string-sensitive", "language:comparison", "@('A','a','b') -ceq 'a'; @('A','a','b') -cne 'a'; @('A','a','b') -cgt 'a'; @('A','a','b') -cge 'a'; @('A','a','b') -clt 'A'; @('A','a','b') -cle 'A'"),
+        native!("comparison-assignment-context", "language:comparison", "$items=@(1,2,3) -gt 1; $items; $items.Count; $same='API' -ceq 'api'; $same; $ordered='a' -clt 'A'; $ordered"),
+        native!("comparison-if-context", "language:comparison", "if ((2 -eq 2) -and (3 -gt 2)) { 'numeric' }; if ('API' -ceq 'api') { 'wrong' } else { 'case-sensitive' }; if (('A' -cge 'a') -and ('a' -cle 'A')) { 'culture-order' }; if (@(1,2) -lt 2) { 'collection' }"),
+        native!("comparison-foreach-context", "language:comparison", "foreach ($n in @(1,2,3)) { $n -le 2; $n -cge 2 }; foreach ($word in @('A','a')) { $word -ceq 'a' }"),
+        native!("comparison-foreach-object-context", "ForEach-Object", "1,2,3 | ForEach-Object { $_ -gt 1; $_ -cle 2 }; 'A','a' | ForEach-Object { $_ -ceq 'a' }"),
+        native!("comparison-output-expression-context", "Write-Output", "Write-Output (2 -ieq 2); Write-Output (3 -cgt 2); Write-Output (@(1,2,3) -ine 2); Write-Output ('API' -ceq 'api')"),
+        native!("comparison-where-block-default", "Where-Object", "$items=@(1,2,3); $items | Where-Object { $_ -eq 2 }; $items | Where-Object { $_ -ne 2 }; $items | Where-Object { $_ -gt 2 }; $items | Where-Object { $_ -ge 2 }; $items | Where-Object { $_ -lt 2 }; $items | Where-Object { $_ -le 2 }"),
+        native!("comparison-where-block-insensitive", "Where-Object", "$items=@(1,2,3); $items | Where-Object { $_ -ieq 2 }; $items | Where-Object { $_ -ine 2 }; $items | Where-Object { $_ -igt 2 }; $items | Where-Object { $_ -ige 2 }; $items | Where-Object { $_ -ilt 2 }; $items | Where-Object { $_ -ile 2 }"),
+        native!("comparison-where-block-sensitive", "Where-Object", "$items=@(1,2,3); $items | Where-Object { $_ -ceq 2 }; $items | Where-Object { $_ -cne 2 }; $items | Where-Object { $_ -cgt 2 }; $items | Where-Object { $_ -cge 2 }; $items | Where-Object { $_ -clt 2 }; $items | Where-Object { $_ -cle 2 }"),
+        native!("comparison-where-property-default", "Where-Object", "$rows=@(@{N=1},@{N=2},@{N=3}); $rows | Where-Object -Property N -Value 2 -EQ | Select-Object -ExpandProperty N; $rows | Where-Object N -NE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -GT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -GE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -LT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -LE 2 | Select-Object -ExpandProperty N"),
+        native!("comparison-where-property-insensitive", "Where-Object", "$rows=@(@{N=1},@{N=2},@{N=3}); $rows | Where-Object N -IEQ 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -INE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -IGT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -IGE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -ILT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -ILE 2 | Select-Object -ExpandProperty N"),
+        native!("comparison-where-property-sensitive", "Where-Object", "$rows=@(@{N=1;Name='API'},@{N=2;Name='api'},@{N=3;Name='web'}); $rows | Where-Object N -CEQ 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -CNE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -CGT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -CGE 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -CLT 2 | Select-Object -ExpandProperty N; $rows | Where-Object N -CLE 2 | Select-Object -ExpandProperty N; $rows | Where-Object Name -CEQ 'api' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CNE 'api' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CLT 'API' | Select-Object -ExpandProperty Name"),
+        native!("comparison-null-equality", "language:comparison", "$null -eq $null; $null -ne 0; $null -ceq $null; 0 -cne $null; @(@($null,1) -eq $null).Count"),
+        fallback!("fallback-select-calculated-property", "Select-Object", "'once' >> 'trace.txt'; 1,2 | Select-Object -Property @{Name='Adjusted';Expression={ $_ + 1 }}"),
+        native!("membership-empty", "language:membership", "@() -contains 1; @() -notcontains 1; 1 -in @(); 1 -notin @()"),
+        native!("membership-singleton", "language:membership", "@(7) -contains 7; @(7) -contains 8; 7 -in @(7); 8 -notin @(7)"),
+        native!("membership-multiple", "language:membership", "@(1,2,3) -contains 2; @(1,2,3) -notcontains 9; 2 -in @(1,2,3); 9 -notin @(1,2,3)"),
+        native!("membership-null", "language:membership", "@($null,'ready') -contains $null; @($null) -notcontains $null; $null -in @($null,'ready'); $null -notin @()"),
+        native!("membership-numbers", "language:membership", "@(-3,0,7) -contains -3; @(-3,0,7) -notcontains 1; 0 -in @(-3,0,7); 7 -contains 7"),
+        native!("membership-strings-default", "language:membership", "@('alpha','beta') -contains 'ALPHA'; 'BETA' -in @('alpha','beta'); @('alpha','beta') -notcontains 'gamma'; 'gamma' -notin @('alpha','beta')"),
+        native!("membership-strings-insensitive", "language:membership", "@('alpha') -icontains 'ALPHA'; @('alpha') -inotcontains 'ALPHA'; 'ALPHA' -iin @('alpha'); 'ALPHA' -inotin @('alpha')"),
+        native!("membership-strings-sensitive", "language:membership", "@('alpha') -ccontains 'ALPHA'; @('alpha') -cnotcontains 'ALPHA'; 'ALPHA' -cin @('alpha'); 'ALPHA' -cnotin @('alpha'); @('alpha') -ccontains 'alpha'; 'alpha' -cin @('alpha')"),
+        native!("membership-scalar-not-substring", "language:membership", "'abc' -contains 'a'; 'abc' -contains 'abc'; 'alphabet' -contains 'alpha'; 'alpha' -in 'alphabet'; 'alphabet' -notcontains 'alpha'; 'alpha' -notin 'alphabet'"),
+        native!("membership-variables", "language:membership", "$tags=@('api','web'); $needle='API'; $tags -contains $needle; $needle -in $tags"),
+        native!("membership-null-scalar", "language:membership", "$null -contains $null; $null -contains 'ready'; 'ready' -in $null; $null -notin $null"),
+        native!("membership-booleans", "language:membership", "@($true,$false) -contains $true; $false -in @($true); @($false) -notcontains $true"),
+        native!("membership-numeric-string-coercion", "language:membership", "@(7) -contains '+007'; @(7) -contains ' 7 '; @(0) -contains ''; @(7) -contains 'missing'; 7 -in @('7')"),
+        native!("membership-boolean-string-coercion", "language:membership", "@($true) -contains 'false'; @($false) -contains ''; @($true) -contains 2; @('True') -contains $true"),
+        native!("membership-where-block-tags", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object { $_.Tags -contains 'API' } | Select-Object -ExpandProperty Name"),
+        native!("membership-where-simplified-tags", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object Tags -Contains 'API' | Select-Object -ExpandProperty Name"),
+        native!("membership-where-block-inverse", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object { 'API' -in $_.Tags } | Select-Object -ExpandProperty Name"),
+        native!("membership-where-simplified-negated", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object Tags -NotContains 'API' | Select-Object -ExpandProperty Name"),
+        native!("membership-where-block-conjunction", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object { ($_.Tags -contains 'api') -and ($_.Name -eq 'api-row') } | Select-Object -ExpandProperty Name"),
+        native!("membership-where-simplified-sensitive", "Where-Object", "@(@{Name='upper-row';Tags=@('API')},@{Name='lower-row';Tags=@('api')}) | Where-Object Tags -CContains 'API' | Select-Object -ExpandProperty Name"),
+        native!("membership-where-named-tags", "Where-Object", "@(@{Name='api-row';Tags=@('api','web')},@{Name='other-row';Tags=@('data')}) | Where-Object -Property Tags -Value 'API' -Contains | Select-Object -ExpandProperty Name"),
+        native!("membership-where-missing-null", "Where-Object", "@(@{Name='missing'},@{Name='tagged';Tags=@('api')}) | Where-Object Tags -Contains $null | Select-Object -ExpandProperty Name"),
+        native!("membership-where-length-data", "Where-Object", "@(@{Name='missing'},@{Name='data';Length=@(1,2)}) | Where-Object Length -Contains 1 | Select-Object -ExpandProperty Name"),
+        native!("membership-where-property-operator-family", "Where-Object", "$rows=@(@{Name='API';Tags=@('API')},@{Name='api';Tags=@('api')}); $rows | Where-Object Tags -CNotContains 'API' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -In @('API') | Select-Object -ExpandProperty Name; $rows | Where-Object Name -NotIn @('missing') | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CIn @('API') | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CNotIn @('API') | Select-Object -ExpandProperty Name; $rows | Where-Object Tags -IContains:$true 'API' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -IIn @('API') | Select-Object -ExpandProperty Name; $rows | Where-Object Name -INotIn @('missing') | Select-Object -ExpandProperty Name; $rows | Where-Object Tags -INotContains 'missing' | Select-Object -ExpandProperty Name"),
+        fallback!("fallback-membership-unicode", "language:membership", "'once' >> 'trace.txt'; @('café') -contains 'CAFÉ'"),
+        fallback!("fallback-membership-numeric-format", "language:membership", "'once' >> 'trace.txt'; @(7) -contains '7.0'"),
+        native!("like-star", "language:wildcards", "'abc' -like '*a*'; 'source' -like 's*e'; 'source' -notlike 'x*'; 'alphabet' -like '*alpha*'"),
+        native!("like-question", "language:wildcards", "'src' -like 's?c'; 'src' -like 's??c'"),
+        native!("like-range-and-set", "language:wildcards", "'b' -like '[a-c]'; 'd' -like '[a-c]'; 'cat' -like '[bc]at'; 'B' -like '[a-c]'; 'B' -clike '[a-c]'"),
+        native!("like-backtick-escapes", "language:wildcards", "'a*b' -like 'a`*b'; 'a?b' -like 'a`?b'; 'a[b' -like 'a`[b'; 'a`b' -like 'a``b'"),
+        native!("like-case-default", "language:wildcards", "'API' -like 'a*'; 'API' -notlike 'a*'"),
+        native!("like-case-insensitive", "language:wildcards", "'API' -ilike 'a*'; 'API' -inotlike 'a*'"),
+        native!("like-case-sensitive", "language:wildcards", "'API' -clike 'a*'; 'API' -cnotlike 'a*'; 'API' -clike 'A*'"),
+        native!("like-null-and-empty", "language:wildcards", "$null -like '*'; $null -like ''; $null -notlike '*'; '' -like '?'"),
+        native!("like-string-collection", "language:wildcards", "@('api','web','API') -like 'a*'; @('api','web','API') -notlike 'a*'"),
+        native!("like-collection-case-sensitive", "language:wildcards", "@('api','API') -clike 'a*'; @('api','API') -cnotlike 'a*'"),
+        native!("like-empty-collection", "language:wildcards", "@() -like '*'; @() -notlike '*'; @('api') -like 'a*'"),
+        native!("like-where-scalar-block", "Where-Object", "'api','web' | Where-Object { $_ -like 'a*' }"),
+        native!("like-selected-object-block", "Where-Object", "Get-ChildItem | Select-Object -Property FullName | Where-Object { $_ -like '*src*' }"),
+        native!("like-selected-property-named", "Where-Object", "Get-ChildItem | Select-Object -Property FullName | Where-Object -Property FullName -Like '*src*'"),
+        native!("like-selected-property-positional", "Where-Object", "Get-ChildItem | Select-Object -Property FullName | Where-Object FullName -Like '*src*'"),
+        native!("like-where-property-operator-family", "Where-Object", "$rows=@(@{Name='API'},@{Name='api'},@{Name='web'}); $rows | Where-Object Name -NotLike 'a*' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CLike 'a*' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -CNotLike 'a*' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -ILike 'a*' | Select-Object -ExpandProperty Name; $rows | Where-Object Name -INotLike 'a*' | Select-Object -ExpandProperty Name"),
+        fallback!("fallback-like-invalid-bracket", "language:wildcards", "'once' >> 'trace.txt'; 'text' -like '['"),
+        fallback!("fallback-like-invalid-range", "language:wildcards", "'once' >> 'trace.txt'; 'b' -like '[z-a]'"),
+        native!("fallback-where-comparison-set", "Where-Object", "'once' >> 'trace.txt'; 'api','web' | Where-Object Length -GT 2"),
+        fallback!("fallback-where-regex-set", "Where-Object", "'once' >> 'trace.txt'; @(@{Name='api'},@{Name='web'}) | Where-Object -Property Name -Match '^a' | Select-Object -ExpandProperty Name"),
+        fallback!("fallback-where-type-set", "Where-Object", "'once' >> 'trace.txt'; @{Name='api'} | Where-Object Name -Is [string] | Select-Object -ExpandProperty Name"),
+        fallback!("fallback-where-presence-set", "Where-Object", "'once' >> 'trace.txt'; @(@{Name='missing'},@{Name='present';Enabled=$true}) | Where-Object -Not -Property Enabled | Select-Object -ExpandProperty Name"),
+        native!("redirection-append", "language:redirection", "'first' > 'redirect.txt'; 'second' >> 'redirect.txt'; Get-Content 'redirect.txt' -Raw"),
+        native!("redirection-object", "language:redirection", "Get-Item 'alpha.txt' > 'table.txt'; Get-Content 'table.txt' -Raw"),
+        native!("redirection-error-file", "language:errors", "Write-Error 'catalog boom' 2> 'error.txt'; Get-Content 'error.txt' -Raw"),
+        native!("success-status", "language:status", "Write-Output 'ready'; $?; Test-Path 'missing.txt'; $?"),
+        native!("explicit-exit", "language:exit", "'before' > 'before.txt'; 'ready'; exit 23; 'after' > 'after.txt'"),
+        fallback!("fallback-throw-once", "fallback:throw", "'once' >> 'trace.txt'; throw 'catalog boom'; 'unreachable' >> 'trace.txt'"),
+        fallback!("fallback-dotnet-once", "fallback:dotnet", "'once' >> 'trace.txt'; [Console]::WriteLine('dotnet'); exit 17"),
+        fallback!("fallback-unknown-select-property", "fallback:unknown-command", "'once' >> 'trace.txt'; Get-ChildItem | Select-Property -Property FullName"),
+        Case {
+            id: "fallback-stdin",
+            feature: "fallback:stdin",
+            source: "[Console]::In.ReadToEnd()",
+            route: ExpectedRoute::Fallback,
+            stdin: Some(b"alpha\nbeta\n"),
+            invocation: None,
+        },
+        fallback!("fallback-recursion-known-limitation", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse | Select-Object -ExpandProperty Name"),
+        fallback!("fallback-wildcard-known-limitation", "Get-ChildItem", "Get-ChildItem '*.txt' -Name"),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Backend {
+    Native,
+    Pwsh,
+}
+
+#[derive(Debug)]
+pub struct Observation {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub elapsed: Duration,
+    pub spawn: Duration,
+    pub containment: Duration,
+    pub run_after_resume: Duration,
+    pub filesystem: Value,
+}
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_OUTPUT: usize = 1024 * 1024;
+const FIXED_SECONDS: u64 = 1_704_164_640;
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub struct Sandbox {
+    root: PathBuf,
+    owner: Vec<u8>,
+    environment: BTreeMap<OsString, OsString>,
+    oracle: PathBuf,
+    checked_fallbacks: BTreeSet<(PathBuf, &'static str)>,
+}
+
+impl Sandbox {
+    pub fn new() -> io::Result<Self> {
+        let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        environment.insert("NATIVE_PWSH_CASE_STATE".into(), "inherited".into());
+        let oracle = resolve_oracle(&environment)?;
+        // Respect the caller's configured temporary volume. Never reuse a
+        // pre-existing directory, including another run's abandoned fixture.
+        let parent = std::env::temp_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let owner = format!(
+            "{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+        .into_bytes();
+        let root = parent.join(format!("case-fixture-{}", String::from_utf8_lossy(&owner)));
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        fs::write(root.join(".owner"), &owner)?;
+        let mut sandbox = Self {
+            root,
+            owner,
+            environment,
+            oracle,
+            checked_fallbacks: BTreeSet::new(),
+        };
+        sandbox.reset()?;
+        Ok(sandbox)
+    }
+
+    fn verify_owner(&self) -> io::Result<()> {
+        if self.root.canonicalize()? != self.root
+            || is_link(&fs::symlink_metadata(&self.root)?)
+            || fs::read(self.root.join(".owner"))? != self.owner
+        {
+            return Err(io::Error::other(
+                "refusing to alter an unowned fixture root",
+            ));
+        }
+        Ok(())
+    }
+
+    fn command(&self, executable: &Path) -> Command {
+        let slot = self.root.join("slot");
+        let mut command = Command::new(executable);
+        command
+            .current_dir(slot.join("work"))
+            .env_clear()
+            .envs(&self.environment)
+            .env("TEMP", &slot)
+            .env("TMP", &slot)
+            .env("TMPDIR", &slot)
+            .env("PSModuleAnalysisCachePath", slot.join("NUL"))
+            .env("POWERSHELL_UPDATECHECK", "Off")
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        self.verify_owner()?;
+        let slot = self.root.join("slot");
+        if slot.try_exists()? {
+            remove_owned_tree(&slot)?;
+        }
+        fs::create_dir(&slot)?;
+        let work = slot.join("work");
+        fs::create_dir(&work)?;
+        for directory in ["subdir", "data", "remove-tree", "src"] {
+            fs::create_dir(work.join(directory))?;
+        }
+        fs::write(slot.join("parent.txt"), b"owned parent\r\n")?;
+        for (name, bytes) in [
+            ("alpha.txt", b"alpha\r\n".as_slice()),
+            ("beta.txt", b"beta\r\n".as_slice()),
+            ("empty.txt", b"".as_slice()),
+            ("copy-source.txt", b"copy payload\r\n".as_slice()),
+            ("move-source.txt", b"move payload\r\n".as_slice()),
+            ("rename-source.txt", b"rename payload\r\n".as_slice()),
+            ("remove-source.txt", b"remove payload\r\n".as_slice()),
+            ("subdir\\nested.txt", b"nested\r\n".as_slice()),
+            (
+                "data\\lines.txt",
+                b"alpha\r\nbeta\r\nalphabet\r\n".as_slice(),
+            ),
+            ("remove-tree\\leaf.txt", b"disposable\r\n".as_slice()),
+            ("src\\module.txt", b"synthetic source\r\n".as_slice()),
+            ("cli-script.ps1", b"'file'; $args; exit 23\r\n".as_slice()),
+        ] {
+            fs::write(work.join(name), bytes)?;
+        }
+        let mut hidden = File::options();
+        hidden.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            hidden.attributes(0x2);
+        }
+        hidden
+            .open(work.join("hidden.txt"))?
+            .write_all(b"hidden\r\n")?;
+        fix_times(&slot)?;
+        Ok(())
+    }
+
+    pub fn run(
+        &mut self,
+        executable: &Path,
+        case: &Case,
+        backend: Backend,
+    ) -> io::Result<Observation> {
+        // Do not turn this fixture runner into an arbitrary-script execution API.
+        if !cases().iter().any(|known| {
+            known.id == case.id
+                && known.feature == case.feature
+                && known.source == case.source
+                && known.route == case.route
+                && known.stdin == case.stdin
+                && known.invocation == case.invocation
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown catalog case",
+            ));
+        }
+        self.reset()?;
+        if matches!(backend, Backend::Native) && case.route == ExpectedRoute::Fallback {
+            let key = (executable.to_path_buf(), case.id);
+            if !self.checked_fallbacks.contains(&key) {
+                let mut explain = self.command(executable);
+                explain
+                    .args(["--mode", "auto", "--explain", "--fallback-pwsh"])
+                    .arg(&self.oracle)
+                    .args(case.invocation.unwrap_or(&["--command", case.source]));
+                let before = snapshot(&self.root.join("slot"))?;
+                let output = bounded_output(explain, None)?;
+                let route: Value =
+                    serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+                if output.exit_code != Some(0)
+                    || !output.stderr.is_empty()
+                    || route["mode"] != "fallback"
+                    || route["execution"] != false
+                    || snapshot(&self.root.join("slot"))? != before
+                {
+                    return Err(io::Error::other(format!(
+                        "{}: expected effect-free fallback preflight, got {route}; stderr={:?}",
+                        case.id,
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+                self.checked_fallbacks.insert(key);
+                // Even effect-free explain must not share a directory instance
+                // with the launch whose behavior/timing is being recorded.
+                self.reset()?;
+            }
+        }
+        let mut command = self.command(executable);
+        match backend {
+            Backend::Native => {
+                command
+                    .args([
+                        "--mode",
+                        match case.route {
+                            ExpectedRoute::Native => "native-only",
+                            ExpectedRoute::Fallback => "auto",
+                        },
+                        "--fallback-pwsh",
+                    ])
+                    .arg(&self.oracle)
+                    .args(case.invocation.unwrap_or(&["--command", case.source]));
+            }
+            Backend::Pwsh => {
+                command.args(case.invocation.unwrap_or(&[
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    case.source,
+                ]));
+            }
+        }
+        let output = bounded_output(command, case.stdin)?;
+        let filesystem = snapshot(&self.root.join("slot"))?;
+        Ok(Observation {
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_code: output.exit_code,
+            elapsed: output.elapsed,
+            spawn: output.spawn,
+            containment: output.containment,
+            run_after_resume: output.run_after_resume,
+            filesystem,
+        })
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let result = self
+            .verify_owner()
+            .and_then(|_| remove_owned_tree(&self.root));
+        if let Err(error) = result {
+            let message = format!(
+                "Failed to clean owned fixture {}: {error}",
+                self.root.display()
+            );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
+    }
+}
+
+pub fn oracle_identity(executable: &Path) -> io::Result<Value> {
+    const SOURCE: &str = "[pscustomobject]@{Version=$PSVersionTable.PSVersion.ToString();Home=$PSHOME;Framework=[Runtime.InteropServices.RuntimeInformation]::FrameworkDescription;Culture=[cultureinfo]::CurrentCulture.Name}|ConvertTo-Json -Compress";
+    let mut sandbox = Sandbox::new()?;
+    sandbox.reset()?;
+    let before = snapshot(&sandbox.root.join("slot"))?;
+    let mut command = sandbox.command(executable);
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        SOURCE,
+    ]);
+    let output = bounded_output(command, None)?;
+    if output.exit_code != Some(0) || !output.stderr.is_empty() {
+        return Err(io::Error::other(format!(
+            "isolated pwsh identity probe failed: exit={:?}, stderr={:?}",
+            output.exit_code,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let identity: Value = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+    for key in ["Version", "Home", "Framework", "Culture"] {
+        let value = identity[key]
+            .as_str()
+            .ok_or_else(|| io::Error::other(format!("pwsh identity omitted string {key}")))?;
+        if key != "Culture" && value.is_empty() {
+            return Err(io::Error::other(format!(
+                "pwsh identity returned empty {key}"
+            )));
+        }
+    }
+    if snapshot(&sandbox.root.join("slot"))? != before {
+        return Err(io::Error::other(
+            "readonly pwsh identity probe changed its fixture",
+        ));
+    }
+    Ok(identity)
+}
+
+fn resolve_oracle(environment: &BTreeMap<OsString, OsString>) -> io::Result<PathBuf> {
+    let requested = environment
+        .get(&OsString::from("PWSH_TEST_ORACLE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("pwsh"));
+    let context =
+        native_pwsh::Context::from_snapshot(std::env::current_dir()?, environment.clone());
+    // The existing resolver also dereferences Windows application-execution aliases,
+    // which cannot be opened/canonicalized as ordinary executable files.
+    let resolved = if requested.is_absolute() || requested.components().count() > 1 {
+        native_pwsh::process::resolve_fallback(&context, Some(&requested))
+            .map_err(|error| error.to_string())
+    } else {
+        native_pwsh::process::resolve_executable(&requested.to_string_lossy(), &context)
+            .map_err(|error| error.to_string())
+    };
+    resolved.map_err(|reason| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("real pwsh required; set PWSH_TEST_ORACLE: {reason}"),
+        )
+    })
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn remove_owned_tree(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        if !is_link(&metadata) {
+            for entry in fs::read_dir(path)? {
+                remove_owned_tree(&entry?.path())?;
+            }
+        }
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn fix_times(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) {
+        return Err(io::Error::other("fixture links are forbidden"));
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            fix_times(&entry?.path())?;
+        }
+    }
+    let fixed = UNIX_EPOCH + Duration::from_secs(FIXED_SECONDS);
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options
+        .open(path)?
+        .set_times(FileTimes::new().set_modified(fixed).set_accessed(fixed))
+}
+
+fn snapshot(root: &Path) -> io::Result<Value> {
+    fn visit(root: &Path, path: &Path, entries: &mut Map<String, Value>) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if is_link(&metadata) {
+            return Err(io::Error::other("snapshot refuses to follow fixture links"));
+        }
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        let name = relative
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-Unicode fixture filename"))?;
+        #[cfg(windows)]
+        let attributes = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes()
+        };
+        #[cfg(not(windows))]
+        let attributes = metadata.permissions().readonly() as u32;
+        if metadata.is_dir() {
+            entries.insert(
+                name.into(),
+                json!({"kind":"directory","attributes":attributes}),
+            );
+            for entry in fs::read_dir(path)? {
+                visit(root, &entry?.path(), entries)?;
+            }
+        } else if metadata.is_file() {
+            if metadata.len() > MAX_OUTPUT as u64 {
+                return Err(io::Error::other("fixture file exceeds snapshot limit"));
+            }
+            entries.insert(
+                name.into(),
+                json!({"kind":"file","attributes":attributes,"bytes":fs::read(path)?}),
+            );
+        } else {
+            return Err(io::Error::other("unexpected fixture file kind"));
+        }
+        Ok(())
+    }
+    let mut entries = Map::new();
+    // Modification times of newly created/changed targets intentionally are not
+    // compared. Seed times are fixed solely for deterministic default formatting.
+    visit(root, root, &mut entries)?;
+    Ok(Value::Object(entries))
+}
+
+enum ReadEvent {
+    Bytes(bool, Vec<u8>),
+    Done,
+    Error(io::Error),
+}
+
+struct RunningChild {
+    child: Child,
+    job: Job,
+    reaped: bool,
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.job.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct TimedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: Option<i32>,
+    elapsed: Duration,
+    spawn: Duration,
+    containment: Duration,
+    run_after_resume: Duration,
+}
+
+fn bounded_output(mut command: Command, input: Option<&[u8]>) -> io::Result<TimedOutput> {
+    let job = Job::new()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_0004); // CREATE_SUSPENDED
+    }
+    let start = Instant::now();
+    let child = command.spawn()?;
+    let spawned = Instant::now();
+    let mut running = RunningChild {
+        child,
+        job,
+        reaped: false,
+    };
+    let resumed = running.job.assign_and_resume(&running.child)?;
+    let stdout = running
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let stderr = running
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr"))?;
+    let stdin = running
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdin"))?;
+    let (sender, receiver) = mpsc::sync_channel(16);
+    std::thread::scope(|scope| {
+        for (is_stderr, mut pipe) in [
+            (false, Box::new(stdout) as Box<dyn Read + Send>),
+            (true, Box::new(stderr) as Box<dyn Read + Send>),
+        ] {
+            let sender = sender.clone();
+            scope.spawn(move || {
+                let result = (|| {
+                    let mut buffer = [0; 8192];
+                    loop {
+                        let count = pipe.read(&mut buffer)?;
+                        if count == 0 {
+                            break;
+                        }
+                        if sender
+                            .send(ReadEvent::Bytes(is_stderr, buffer[..count].to_vec()))
+                            .is_err()
+                        {
+                            return Ok::<(), io::Error>(());
+                        }
+                    }
+                    Ok(())
+                })();
+                let _ = sender.send(match result {
+                    Ok(()) => ReadEvent::Done,
+                    Err(error) => ReadEvent::Error(error),
+                });
+            });
+        }
+        drop(sender);
+        let result = (|| {
+            let mut stdin = stdin;
+            if let Some(input) = input {
+                if input.len() > 4096 {
+                    return Err(io::Error::other("catalog stdin exceeds limit"));
+                }
+                stdin.write_all(input)?;
+            }
+            drop(stdin);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut done = 0;
+            let mut status = None;
+            while done < 2 || status.is_none() {
+                if start.elapsed() >= TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "catalog process timed out",
+                    ));
+                }
+                match receiver.recv_timeout(Duration::from_millis(5)) {
+                    Ok(ReadEvent::Bytes(is_stderr, bytes)) => {
+                        if stdout.len() + stderr.len() + bytes.len() > MAX_OUTPUT {
+                            return Err(io::Error::other("catalog process output exceeds limit"));
+                        }
+                        if is_stderr {
+                            stderr.extend(bytes);
+                        } else {
+                            stdout.extend(bytes);
+                        }
+                    }
+                    Ok(ReadEvent::Done) => done += 1,
+                    Ok(ReadEvent::Error(error)) => return Err(error),
+                    Err(mpsc::RecvTimeoutError::Disconnected) if done < 2 => {
+                        return Err(io::Error::other("catalog output reader disconnected"));
+                    }
+                    Err(_) => {}
+                }
+                if status.is_none() {
+                    status = running.child.try_wait()?;
+                }
+                if done == 2 && status.is_none() {
+                    // Output EOF can precede process teardown. This conditional
+                    // sleep can quantize exit observation on Windows; it is not
+                    // an unconditional per-invocation delay.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let completed = Instant::now();
+            running.reaped = true;
+            Ok(TimedOutput {
+                stdout,
+                stderr,
+                exit_code: status.and_then(|status| status.code()),
+                elapsed: completed.duration_since(start),
+                spawn: spawned.duration_since(start),
+                containment: resumed.duration_since(spawned),
+                run_after_resume: completed.duration_since(resumed),
+            })
+        })();
+        if result.is_err() {
+            // Kill before joining pipe readers; otherwise a descendant holding a
+            // pipe could make timeout handling itself block indefinitely.
+            running.job.terminate();
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+            running.reaped = true;
+        }
+        drop(receiver);
+        result
+    })
+}
+
+#[cfg(windows)]
+struct Job(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+mod winjob {
+    use std::ffi::c_void;
+    #[repr(C)]
+    pub struct ThreadEntry {
+        pub size: u32,
+        pub usage: u32,
+        pub thread_id: u32,
+        pub process_id: u32,
+        pub base_priority: i32,
+        pub delta_priority: i32,
+        pub flags: u32,
+    }
+    #[repr(C)]
+    pub struct Limits {
+        pub process_time: i64,
+        pub job_time: i64,
+        pub flags: u32,
+        pub minimum_working_set: usize,
+        pub maximum_working_set: usize,
+        pub active_processes: u32,
+        pub affinity: usize,
+        pub priority: u32,
+        pub scheduling: u32,
+        pub io: [u64; 6],
+        pub process_memory: usize,
+        pub job_memory: usize,
+        pub peak_process_memory: usize,
+        pub peak_job_memory: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        pub fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            data: *const c_void,
+            size: u32,
+        ) -> i32;
+        pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
+        pub fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
+        pub fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
+        pub fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+        pub fn ResumeThread(thread: *mut c_void) -> u32;
+    }
+}
+
+#[cfg(windows)]
+impl Job {
+    fn new() -> io::Result<Self> {
+        // SAFETY: Create an unnamed, private job and configure its correctly sized
+        // C-layout limit structure. The owning wrapper closes the handle.
+        unsafe {
+            let handle = winjob::CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Self(handle);
+            let mut limits: winjob::Limits = std::mem::zeroed();
+            limits.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if winjob::SetInformationJobObject(
+                handle,
+                9,
+                (&limits as *const winjob::Limits).cast(),
+                std::mem::size_of::<winjob::Limits>() as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+    fn assign_and_resume(&self, child: &Child) -> io::Result<Instant> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        // SAFETY: Both handles are live and owned by this invocation.
+        if unsafe { winjob::AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Rust does not expose the initial thread handle. No child code has
+        // executed yet; locate its suspended initial thread using Toolhelp.
+        // SAFETY: TH32CS_SNAPTHREAD needs no target process handle.
+        let snapshot = unsafe { winjob::CreateToolhelp32Snapshot(4, 0) };
+        if snapshot as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Adopt the unique valid handle returned above.
+        let _snapshot_owner = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = winjob::ThreadEntry {
+            size: std::mem::size_of::<winjob::ThreadEntry>() as u32,
+            usage: 0,
+            thread_id: 0,
+            process_id: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        // SAFETY: Snapshot is live and entry is initialized to its required size.
+        let mut found = unsafe { winjob::Thread32First(snapshot, &mut entry) };
+        while found != 0 {
+            if entry.process_id == child.id() {
+                // SAFETY: Request only THREAD_SUSPEND_RESUME for our child's thread.
+                let thread = unsafe { winjob::OpenThread(2, 0, entry.thread_id) };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: Adopt the unique valid thread handle.
+                let _thread_owner = unsafe { OwnedHandle::from_raw_handle(thread) };
+                // SAFETY: The child is already contained by our private job.
+                if unsafe { winjob::ResumeThread(thread) } == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(Instant::now());
+            }
+            entry.size = std::mem::size_of::<winjob::ThreadEntry>() as u32;
+            // SAFETY: Both snapshot and correctly sized entry remain live.
+            found = unsafe { winjob::Thread32Next(snapshot, &mut entry) };
+        }
+        Err(io::Error::other(
+            "cannot locate owned suspended child thread",
+        ))
+    }
+    fn terminate(&self) {
+        // SAFETY: This private job contains only processes launched by this run.
+        unsafe {
+            winjob::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: Release this wrapper's unique live handle.
+        unsafe {
+            winjob::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct Job;
+#[cfg(not(windows))]
+impl Job {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+    fn assign_and_resume(&self, _: &Child) -> io::Result<Instant> {
+        Ok(Instant::now())
+    }
+    fn terminate(&self) {}
+}
+
+pub fn compare(case: &Case, native: &Observation, pwsh: &Observation) -> Result<(), String> {
+    let mut differences = Vec::new();
+    if case.route == ExpectedRoute::Native && native.exit_code == Some(65) {
+        differences.push("native-only refused an advertised native case (exit 65)".into());
+    }
+    if native.exit_code != pwsh.exit_code {
+        differences.push(format!(
+            "exit: native {:?}, pwsh {:?}",
+            native.exit_code, pwsh.exit_code
+        ));
+    }
+    for (name, actual, expected) in [
+        ("stdout", &native.stdout, &pwsh.stdout),
+        ("stderr", &native.stderr, &pwsh.stderr),
+    ] {
+        if actual != expected {
+            differences.push(format!(
+                "{name}: native ({} bytes) {:?}, pwsh ({} bytes) {:?}",
+                actual.len(),
+                String::from_utf8_lossy(actual),
+                expected.len(),
+                String::from_utf8_lossy(expected),
+            ));
+        }
+    }
+    if native.filesystem != pwsh.filesystem {
+        differences.push(format!(
+            "filesystem: native {}, pwsh {}",
+            native.filesystem, pwsh.filesystem
+        ));
+    }
+    if differences.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} [{}]: {}\n{}",
+            case.id,
+            case.feature,
+            case.source,
+            differences.join("\n")
+        ))
+    }
+}

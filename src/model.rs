@@ -1,0 +1,516 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    NoOutput,
+    Null,
+    Bool(bool),
+    Int(i64),
+    String(String),
+    Array(Vec<Value>),
+    Record(BTreeMap<String, Value>),
+    Object(NativeObject),
+    ErrorRecord(NativeErrorRecord),
+    Block(Script),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeErrorRecord {
+    pub command: String,
+    pub message: String,
+    pub host_terminating: bool,
+}
+
+impl NativeErrorRecord {
+    pub fn new(command: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            message: message.into(),
+            host_terminating: false,
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.command.len().saturating_add(self.message.len())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObjectKind {
+    FileSystem,
+    PathInfo,
+    Selected,
+    Measure,
+    Match,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeObject {
+    pub kind: ObjectKind,
+    pub fields: BTreeMap<String, Value>,
+    pub display: Option<ObjectDisplay>,
+}
+
+impl NativeObject {
+    pub fn new(kind: ObjectKind, fields: BTreeMap<String, Value>) -> Self {
+        Self {
+            kind,
+            fields,
+            display: None,
+        }
+    }
+
+    pub fn with_display(mut self, display: ObjectDisplay) -> Self {
+        self.display = Some(display);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectDisplay {
+    FileSystem {
+        attributes: u32,
+        modified: SystemTime,
+    },
+    Selected {
+        property_order: Vec<String>,
+    },
+    Match {
+        pattern: String,
+        is_file: bool,
+    },
+}
+
+impl ObjectDisplay {
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::FileSystem { .. } => 0,
+            Self::Selected { property_order } => property_order.iter().fold(
+                property_order
+                    .len()
+                    .saturating_mul(std::mem::size_of::<String>()),
+                |bytes, value| bytes.saturating_add(value.len()),
+            ),
+            Self::Match { pattern, .. } => pattern.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderingProfile {
+    pub width: usize,
+    pub ansi: bool,
+    pub supported: bool,
+}
+
+impl Value {
+    pub fn text(&self) -> Result<String, EngineError> {
+        match self {
+            Self::NoOutput | Self::Null => Ok(String::new()),
+            Self::Bool(value) => Ok(if *value { "True" } else { "False" }.into()),
+            Self::Int(value) => Ok(value.to_string()),
+            Self::String(value) => Ok(value.clone()),
+            Self::ErrorRecord(error) => Ok(error.message.clone()),
+            Self::Array(values) => values
+                .iter()
+                .map(Value::text)
+                .collect::<Result<Vec<_>, _>>()
+                .map(|values| values.join(" ")),
+            Self::Record(_) | Self::Object(_) | Self::Block(_) => Err(EngineError::new(
+                "This value requires an unsupported conversion",
+            )),
+        }
+    }
+
+    pub fn property(&self, name: &str) -> Option<&Value> {
+        let fields = match self {
+            Self::Record(fields) => fields,
+            Self::Object(object) => &object.fields,
+            _ => return None,
+        };
+        fields
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Variable {
+    Local(String),
+    Env(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Literal(Value),
+    Variable(Variable),
+    Array(Vec<Expr>),
+    Hashtable(Vec<(String, Expr)>),
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(Box<Expr>, BinaryOp, Box<Expr>),
+    Interpolated(Vec<StringPart>),
+    Subexpression(Script),
+    Collect(Script),
+    Block(Script),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StringPart {
+    Text(String),
+    Expression(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnaryOp {
+    Not,
+    Negate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BinaryOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    And,
+    Or,
+    Add,
+    Subtract,
+    Contains,
+    NotContains,
+    In,
+    NotIn,
+    CContains,
+    CNotContains,
+    CIn,
+    CNotIn,
+    Like,
+    NotLike,
+    CLike,
+    CNotLike,
+    CEq,
+    CNe,
+    CGt,
+    CGe,
+    CLt,
+    CLe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AssignOp {
+    Set,
+    Add,
+    Subtract,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Argument {
+    Positional(Expr),
+    Named(String, Option<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub name: String,
+    pub arguments: Vec<Argument>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stage {
+    Expression(Expr),
+    Command(Command),
+    Block(Script),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RedirectTarget {
+    File(Expr),
+    Null,
+    Stream(u8),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Redirection {
+    pub stream: u8,
+    pub append: bool,
+    pub target: RedirectTarget,
+}
+
+#[derive(Clone, Debug)]
+pub enum ResolvedTarget {
+    File(PathBuf),
+    Null,
+    Stream(u8),
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedRedirection {
+    pub stream: u8,
+    pub append: bool,
+    pub target: ResolvedTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pipeline {
+    pub stages: Vec<Stage>,
+    pub redirections: Vec<Redirection>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    Pipeline(Pipeline),
+    Assignment {
+        target: Variable,
+        op: AssignOp,
+        value: Script,
+    },
+    If {
+        branches: Vec<(Expr, Script)>,
+        otherwise: Script,
+    },
+    Foreach {
+        variable: String,
+        iterable: Expr,
+        body: Script,
+    },
+    Return(Option<Box<Pipeline>>),
+    Exit(Option<Expr>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Script {
+    pub statements: Vec<Statement>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Unsupported {
+    pub reason: String,
+    pub offset: Option<usize>,
+}
+
+impl Unsupported {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            offset: None,
+        }
+    }
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.offset {
+            Some(offset) => write!(f, "{} at byte {}", self.reason, offset),
+            None => self.reason.fmt(f),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineError {
+    pub message: String,
+}
+
+impl EngineError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.message.fmt(f)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<std::io::Error> for EngineError {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_source_bytes: usize,
+    pub max_values: usize,
+    pub max_output_bytes: usize,
+    pub max_steps: usize,
+    pub max_depth: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: 1024 * 1024,
+            max_values: 100_000,
+            max_output_bytes: 16 * 1024 * 1024,
+            max_steps: 1_000_000,
+            max_depth: 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Context {
+    pub cwd: PathBuf,
+    pub environment: BTreeMap<OsString, OsString>,
+    pub limits: Limits,
+    pub cancelled: Arc<AtomicBool>,
+    pub rendering: RenderingProfile,
+}
+
+impl Context {
+    pub fn current() -> Result<Self, EngineError> {
+        Ok(Self::from_snapshot(
+            std::env::current_dir()?,
+            std::env::vars_os().collect(),
+        ))
+    }
+
+    pub fn from_snapshot(cwd: PathBuf, environment: BTreeMap<OsString, OsString>) -> Self {
+        let rendering = crate::formatter::capture_profile(&environment);
+        Self {
+            cwd,
+            environment,
+            limits: Limits::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            rendering,
+        }
+    }
+
+    pub fn check_cancelled(&self) -> Result<(), EngineError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Err(EngineError::new("execution cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn env(&self, name: &str) -> Option<&OsString> {
+        self.environment
+            .iter()
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.to_str()
+                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                } else {
+                    *key == name
+                }
+            })
+            .map(|(_, value)| value)
+    }
+
+    pub fn set_env(&mut self, name: &str, value: Option<OsString>) {
+        let old_key = self
+            .environment
+            .keys()
+            .find(|key| {
+                if cfg!(windows) {
+                    key.to_str()
+                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                } else {
+                    *key == name
+                }
+            })
+            .cloned();
+        if let Some(key) = old_key {
+            self.environment.remove(&key);
+        }
+        if let Some(value) = value {
+            self.environment.insert(name.into(), value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stream {
+    Output,
+    Error,
+}
+
+pub trait Output {
+    fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError>;
+}
+
+#[derive(Default)]
+pub struct CapturedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Output for CapturedOutput {
+    fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+        match stream {
+            Stream::Output => self.stdout.extend_from_slice(bytes),
+            Stream::Error => self.stderr.extend_from_slice(bytes),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BoundArgs {
+    pub positional: Vec<Value>,
+    pub named: BTreeMap<String, Value>,
+}
+
+impl BoundArgs {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.named.get(&name.to_ascii_lowercase())
+    }
+    pub fn flag(&self, name: &str) -> bool {
+        matches!(self.get(name), Some(Value::Bool(true)))
+    }
+    pub fn string(&self, name: &str, position: usize) -> Result<String, EngineError> {
+        self.get(name)
+            .or_else(|| self.positional.get(position))
+            .ok_or_else(|| EngineError::new(format!("Missing argument: {name}")))?
+            .text()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ParameterKind {
+    Switch,
+    Value,
+}
+
+#[derive(Clone, Copy)]
+pub struct CommandSpec {
+    pub parameters: &'static [(&'static str, ParameterKind)],
+    pub max_positionals: usize,
+}
+
+#[derive(Default)]
+pub struct CommandOutput {
+    pub values: Vec<Value>,
+    pub errors: Vec<String>,
+    pub error_records: Vec<NativeErrorRecord>,
+    pub native_exit: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Completion {
+    pub exit_code: i32,
+    pub success: bool,
+}

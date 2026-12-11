@@ -1,0 +1,2795 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Literal, local filesystem operations. Listing uses native Windows en-US ICU
+//! collation with .NET IgnoreCase width/kana tailoring. No operation changes the
+//! host process's current directory.
+
+use crate::model::*;
+use std::collections::BTreeMap;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+pub fn spec(name: &str) -> Option<CommandSpec> {
+    use ParameterKind::{Switch as S, Value as V};
+    let (parameters, max_positionals): (&'static [(&'static str, ParameterKind)], usize) =
+        match name {
+            "get-childitem" => (
+                &[
+                    ("path", V),
+                    ("literalpath", V),
+                    ("name", S),
+                    ("force", S),
+                    ("file", S),
+                    ("directory", S),
+                    ("hidden", S),
+                ],
+                1,
+            ),
+            "get-item" => (&[("path", V), ("literalpath", V), ("force", S)], 1),
+            "test-path" => (&[("path", V), ("literalpath", V), ("pathtype", V)], 1),
+            "join-path" => (&[("path", V), ("childpath", V)], 2),
+            "split-path" => (
+                &[("path", V), ("literalpath", V), ("parent", S), ("leaf", S)],
+                1,
+            ),
+            "resolve-path" => (&[("path", V), ("literalpath", V), ("relative", S)], 1),
+            "get-location" => (&[], 0),
+            "set-location" => (&[("path", V), ("literalpath", V)], 1),
+            "new-item" => (&[("path", V), ("itemtype", V), ("force", S)], 1),
+            "copy-item" | "move-item" => (
+                &[
+                    ("path", V),
+                    ("literalpath", V),
+                    ("destination", V),
+                    ("force", S),
+                ],
+                2,
+            ),
+            "rename-item" => (&[("path", V), ("literalpath", V), ("newname", V)], 2),
+            "remove-item" => (
+                &[
+                    ("path", V),
+                    ("literalpath", V),
+                    ("force", S),
+                    ("recurse", S),
+                ],
+                1,
+            ),
+            _ => return None,
+        };
+    Some(CommandSpec {
+        parameters,
+        max_positionals,
+    })
+}
+
+fn static_arguments(
+    command: &Command,
+    context: &Context,
+    listing_budget: &mut ListingBudget,
+) -> Result<BoundArgs, Unsupported> {
+    let metadata =
+        spec(&command.name).ok_or_else(|| Unsupported::new("unknown filesystem command"))?;
+    if command.name == "get-childitem" {
+        for argument in &command.arguments {
+            if let Argument::Positional(expr) | Argument::Named(_, Some(expr)) = argument {
+                reserve_listing_argument(expr, 0, context, listing_budget)
+                    .map_err(|error| Unsupported::new(error.message))?;
+            }
+        }
+    }
+    let mut args = BoundArgs::default();
+    let mut iter = command.arguments.iter();
+    while let Some(argument) = iter.next() {
+        match argument {
+            Argument::Positional(expr) => args.positional.push(static_value(expr)?),
+            Argument::Named(name, value) => {
+                let name = name.to_ascii_lowercase();
+                let kind = metadata
+                    .parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name)
+                    .map(|(_, kind)| *kind)
+                    .ok_or_else(|| Unsupported::new("unknown filesystem parameter"))?;
+                let value = match (kind, value) {
+                    (_, Some(expr)) => static_value(expr)?,
+                    (ParameterKind::Switch, None) => Value::Bool(true),
+                    (ParameterKind::Value, None) => match iter.next() {
+                        Some(Argument::Positional(expr)) => static_value(expr)?,
+                        _ => return Err(Unsupported::new("missing filesystem parameter value")),
+                    },
+                };
+                args.named.insert(name, value);
+            }
+        }
+    }
+    validate_args(&command.name, &args).map_err(|error| Unsupported::new(error.message))?;
+    Ok(args)
+}
+
+/// Static eligibility check used by whole-invocation preflight. Runtime checks
+/// remain necessary because another statement/process can change a directory.
+pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported> {
+    let mut listing_budget = ListingBudget::new(context);
+    let args = static_arguments(command, context, &mut listing_budget)?;
+    let default = matches!(command.name.as_str(), "get-childitem" | "get-location");
+    let paths = if command.name == "get-childitem" {
+        listing_paths(&args, &[], context, &mut listing_budget)
+    } else {
+        path_values(&args, &[], default)
+    }
+    .map_err(|error| Unsupported::new(error.message))?;
+    let collator = if command.name == "get-childitem" {
+        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
+    } else {
+        None
+    };
+    let mut count = 0;
+    for path in paths {
+        let path = local_path(&path, context).map_err(|error| Unsupported::new(error.message))?;
+        if command.name == "get-childitem" {
+            let collator = collator.as_ref().ok_or_else(|| {
+                Unsupported::new("native ICU listing capability was not established")
+            })?;
+            match fs::symlink_metadata(&path) {
+                Err(error) => {
+                    listing_error(
+                        &mut CommandOutput::default(),
+                        &path,
+                        error,
+                        context,
+                        &mut listing_budget,
+                    )
+                    .map_err(|error| Unsupported::new(error.message))?;
+                }
+                Ok(metadata) => {
+                    if is_directory(&metadata) && !is_link(&metadata) {
+                        let mut output = CommandOutput::default();
+                        directory_entries(
+                            &path,
+                            &args,
+                            context,
+                            &mut count,
+                            &mut output,
+                            &mut listing_budget,
+                            collator,
+                        )
+                        .map_err(|error| Unsupported::new(error.message))?;
+                        if !output.errors.is_empty() {
+                            return Err(Unsupported::new(
+                                "cannot inspect the directory's collation profile",
+                            ));
+                        }
+                    } else if is_link(&metadata) && is_directory(&metadata) {
+                        return Err(Unsupported::new(
+                            "Get-ChildItem on a reparse-point root is outside the native profile",
+                        ));
+                    } else {
+                        if selected(&metadata, &args, &path) {
+                            collator
+                                .sort_key(
+                                    file_name(&path)
+                                        .map_err(|error| Unsupported::new(error.message))?,
+                                    &mut listing_budget,
+                                )
+                                .map_err(|error| Unsupported::new(error.message))?;
+                            reserve_listing_result(&path, &args, &mut listing_budget)
+                                .map_err(|error| Unsupported::new(error.message))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for key in ["destination", "childpath", "newname"] {
+        if let Some(value) = args.get(key) {
+            let value = scalar_string(value).map_err(|error| Unsupported::new(error.message))?;
+            validate_path_text(&value).map_err(|error| Unsupported::new(error.message))?;
+        }
+    }
+    // Positional destination/child arguments need the same provider guard.
+    if let Some(value) = args.positional.get(1) {
+        validate_path_text(&scalar_string(value).map_err(|error| Unsupported::new(error.message))?)
+            .map_err(|error| Unsupported::new(error.message))?;
+    }
+    Ok(())
+}
+
+/// Called only when filesystem objects reach an ordinary display sink.
+/// Projections and -Name must not lose native eligibility because of links.
+pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsupported> {
+    if !cfg!(windows) {
+        return Err(Unsupported::new(
+            "native filesystem display is currently Windows-only",
+        ));
+    }
+    let mut budget = ListingBudget::new(context);
+    let args = static_arguments(command, context, &mut budget)?;
+    if command.name == "get-childitem" && args.flag("name") {
+        return Ok(());
+    }
+    let paths = if command.name == "get-childitem" {
+        listing_paths(&args, &[], context, &mut budget)
+    } else {
+        path_values(&args, &[], false)
+    }
+    .map_err(|error| Unsupported::new(error.message))?;
+    let collator = if command.name == "get-childitem" {
+        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
+    } else {
+        None
+    };
+    let mut visited = 0;
+    for path in paths {
+        context
+            .check_cancelled()
+            .map_err(|error| Unsupported::new(error.message))?;
+        let path = local_path(&path, context).map_err(|error| Unsupported::new(error.message))?;
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            // Missing sources emit errors, while New-Item can create a regular
+            // file/directory. Neither introduces an unknown link display.
+            continue;
+        };
+        if command.name == "get-childitem" && is_directory(&metadata) && !is_link(&metadata) {
+            let collator = collator.as_ref().ok_or_else(|| {
+                Unsupported::new("native ICU listing capability was not established")
+            })?;
+            let mut output = CommandOutput::default();
+            let entries = directory_entries(
+                &path,
+                &args,
+                context,
+                &mut visited,
+                &mut output,
+                &mut budget,
+                collator,
+            )
+            .map_err(|error| Unsupported::new(error.message))?;
+            if !output.errors.is_empty() {
+                return Err(Unsupported::new(
+                    "cannot inspect filesystem display metadata",
+                ));
+            }
+            for entry in entries {
+                if selected(&entry.metadata, &args, &entry.path) {
+                    validate_display_metadata(&entry.metadata)?;
+                }
+            }
+        } else if selected(&metadata, &args, &path) {
+            validate_display_metadata(&metadata)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_display_metadata(metadata: &Metadata) -> Result<(), Unsupported> {
+    if is_link(metadata) {
+        return Err(Unsupported::new(
+            "ordinary filesystem reparse-point display requires link-target support",
+        ));
+    }
+    metadata
+        .modified()
+        .map(|_| ())
+        .map_err(|error| Unsupported::new(format!("filesystem display timestamp: {error}")))
+}
+
+/// A separate proof for evaluators whose comparisons require printable ASCII.
+/// Unicode listing/display remains eligible when no such comparison is used.
+pub fn names_are_ascii(command: &Command, context: &Context) -> Result<bool, Unsupported> {
+    let mut budget = ListingBudget::new(context);
+    let args = static_arguments(command, context, &mut budget)?;
+    let paths = if command.name == "get-childitem" {
+        listing_paths(&args, &[], context, &mut budget)
+    } else {
+        path_values(&args, &[], false)
+    }
+    .map_err(|error| Unsupported::new(error.message))?;
+    let collator = if command.name == "get-childitem" {
+        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
+    } else {
+        None
+    };
+    let mut visited = 0;
+    for path in paths {
+        context
+            .check_cancelled()
+            .map_err(|error| Unsupported::new(error.message))?;
+        let path = local_path(&path, context).map_err(|error| Unsupported::new(error.message))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) if command.name == "new-item" => {
+                if !name_is_printable_ascii(
+                    file_name(&path).map_err(|error| Unsupported::new(error.message))?,
+                ) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if command.name == "get-childitem" && is_directory(&metadata) && !is_link(&metadata) {
+            let mut output = CommandOutput::default();
+            let entries = directory_entries(
+                &path,
+                &args,
+                context,
+                &mut visited,
+                &mut output,
+                &mut budget,
+                collator.as_ref().ok_or_else(|| {
+                    Unsupported::new("native ICU listing capability was not established")
+                })?,
+            )
+            .map_err(|error| Unsupported::new(error.message))?;
+            if !output.errors.is_empty() {
+                return Err(Unsupported::new("cannot inspect filesystem name proof"));
+            }
+            for entry in entries {
+                if !name_is_printable_ascii(
+                    file_name(&entry.path).map_err(|error| Unsupported::new(error.message))?,
+                ) {
+                    return Ok(false);
+                }
+            }
+        } else if selected(&metadata, &args, &path)
+            && !name_is_printable_ascii(
+                file_name(&path).map_err(|error| Unsupported::new(error.message))?,
+            )
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn name_is_printable_ascii(name: &str) -> bool {
+    name.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+fn static_value(expr: &Expr) -> Result<Value, Unsupported> {
+    match expr {
+        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Array(values) => values
+            .iter()
+            .map(static_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        _ => Err(Unsupported::new(
+            "filesystem source arguments must be static for preflight",
+        )),
+    }
+}
+
+pub fn execute(
+    name: &str,
+    args: &BoundArgs,
+    input: &[Value],
+    context: &mut Context,
+) -> Result<CommandOutput, EngineError> {
+    context.check_cancelled()?;
+    validate_args(name, args)?;
+    if name == "get-location" {
+        return Ok(CommandOutput {
+            values: vec![location_record(&context.cwd)?],
+            ..Default::default()
+        });
+    }
+    if name == "join-path" || name == "split-path" {
+        return path_command(name, args, input, context);
+    }
+    let default = name == "get-childitem";
+    let mut listing_budget = ListingBudget::new(context);
+    let paths = if name == "get-childitem" {
+        listing_paths(args, input, context, &mut listing_budget)?
+    } else {
+        path_values(args, input, default)?
+    };
+    // Validate every source before any operation, rather than discovering a
+    // provider-qualified second source after mutating the first one.
+    let paths = paths
+        .iter()
+        .map(|path| local_path(path, context))
+        .collect::<Result<Vec<_>, _>>()?;
+    if paths.len() > context.limits.max_values || paths.len() > context.limits.max_steps {
+        return Err(EngineError::new("filesystem path count limit exceeded"));
+    }
+    let mut output = CommandOutput::default();
+    let mut visited = 0;
+    let collator = if name == "get-childitem" {
+        Some(listing_profile(context)?)
+    } else {
+        None
+    };
+    for path in paths {
+        context.check_cancelled()?;
+        match name {
+            "get-childitem" => {
+                let collator = collator.as_ref().ok_or_else(|| {
+                    EngineError::new("native ICU listing capability was not established")
+                })?;
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if is_directory(&metadata) && !is_link(&metadata) => {
+                        let entries = directory_entries(
+                            &path,
+                            args,
+                            context,
+                            &mut visited,
+                            &mut output,
+                            &mut listing_budget,
+                            collator,
+                        )?;
+                        for entry in entries {
+                            context.check_cancelled()?;
+                            if selected(&entry.metadata, args, &entry.path) {
+                                let value = if args.flag("name") {
+                                    Value::String(file_name(&entry.path)?.to_owned())
+                                } else {
+                                    item_record(&entry.path, &entry.metadata)?
+                                };
+                                push_value(&mut output, value, context)?;
+                            }
+                        }
+                    }
+                    Ok(metadata) if is_link(&metadata) && is_directory(&metadata) => {
+                        listing_error(
+                            &mut output,
+                            &path,
+                            "listing a reparse-point root is outside the native profile",
+                            context,
+                            &mut listing_budget,
+                        )?;
+                    }
+                    Ok(metadata) => {
+                        if selected(&metadata, args, &path) {
+                            collator.sort_key(file_name(&path)?, &mut listing_budget)?;
+                            reserve_listing_result(&path, args, &mut listing_budget)?;
+                            let value = if args.flag("name") {
+                                Value::String(file_name(&path)?.to_owned())
+                            } else {
+                                item_record(&path, &metadata)?
+                            };
+                            push_value(&mut output, value, context)?;
+                        }
+                    }
+                    Err(error) => {
+                        listing_error(&mut output, &path, error, context, &mut listing_budget)?
+                    }
+                }
+            }
+            "get-item" => match fs::symlink_metadata(&path) {
+                Ok(metadata) if !hidden(&metadata, &path) || args.flag("force") => {
+                    push_value(&mut output, item_record(&path, &metadata)?, context)?;
+                }
+                Ok(_) => push_error(&mut output, &path, "item is hidden; use -Force", context)?,
+                Err(error) => push_error(&mut output, &path, error, context)?,
+            },
+            "test-path" => {
+                let kind = args
+                    .get("pathtype")
+                    .map(scalar_string)
+                    .transpose()?
+                    .unwrap_or_else(|| "Any".into());
+                if !["any", "leaf", "container"].contains(&kind.to_ascii_lowercase().as_str()) {
+                    return Err(EngineError::new("PathType must be Any, Leaf, or Container"));
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        let exists = match kind.to_ascii_lowercase().as_str() {
+                            "leaf" => !is_directory(&metadata),
+                            "container" => is_directory(&metadata),
+                            _ => true,
+                        };
+                        push_value(&mut output, Value::Bool(exists), context)?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        push_value(&mut output, Value::Bool(false), context)?;
+                    }
+                    Err(error) => {
+                        push_error(&mut output, &path, error, context)?;
+                        push_value(&mut output, Value::Bool(false), context)?;
+                    }
+                }
+            }
+            "resolve-path" => match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    // PowerShell resolves provider paths, not symbolic-link targets.
+                    let value = if args.flag("relative") {
+                        Value::String(relative_path(&context.cwd, &path)?)
+                    } else {
+                        location_record(&path)?
+                    };
+                    push_value(&mut output, value, context)?;
+                }
+                Err(error) => push_error(&mut output, &path, error, context)?,
+            },
+            "set-location" => match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => context.cwd = path,
+                Ok(_) => push_error(&mut output, &path, "not a directory", context)?,
+                Err(error) => push_error(&mut output, &path, error, context)?,
+            },
+            "new-item" => new_item(&path, args, context, &mut output)?,
+            "copy-item" | "move-item" | "rename-item" => {
+                transfer(name, &path, args, context, &mut output)?
+            }
+            "remove-item" => {
+                if is_protected_removal(&path, &context.cwd) {
+                    push_error(
+                        &mut output,
+                        &path,
+                        "refusing to remove the current directory or an ancestor",
+                        context,
+                    )?;
+                    continue;
+                }
+                let mut entries = Vec::new();
+                let mut count = 0;
+                collect_removal(
+                    &path,
+                    args.flag("recurse"),
+                    args.flag("force"),
+                    0,
+                    &mut count,
+                    &mut entries,
+                    context,
+                    &mut output,
+                )?;
+                // A failed preflight must not turn a nonrecursive removal into
+                // an implicit recursive deletion, or delete only part of a tree.
+                for (entry, metadata) in entries {
+                    context.check_cancelled()?;
+                    if args.flag("force") {
+                        if let Err(error) = clear_attributes(&entry, &metadata, 1 | 2 | 4) {
+                            push_error(&mut output, &entry, error, context)?;
+                            continue;
+                        }
+                    }
+                    let result = if is_directory(&metadata) {
+                        fs::remove_dir(&entry)
+                    } else {
+                        fs::remove_file(&entry)
+                    };
+                    if let Err(error) = result {
+                        if args.flag("force") {
+                            restore_attributes(&entry, &metadata);
+                        }
+                        push_error(&mut output, &entry, error, context)?;
+                    }
+                }
+            }
+            _ => return Err(EngineError::new("unknown filesystem command")),
+        }
+    }
+    Ok(output)
+}
+
+fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
+    let metadata = spec(name).ok_or_else(|| EngineError::new("unknown filesystem command"))?;
+    if args.positional.len() > metadata.max_positionals {
+        return Err(EngineError::new("too many filesystem arguments"));
+    }
+    for (name, value) in &args.named {
+        let kind = metadata
+            .parameters
+            .iter()
+            .find(|(parameter, _)| parameter == name)
+            .map(|(_, kind)| kind)
+            .ok_or_else(|| EngineError::new(format!("unsupported parameter: {name}")))?;
+        if matches!(kind, ParameterKind::Switch) && !matches!(value, Value::Bool(_)) {
+            return Err(EngineError::new("switch arguments must be Boolean"));
+        }
+    }
+    if args.get("path").is_some() && args.get("literalpath").is_some() {
+        return Err(EngineError::new(
+            "Path and LiteralPath are mutually exclusive",
+        ));
+    }
+    if (args.get("path").is_some() || args.get("literalpath").is_some())
+        && !args.positional.is_empty()
+    {
+        return Err(EngineError::new(
+            "do not mix named Path with positional path arguments",
+        ));
+    }
+    if name == "split-path" && args.flag("parent") && args.flag("leaf") {
+        return Err(EngineError::new("Parent and Leaf are mutually exclusive"));
+    }
+    for (parameter, permitted) in [
+        ("pathtype", &["any", "leaf", "container"][..]),
+        ("itemtype", &["file", "directory"][..]),
+    ] {
+        if let Some(value) = args.get(parameter) {
+            if !permitted.contains(&scalar_string(value)?.to_ascii_lowercase().as_str()) {
+                return Err(EngineError::new(format!(
+                    "unsupported {parameter}; expected {}",
+                    permitted.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scalar_string(value: &Value) -> Result<String, EngineError> {
+    match value {
+        Value::String(value) => Ok(value.clone()),
+        _ => Err(EngineError::new("filesystem paths must be strings")),
+    }
+}
+
+fn path_values(
+    args: &BoundArgs,
+    input: &[Value],
+    default: bool,
+) -> Result<Vec<String>, EngineError> {
+    let source = args
+        .get("literalpath")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.positional.first());
+    let mut paths = Vec::new();
+    fn append(value: &Value, paths: &mut Vec<String>) -> Result<(), EngineError> {
+        if let Value::Array(values) = value {
+            for value in values {
+                paths.push(scalar_string(value)?);
+            }
+        } else {
+            paths.push(scalar_string(value)?);
+        }
+        Ok(())
+    }
+    if let Some(value) = source {
+        append(value, &mut paths)?;
+    } else if !input.is_empty() {
+        for value in input {
+            append(value, &mut paths)?;
+        }
+    } else if default {
+        paths.push(".".into());
+    } else {
+        return Err(EngineError::new("missing Path argument"));
+    }
+    if paths.is_empty() {
+        return Err(EngineError::new("Path cannot be an empty array"));
+    }
+    Ok(paths)
+}
+
+fn validate_path_text(value: &str) -> Result<(), EngineError> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(EngineError::new("path is empty or contains NUL"));
+    }
+    if value.contains(['*', '?', '[', ']']) {
+        return Err(EngineError::new(
+            "wildcard paths are outside the native profile",
+        ));
+    }
+    if value.starts_with('~') || value.contains("::") {
+        return Err(EngineError::new(
+            "home/provider-qualified paths are outside the native profile",
+        ));
+    }
+    let bytes = value.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let rest = if drive { &value[2..] } else { value };
+    if rest.contains(':') || value.starts_with("\\\\") || value.starts_with("//") {
+        return Err(EngineError::new(
+            "only literal local filesystem paths are supported",
+        ));
+    }
+    #[cfg(windows)]
+    for part in rest.split(['\\', '/']) {
+        if part == "." || part == ".." || part.is_empty() {
+            continue;
+        }
+        let base = part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if part.ends_with(['.', ' '])
+            || part.contains(['<', '>', '|', '"'])
+            || part.chars().any(|ch| ch.is_control())
+            || matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+            )
+            || (base.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && base.as_bytes()[3].is_ascii_digit())
+            || ((base.starts_with("COM") || base.starts_with("LPT"))
+                && matches!(&base[3..], "¹" | "²" | "³"))
+        {
+            return Err(EngineError::new(
+                "ambiguous Win32 or device paths are outside the native profile",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn local_path(value: &str, context: &Context) -> Result<PathBuf, EngineError> {
+    validate_path_text(value)?;
+    #[cfg(windows)]
+    let value = value.replace('/', "\\");
+    let path = Path::new(&value);
+    let combined = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        context.cwd.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    path_text(&normalized)?;
+    Ok(normalized)
+}
+
+fn path_text(path: &Path) -> Result<&str, EngineError> {
+    path.to_str()
+        .ok_or_else(|| EngineError::new("path cannot be represented as Unicode"))
+}
+
+fn file_name(path: &Path) -> Result<&str, EngineError> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_str()
+        .ok_or_else(|| EngineError::new("filename cannot be represented as Unicode"))
+}
+
+fn is_directory(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x10 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_dir()
+    }
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Conservatively do not traverse any reparse point, including junctions.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn hidden(metadata: &Metadata, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = path;
+        metadata.file_attributes() & 2 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+    }
+}
+
+fn selected(metadata: &Metadata, args: &BoundArgs, path: &Path) -> bool {
+    (!args.flag("file") || !is_directory(metadata))
+        && (!args.flag("directory") || is_directory(metadata))
+        && (!args.flag("hidden") || hidden(metadata, path))
+        && (args.flag("force") || args.flag("hidden") || !hidden(metadata, path))
+}
+
+fn item_record(path: &Path, metadata: &Metadata) -> Result<Value, EngineError> {
+    let directory = is_directory(metadata);
+    let mut fields = BTreeMap::from([
+        ("Name".into(), Value::String(file_name(path)?.into())),
+        ("FullName".into(), Value::String(path_text(path)?.into())),
+        ("PSIsContainer".into(), Value::Bool(directory)),
+    ]);
+    if !directory {
+        let length = i64::try_from(metadata.len())
+            .map_err(|_| EngineError::new("file length exceeds native integer range"))?;
+        fields.insert("Length".into(), Value::Int(length));
+    }
+    let object = NativeObject::new(ObjectKind::FileSystem, fields);
+    #[cfg(windows)]
+    let object = {
+        use std::os::windows::fs::MetadataExt;
+        object.with_display(ObjectDisplay::FileSystem {
+            attributes: metadata.file_attributes(),
+            modified: metadata.modified()?,
+        })
+    };
+    Ok(Value::Object(object))
+}
+
+fn location_record(path: &Path) -> Result<Value, EngineError> {
+    let text = path_text(path)?.to_owned();
+    Ok(Value::Object(NativeObject::new(
+        ObjectKind::PathInfo,
+        BTreeMap::from([
+            ("Path".into(), Value::String(text.clone())),
+            ("ProviderPath".into(), Value::String(text)),
+        ]),
+    )))
+}
+
+struct Entry {
+    path: PathBuf,
+    metadata: Metadata,
+    key: Vec<u8>,
+}
+
+struct ListingBudget {
+    retained: usize,
+    limit: usize,
+}
+
+impl ListingBudget {
+    fn new(context: &Context) -> Self {
+        Self {
+            retained: 0,
+            limit: context.limits.max_output_bytes,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), EngineError> {
+        if bytes > self.limit.saturating_sub(self.retained) {
+            return Err(EngineError::new(
+                "filesystem listing retained-byte limit exceeded",
+            ));
+        }
+        self.retained += bytes;
+        Ok(())
+    }
+}
+
+fn reserve_listing_argument(
+    expr: &Expr,
+    depth: usize,
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<(), EngineError> {
+    context.check_cancelled()?;
+    if depth > context.limits.max_depth {
+        return Err(EngineError::new("filesystem argument depth limit exceeded"));
+    }
+    budget.reserve(std::mem::size_of::<Value>().saturating_mul(4))?;
+    match expr {
+        Expr::Literal(Value::String(value)) => budget.reserve(value.len()),
+        Expr::Literal(Value::Bool(_)) => Ok(()),
+        Expr::Array(values) => {
+            for value in values {
+                reserve_listing_argument(value, depth + 1, context, budget)?;
+            }
+            Ok(())
+        }
+        Expr::Literal(Value::Array(values)) => {
+            for value in values {
+                context.check_cancelled()?;
+                let Value::String(value) = value else {
+                    return Err(EngineError::new("filesystem paths must be strings"));
+                };
+                budget.reserve(
+                    std::mem::size_of::<Value>()
+                        .saturating_mul(2)
+                        .saturating_add(value.len()),
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err(EngineError::new(
+            "filesystem source arguments must be static strings",
+        )),
+    }
+}
+
+fn listing_paths(
+    args: &BoundArgs,
+    input: &[Value],
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<Vec<String>, EngineError> {
+    let source = args
+        .get("literalpath")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.positional.first());
+    let mut count = 0usize;
+    let mut reserve = |path: &str| -> Result<(), EngineError> {
+        context.check_cancelled()?;
+        count = count.saturating_add(1);
+        if count > context.limits.max_values || count > context.limits.max_steps {
+            return Err(EngineError::new("filesystem path count limit exceeded"));
+        }
+        // Account before cloning source strings and constructing absolute paths.
+        // The factor covers join/normalization temporaries and buffer growth.
+        let path_bytes = context
+            .cwd
+            .as_os_str()
+            .len()
+            .saturating_add(path.len())
+            .saturating_add(2);
+        budget.reserve(
+            path_bytes
+                .saturating_mul(8)
+                .saturating_add(std::mem::size_of::<PathBuf>().saturating_mul(4))
+                .saturating_add(std::mem::size_of::<Value>().saturating_mul(4)),
+        )
+    };
+    let mut reserve_value = |value: &Value| -> Result<(), EngineError> {
+        match value {
+            Value::String(path) => reserve(path),
+            Value::Array(values) => {
+                for value in values {
+                    let Value::String(path) = value else {
+                        return Err(EngineError::new("filesystem paths must be strings"));
+                    };
+                    reserve(path)?;
+                }
+                Ok(())
+            }
+            _ => Err(EngineError::new("filesystem paths must be strings")),
+        }
+    };
+    if let Some(source) = source {
+        reserve_value(source)?;
+    } else if !input.is_empty() {
+        for value in input {
+            reserve_value(value)?;
+        }
+    } else {
+        reserve(".")?;
+    }
+    path_values(args, input, true)
+}
+
+fn reserve_listing_result(
+    path: &Path,
+    args: &BoundArgs,
+    budget: &mut ListingBudget,
+) -> Result<(), EngineError> {
+    let name_bytes = file_name(path)?.len();
+    let vector_bytes = std::mem::size_of::<Value>().saturating_mul(4);
+    let bytes = if args.flag("name") {
+        vector_bytes.saturating_add(name_bytes)
+    } else {
+        // A BTreeMap allocates a node, not merely one pair per populated field.
+        // Reserve conservatively for that node, field keys, and Vec capacity.
+        let node_bytes = (std::mem::size_of::<String>()
+            + std::mem::size_of::<Value>()
+            + std::mem::size_of::<usize>())
+        .saturating_mul(16);
+        vector_bytes
+            .saturating_add(node_bytes)
+            .saturating_add(128)
+            .saturating_add(name_bytes)
+            .saturating_add(path_text(path)?.len())
+    };
+    budget.reserve(bytes)
+}
+
+fn listing_error(
+    output: &mut CommandOutput,
+    path: &Path,
+    error: impl std::fmt::Display,
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<(), EngineError> {
+    let error = error.to_string();
+    budget.reserve(
+        path_text(path)?
+            .len()
+            .saturating_add(error.len())
+            .saturating_add(2)
+            .saturating_add(std::mem::size_of::<String>().saturating_mul(4)),
+    )?;
+    push_error(output, path, error, context)
+}
+
+struct ListingCollator {
+    #[cfg(windows)]
+    native: windows_icu::Collator,
+}
+
+impl ListingCollator {
+    fn sort_key(&self, name: &str, budget: &mut ListingBudget) -> Result<Vec<u8>, EngineError> {
+        #[cfg(windows)]
+        {
+            self.native.sort_key(name, budget)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = budget;
+            Err(EngineError::new(
+                "native Windows ICU collation is unavailable",
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_icu {
+    use super::{EngineError, ListingBudget};
+    use std::ffi::{c_char, c_void};
+
+    type Open = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
+    type Close = unsafe extern "C" fn(*mut c_void);
+    type SetAttribute = unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32);
+    type SortKey = unsafe extern "C" fn(*const c_void, *const u16, i32, *mut u8, i32) -> i32;
+    type CollationVersion = unsafe extern "C" fn(*const c_void, *mut u8);
+    type LibraryVersion = unsafe extern "C" fn(*mut u8);
+    type Rules = unsafe extern "C" fn(*const c_void, *mut i32) -> *const u16;
+    type OpenRules =
+        unsafe extern "C" fn(*const u16, i32, i32, i32, *mut c_void, *mut i32) -> *mut c_void;
+    type Normalizer = unsafe extern "C" fn(*mut i32) -> *const c_void;
+    type RawDecomposition =
+        unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    struct Module(*mut c_void);
+
+    impl Module {
+        fn load(name: &str) -> Result<Self, EngineError> {
+            let name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            // SAFETY: name is NUL-terminated. LOAD_LIBRARY_SEARCH_SYSTEM32
+            // prevents the cwd or PATH from substituting a user-controlled DLL.
+            let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800) };
+            if module.is_null() {
+                Err(EngineError::new(
+                    "native Windows ICU library is unavailable",
+                ))
+            } else {
+                Ok(Self(module))
+            }
+        }
+
+        fn symbol(&self, name: &'static [u8]) -> Result<*mut c_void, EngineError> {
+            // SAFETY: callers supply static NUL-terminated ASCII API names.
+            let symbol = unsafe { GetProcAddress(self.0, name.as_ptr().cast()) };
+            if symbol.is_null() {
+                Err(EngineError::new(
+                    "required native Windows ICU API is unavailable",
+                ))
+            } else {
+                Ok(symbol)
+            }
+        }
+    }
+
+    impl Drop for Module {
+        fn drop(&mut self) {
+            // SAFETY: this Module owns one successful LoadLibraryExW reference.
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    pub(super) struct Collator {
+        _module: Module,
+        handle: *mut c_void,
+        close: Close,
+        key: SortKey,
+    }
+
+    impl Collator {
+        pub(super) fn open() -> Result<Self, EngineError> {
+            let module = Module::load("icu.dll")?;
+            // SAFETY: these exported ICU C functions have the declared ABI.
+            // The owned module remains loaded until after the collator closes.
+            let (
+                open,
+                close,
+                set,
+                key,
+                version,
+                library_version,
+                rules,
+                open_rules,
+                normalizer,
+                raw,
+            ) = unsafe {
+                (
+                    std::mem::transmute::<*mut c_void, Open>(module.symbol(b"ucol_open\0")?),
+                    std::mem::transmute::<*mut c_void, Close>(module.symbol(b"ucol_close\0")?),
+                    std::mem::transmute::<*mut c_void, SetAttribute>(
+                        module.symbol(b"ucol_setAttribute\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, SortKey>(
+                        module.symbol(b"ucol_getSortKey\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, CollationVersion>(
+                        module.symbol(b"ucol_getVersion\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, LibraryVersion>(
+                        module.symbol(b"u_getVersion\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, Rules>(module.symbol(b"ucol_getRules\0")?),
+                    std::mem::transmute::<*mut c_void, OpenRules>(
+                        module.symbol(b"ucol_openRules\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, Normalizer>(
+                        module.symbol(b"unorm2_getNFKCInstance\0")?,
+                    ),
+                    std::mem::transmute::<*mut c_void, RawDecomposition>(
+                        module.symbol(b"unorm2_getRawDecomposition\0")?,
+                    ),
+                )
+            };
+            let mut status = 0;
+            // SAFETY: locale is static ASCII; status is writable and live.
+            let handle = unsafe { open(c"en_US".as_ptr(), &mut status) };
+            if handle.is_null() || status > 0 {
+                if !handle.is_null() {
+                    // SAFETY: open returned a non-null owned collator.
+                    unsafe { close(handle) };
+                }
+                return Err(EngineError::new("native ICU en-US collator is unavailable"));
+            }
+            let mut collator = Self {
+                _module: module,
+                handle,
+                close,
+                key,
+            };
+            let mut actual_version = [0u8; 4];
+            let mut actual_library = [0u8; 4];
+            // SAFETY: ICU writes exactly four bytes to each version buffer.
+            unsafe {
+                version(collator.handle, actual_version.as_mut_ptr());
+                library_version(actual_library.as_mut_ptr());
+            }
+            // Verified against pinned pwsh 7.7.1/.NET 11: SortVersion.FullVersion
+            // 31129 == little-endian [153,121,0,0], from Windows ICU 72.1.0.4.
+            if actual_library != [72, 1, 0, 4] || actual_version != [153, 121, 0, 0] {
+                return Err(EngineError::new(
+                    "native ICU version is outside the verified pinned en-US profile",
+                ));
+            }
+            let complete_rules = ignore_case_rules(collator.handle, rules, normalizer, raw)?;
+            status = 0;
+            // SAFETY: rules are live UTF-16. UCOL_DEFAULT normalization and
+            // UCOL_SECONDARY strength match .NET's CloneCollatorWithOptions.
+            let tailored = unsafe {
+                open_rules(
+                    complete_rules.as_ptr(),
+                    complete_rules.len() as i32,
+                    -1,
+                    1,
+                    std::ptr::null_mut(),
+                    &mut status,
+                )
+            };
+            if tailored.is_null() || status > 0 {
+                if !tailored.is_null() {
+                    // SAFETY: open_rules returned a separately owned collator.
+                    unsafe { close(tailored) };
+                }
+                return Err(EngineError::new(
+                    "native ICU .NET IgnoreCase tailoring failed",
+                ));
+            }
+            // SAFETY: replace the old owned collator with the tailored one.
+            unsafe { close(collator.handle) };
+            collator.handle = tailored;
+            status = 0;
+            // .NET IgnoreCase selects secondary strength, retaining accents and
+            // punctuation; case-level and numeric ordering stay off.
+            for (attribute, value) in [(1, 21), (2, 16), (3, 16), (4, 16), (5, 1), (7, 16)] {
+                // SAFETY: live collator, valid UColAttribute/Value constants,
+                // and writable status. Configuration occurs before any use.
+                unsafe { set(collator.handle, attribute, value, &mut status) };
+            }
+            if status > 0 {
+                return Err(EngineError::new(
+                    "native ICU IgnoreCase configuration failed",
+                ));
+            }
+            Ok(collator)
+        }
+
+        pub(super) fn sort_key(
+            &self,
+            name: &str,
+            budget: &mut ListingBudget,
+        ) -> Result<Vec<u8>, EngineError> {
+            let utf16_length = name.encode_utf16().count();
+            let length = i32::try_from(utf16_length)
+                .map_err(|_| EngineError::new("filename exceeds native ICU length range"))?;
+            budget.reserve(utf16_length.saturating_mul(4))?;
+            let wide = name.encode_utf16().collect::<Vec<_>>();
+            // SAFETY: ICU only reads the exact live UTF-16 input. A null output
+            // with capacity zero queries the complete required key size.
+            let needed =
+                unsafe { (self.key)(self.handle, wide.as_ptr(), length, std::ptr::null_mut(), 0) };
+            let needed = usize::try_from(needed)
+                .ok()
+                .filter(|needed| *needed > 0)
+                .ok_or_else(|| EngineError::new("native ICU sort-key sizing failed"))?;
+            budget.reserve(needed)?;
+            let mut key = vec![0u8; needed];
+            // SAFETY: output capacity is the queried size, within i32 range.
+            let written = unsafe {
+                (self.key)(
+                    self.handle,
+                    wide.as_ptr(),
+                    length,
+                    key.as_mut_ptr(),
+                    needed as i32,
+                )
+            };
+            if written != needed as i32 {
+                return Err(EngineError::new("native ICU sort-key generation failed"));
+            }
+            Ok(key)
+        }
+    }
+
+    fn ignore_case_rules(
+        handle: *const c_void,
+        get_rules: Rules,
+        normalizer: Normalizer,
+        raw: RawDecomposition,
+    ) -> Result<Vec<u16>, EngineError> {
+        let mut length = 0;
+        // SAFETY: handle is live; ICU's returned rules remain owned by it.
+        let base = unsafe { get_rules(handle, &mut length) };
+        if !(0..=32768).contains(&length) || (length != 0 && base.is_null()) {
+            return Err(EngineError::new("unsupported native ICU locale rules"));
+        }
+        let mut rules = Vec::with_capacity(length as usize + 3072);
+        if length > 0 {
+            // SAFETY: ICU supplies the exact valid UTF-16 rule span.
+            rules.extend_from_slice(unsafe { std::slice::from_raw_parts(base, length as usize) });
+        }
+        let mut status = 0;
+        // SAFETY: status is writable; ICU owns this immutable singleton.
+        let nfkc = unsafe { normalizer(&mut status) };
+        if nfkc.is_null() || status > 0 {
+            return Err(EngineError::new(
+                "native ICU normalization data is unavailable",
+            ));
+        }
+        let decomposition = |character: u16| -> Result<Option<u16>, EngineError> {
+            let mut buffer = [0u16; 8];
+            let mut status = 0;
+            // SAFETY: the immutable normalizer is live and buffer is writable.
+            let count = unsafe {
+                raw(
+                    nfkc,
+                    i32::from(character),
+                    buffer.as_mut_ptr(),
+                    8,
+                    &mut status,
+                )
+            };
+            if status > 0 || count > 8 {
+                return Err(EngineError::new("native ICU decomposition lookup failed"));
+            }
+            match count {
+                -1 => Ok(None),
+                1 => Ok(Some(buffer[0])),
+                // Precomposed voiced kana decompose into a base plus a mark.
+                2 => Ok(Some(0)),
+                _ => Err(EngineError::new("unsupported native ICU decomposition")),
+            }
+        };
+        let mut unvoiced = 0;
+        for character in (0x3041u16..=0x3096).chain(0x309d..=0x309e) {
+            if decomposition(character)?.is_none() {
+                relation(&mut rules, character, b'<' as u16, character + 0x60);
+                unvoiced += 1;
+            }
+        }
+        let mut pairs = 0;
+        let mut fingerprint = 2_166_136_261u32;
+        for (start, end) in [
+            (0xff01u16, 0xff5e),
+            (0xffe0, 0xffe6),
+            (0xff61, 0xff9d),
+            (0xffa0, 0xffbe),
+            (0xffc2, 0xffc7),
+            (0xffca, 0xffcf),
+            (0xffd2, 0xffd7),
+            (0xffda, 0xffdc),
+        ] {
+            for higher in start..=end {
+                // .NET's width table excludes backslash and the halfwidth
+                // prolonged-sound mark; both already differ at primary level.
+                if matches!(higher, 0xff3c | 0xff70) {
+                    continue;
+                }
+                let lower = decomposition(higher)?
+                    .filter(|lower| *lower != 0)
+                    .ok_or_else(|| EngineError::new("native ICU width mapping is unavailable"))?;
+                for byte in lower.to_le_bytes().into_iter().chain(higher.to_le_bytes()) {
+                    fingerprint = (fingerprint ^ u32::from(byte)).wrapping_mul(16_777_619);
+                }
+                relation(&mut rules, lower, b'<' as u16, higher);
+                pairs += 1;
+            }
+        }
+        // Exact public .NET width-map facts, checked without shipping a second
+        // Unicode mapping table. Any ICU data mismatch fails closed.
+        if pairs != 212 || fingerprint != 0x4103_2ae8 || unvoiced != 61 {
+            return Err(EngineError::new(
+                "native ICU width/kana data differs from the verified .NET profile",
+            ));
+        }
+        for uppercase in 0xff21u16..=0xff3a {
+            relation(&mut rules, uppercase + 0x20, b'=' as u16, uppercase);
+        }
+        relation(&mut rules, b'a' as u16, b'=' as u16, b'a' as u16);
+        Ok(rules)
+    }
+
+    fn relation(rules: &mut Vec<u16>, left: u16, operator: u16, right: u16) {
+        rules.push(b'&' as u16);
+        if left <= 0x7f && (left as u8).is_ascii_punctuation() {
+            rules.push(b'\\' as u16);
+        }
+        rules.extend([left, operator, right]);
+    }
+
+    impl Drop for Collator {
+        fn drop(&mut self) {
+            // SAFETY: handle is owned, initialized, and its module is live.
+            unsafe { (self.close)(self.handle) };
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn missing_library_is_rejected() -> bool {
+        Module::load("native-pwsh-missing-icu-test.dll").is_err()
+    }
+}
+
+fn listing_profile(context: &Context) -> Result<ListingCollator, EngineError> {
+    for name in [
+        "DOTNET_SYSTEM_GLOBALIZATION_USENLS",
+        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT",
+    ] {
+        if context
+            .env(name)
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        {
+            return Err(EngineError::new(
+                "Get-ChildItem requires the en-US ICU globalization profile",
+            ));
+        }
+    }
+    for name in [
+        "DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU",
+        "DOTNET_ICU_VERSION_OVERRIDE",
+    ] {
+        if context.env(name).is_some_and(|value| !value.is_empty()) {
+            return Err(EngineError::new(
+                "Get-ChildItem requires the verified system Windows ICU profile",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultLocaleName(name: *mut u16, count: i32) -> i32;
+        }
+        let mut name = [0u16; 85];
+        // SAFETY: name points to a writable buffer of the supplied length.
+        let count = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+        if count == 0
+            || String::from_utf16(&name[..count as usize - 1])
+                .map_or(true, |name| !name.eq_ignore_ascii_case("en-US"))
+        {
+            return Err(EngineError::new(
+                "Get-ChildItem currently requires the en-US user locale",
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        return Err(EngineError::new(
+            "Get-ChildItem collation is currently Windows/en-US ICU only",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        Ok(ListingCollator {
+            native: windows_icu::Collator::open()?,
+        })
+    }
+}
+
+fn directory_entries(
+    path: &Path,
+    args: &BoundArgs,
+    context: &Context,
+    visited: &mut usize,
+    output: &mut CommandOutput,
+    budget: &mut ListingBudget,
+    collator: &ListingCollator,
+) -> Result<Vec<Entry>, EngineError> {
+    let iterator = match fs::read_dir(path) {
+        Ok(iterator) => iterator,
+        Err(error) => {
+            listing_error(output, path, error, context, budget)?;
+            return Ok(Vec::new());
+        }
+    };
+    let mut entries = Vec::new();
+    for entry in iterator {
+        context.check_cancelled()?;
+        *visited += 1;
+        if *visited > context.limits.max_values || *visited > context.limits.max_steps {
+            return Err(EngineError::new(
+                "filesystem enumeration count limit exceeded",
+            ));
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                listing_error(output, path, error, context, budget)?;
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let path_bytes = path
+            .as_os_str()
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(1);
+        // DirEntry::metadata does not follow symlinks. On Windows it uses the
+        // enumerated attributes, so invisible/projection-filtered entries need
+        // neither an allocated full path nor collation/display eligibility.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                budget.reserve(path_bytes.saturating_mul(2))?;
+                listing_error(output, &entry.path(), error, context, budget)?;
+                continue;
+            }
+        };
+        if !selected(&metadata, args, Path::new(&name)) {
+            continue;
+        }
+        // Reserve before allocating the full path/key or retaining the entry.
+        // Four Entry slots cover Vec growth plus stable-sort scratch storage.
+        budget.reserve(
+            path_bytes
+                .saturating_mul(2)
+                .saturating_add(name.len().saturating_mul(3))
+                .saturating_add(std::mem::size_of::<Entry>().saturating_mul(4)),
+        )?;
+        let path = entry.path();
+        let key = collator.sort_key(file_name(&path)?, budget)?;
+        reserve_listing_result(&path, args, budget)?;
+        entries.push(Entry {
+            path,
+            metadata,
+            key,
+        });
+    }
+    entries.sort_by(|left, right| {
+        is_directory(&right.metadata)
+            .cmp(&is_directory(&left.metadata))
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    Ok(entries)
+}
+
+fn push_value(
+    output: &mut CommandOutput,
+    value: Value,
+    context: &Context,
+) -> Result<(), EngineError> {
+    if output.values.len() >= context.limits.max_values {
+        return Err(EngineError::new("filesystem output count limit exceeded"));
+    }
+    output.values.push(value);
+    Ok(())
+}
+
+fn push_error(
+    output: &mut CommandOutput,
+    path: &Path,
+    error: impl std::fmt::Display,
+    context: &Context,
+) -> Result<(), EngineError> {
+    if output.errors.len() >= context.limits.max_values {
+        return Err(EngineError::new("filesystem error count limit exceeded"));
+    }
+    output.errors.push(format!("{}: {error}", path_text(path)?));
+    Ok(())
+}
+
+fn path_command(
+    name: &str,
+    args: &BoundArgs,
+    input: &[Value],
+    context: &Context,
+) -> Result<CommandOutput, EngineError> {
+    let paths = path_values(args, input, false)?;
+    let mut output = CommandOutput::default();
+    for path in paths {
+        context.check_cancelled()?;
+        validate_path_text(&path)?;
+        let value = if name == "join-path" {
+            let child = args.string("childpath", 1)?;
+            validate_path_text(&child)?;
+            #[cfg(windows)]
+            let (path, child) = (path.replace('/', "\\"), child.replace('/', "\\"));
+            if Path::new(&child)
+                .components()
+                .any(|component| matches!(component, Component::Prefix(_)))
+            {
+                return Err(EngineError::new("ChildPath must not specify a drive"));
+            }
+            // Unlike PathBuf::join, Join-Path keeps Path when ChildPath begins
+            // with a separator.
+            let child = child.trim_start_matches(['\\', '/']);
+            path_text(&Path::new(&path).join(child))?.to_owned()
+        } else {
+            #[cfg(windows)]
+            let path = path.replace('/', "\\");
+            if matches!(path.rsplit(['\\', '/']).next(), Some("." | "..")) {
+                return Err(EngineError::new(
+                    "Split-Path with a terminal dot component is outside the native profile",
+                ));
+            }
+            let path = Path::new(&path);
+            if args.flag("leaf") {
+                path.file_name()
+                    .map(|name| {
+                        name.to_str()
+                            .ok_or_else(|| EngineError::new("non-Unicode path"))
+                    })
+                    .transpose()?
+                    .unwrap_or(if path.has_root() {
+                        path_text(path)?
+                    } else {
+                        ""
+                    })
+                    .to_owned()
+            } else {
+                path.parent()
+                    .map(path_text)
+                    .transpose()?
+                    .unwrap_or("")
+                    .to_owned()
+            }
+        };
+        push_value(&mut output, Value::String(value), context)?;
+    }
+    Ok(output)
+}
+
+fn relative_path(base: &Path, target: &Path) -> Result<String, EngineError> {
+    let base = base.components().collect::<Vec<_>>();
+    let target_components = target.components().collect::<Vec<_>>();
+    if base
+        .first()
+        .zip(target_components.first())
+        .is_some_and(|(left, right)| !component_equal(left, right))
+    {
+        return Ok(path_text(target)?.to_owned());
+    }
+    let shared = base
+        .iter()
+        .zip(&target_components)
+        .take_while(|(left, right)| component_equal(left, right))
+        .count();
+    let mut relative = PathBuf::new();
+    if shared == base.len() {
+        relative.push(".");
+    } else {
+        for _ in shared..base.len() {
+            relative.push("..");
+        }
+    }
+    for component in &target_components[shared..] {
+        relative.push(component.as_os_str());
+    }
+    path_text(&relative).map(str::to_owned)
+}
+
+fn new_item(
+    path: &Path,
+    args: &BoundArgs,
+    context: &Context,
+    output: &mut CommandOutput,
+) -> Result<(), EngineError> {
+    let kind = args
+        .get("itemtype")
+        .map(scalar_string)
+        .transpose()?
+        .unwrap_or_else(|| "File".into());
+    if !kind.eq_ignore_ascii_case("file") && !kind.eq_ignore_ascii_case("directory") {
+        return Err(EngineError::new("ItemType must be File or Directory"));
+    }
+    let directory = kind.eq_ignore_ascii_case("directory");
+    let existing = fs::symlink_metadata(path).ok();
+    if existing.as_ref().is_some_and(is_link) {
+        return push_error(
+            output,
+            path,
+            "reparse-point mutation is not supported",
+            context,
+        );
+    }
+    if let Err(error) = reject_link_ancestors(path) {
+        return push_error(output, path, error, context);
+    }
+    let result = if directory {
+        if args.flag("force") || existing.is_none() {
+            fs::create_dir_all(path)
+        } else {
+            fs::create_dir(path)
+        }
+    } else {
+        if args.flag("force") {
+            if let Some(parent) = path.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    return push_error(output, path, error, context);
+                }
+            }
+        }
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(args.flag("force"))
+            .create_new(!args.flag("force"))
+            .open(path)
+            .map(|_| ())
+    };
+    match result {
+        Ok(()) => push_value(
+            output,
+            item_record(path, &fs::symlink_metadata(path)?)?,
+            context,
+        ),
+        Err(error) => push_error(output, path, error, context),
+    }
+}
+
+fn reject_link_ancestors(path: &Path) -> io::Result<()> {
+    for parent in path.ancestors().skip(1) {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(io::Error::other(
+                    "mutation through a reparse-point ancestor is not supported",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn transfer(
+    name: &str,
+    source: &Path,
+    args: &BoundArgs,
+    context: &Context,
+    output: &mut CommandOutput,
+) -> Result<(), EngineError> {
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) => return push_error(output, source, error, context),
+    };
+    if is_link(&metadata) {
+        return push_error(
+            output,
+            source,
+            "reparse-point mutation is not supported",
+            context,
+        );
+    }
+    if name == "copy-item" && is_directory(&metadata) {
+        return push_error(
+            output,
+            source,
+            "native Copy-Item supports files only; directory copy is not implemented",
+            context,
+        );
+    }
+    if name != "copy-item" && is_protected_removal(source, &context.cwd) {
+        return push_error(
+            output,
+            source,
+            "cannot move or rename the current directory or an ancestor",
+            context,
+        );
+    }
+    if hidden(&metadata, source) && !args.flag("force") {
+        return push_error(output, source, "item is hidden; use -Force", context);
+    }
+    let mut destination = if name == "rename-item" {
+        let new_name = args.string("newname", 1)?;
+        validate_path_text(&new_name)?;
+        if new_name.contains(['\\', '/', ':']) || new_name == "." || new_name == ".." {
+            return Err(EngineError::new("NewName must be a single filename"));
+        }
+        source
+            .parent()
+            .ok_or_else(|| EngineError::new("cannot rename a filesystem root"))?
+            .join(new_name)
+    } else {
+        local_path(&args.string("destination", 1)?, context)?
+    };
+    if let Err(error) =
+        reject_link_ancestors(source).and_then(|_| reject_link_ancestors(&destination))
+    {
+        return push_error(output, source, error, context);
+    }
+    if let Ok(existing) = fs::symlink_metadata(&destination) {
+        if is_link(&existing) {
+            return push_error(
+                output,
+                &destination,
+                "reparse-point mutation is not supported",
+                context,
+            );
+        }
+        if existing.is_dir() && name != "rename-item" {
+            destination.push(
+                source
+                    .file_name()
+                    .ok_or_else(|| EngineError::new("cannot transfer a filesystem root"))?,
+            );
+        }
+    }
+    if paths_equal(source, &destination) {
+        return push_error(
+            output,
+            source,
+            "source and destination are identical",
+            context,
+        );
+    }
+    if let Ok(existing) = fs::symlink_metadata(&destination) {
+        if is_link(&existing)
+            || existing.is_dir()
+            || is_directory(&metadata)
+            || (name != "copy-item" && !args.flag("force"))
+        {
+            return push_error(output, &destination, "destination already exists", context);
+        }
+        if args.flag("force") {
+            if let Err(error) = clear_attributes(&destination, &existing, 1 | 2) {
+                return push_error(output, &destination, error, context);
+            }
+        }
+    }
+    if name == "move-item" && args.flag("force") {
+        if let Err(error) = clear_attributes(source, &metadata, 1 | 2) {
+            return push_error(output, source, error, context);
+        }
+    }
+    context.check_cancelled()?;
+    let result = if name == "copy-item" {
+        copy_file(source, &destination, context)
+    } else {
+        fs::rename(source, &destination)
+    };
+    context.check_cancelled()?;
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => push_error(output, source, error, context),
+    }
+}
+
+fn copy_file(source: &Path, destination: &Path, context: &Context) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        type Progress = unsafe extern "system" fn(
+            i64,
+            i64,
+            i64,
+            i64,
+            u32,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> u32;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CopyFileExW(
+                source: *const u16,
+                destination: *const u16,
+                progress: Option<Progress>,
+                data: *mut c_void,
+                cancelled: *mut i32,
+                flags: u32,
+            ) -> i32;
+        }
+        unsafe extern "system" fn progress(
+            _: i64,
+            _: i64,
+            _: i64,
+            _: i64,
+            _: u32,
+            _: u32,
+            _: *mut c_void,
+            _: *mut c_void,
+            data: *mut c_void,
+        ) -> u32 {
+            // SAFETY: CopyFileExW is synchronous; its data is a shared Context
+            // reference kept live by copy_file until the callback has returned.
+            let context = unsafe { &*data.cast::<Context>() };
+            u32::from(context.check_cancelled().is_err())
+        }
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        let source = wide(source);
+        let destination = wide(destination);
+        // SAFETY: UTF-16 paths and the shared Context live for the complete
+        // synchronous call; the callback does not mutate or retain Context.
+        if unsafe {
+            CopyFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                Some(progress),
+                (context as *const Context).cast_mut().cast(),
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = context;
+        fs::copy(source, destination).map(|_| ())
+    }
+}
+
+fn clear_attributes(path: &Path, metadata: &Metadata, mask: u32) -> io::Result<()> {
+    if !is_link(metadata) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let attributes = metadata.file_attributes();
+            if attributes & mask != 0 {
+                set_attributes(path, attributes & !mask)?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = mask;
+            if metadata.permissions().readonly() {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(permissions.mode() | 0o200);
+                fs::set_permissions(path, permissions)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_attributes(path: &Path, attributes: u32) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    // SAFETY: path is a live NUL-terminated UTF-16 string.
+    if unsafe { SetFileAttributesW(path.as_ptr(), attributes) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn restore_attributes(path: &Path, metadata: &Metadata) {
+    if is_link(metadata) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = set_attributes(path, metadata.file_attributes());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::set_permissions(path, metadata.permissions());
+    }
+}
+
+fn component_equal(left: &Component<'_>, right: &Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                left: *const u16,
+                left_len: i32,
+                right: *const u16,
+                right_len: i32,
+                ignore_case: i32,
+            ) -> i32;
+        }
+        let left = left.as_os_str().encode_wide().collect::<Vec<_>>();
+        let right = right.as_os_str().encode_wide().collect::<Vec<_>>();
+        // SAFETY: both UTF-16 buffers live for the call with exact lengths.
+        unsafe {
+            CompareStringOrdinal(
+                left.as_ptr(),
+                left.len() as i32,
+                right.as_ptr(),
+                right.len() as i32,
+                1,
+            ) == 2
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    let left = left.components().collect::<Vec<_>>();
+    let right = right.components().collect::<Vec<_>>();
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(&right)
+            .all(|(left, right)| component_equal(left, right))
+}
+
+fn is_protected_removal(path: &Path, cwd: &Path) -> bool {
+    let path_components = path.components().collect::<Vec<_>>();
+    let cwd_components = cwd.components().collect::<Vec<_>>();
+    path.parent().is_none()
+        || (path_components.len() <= cwd_components.len()
+            && path_components
+                .iter()
+                .zip(&cwd_components)
+                .all(|(left, right)| component_equal(left, right)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_removal(
+    path: &Path,
+    recurse: bool,
+    force: bool,
+    depth: usize,
+    count: &mut usize,
+    entries: &mut Vec<(PathBuf, Metadata)>,
+    context: &Context,
+    output: &mut CommandOutput,
+) -> Result<(), EngineError> {
+    context.check_cancelled()?;
+    *count += 1;
+    if *count > context.limits.max_values
+        || *count > context.limits.max_steps
+        || depth > context.limits.max_depth
+    {
+        entries.clear();
+        return Err(EngineError::new(
+            "filesystem removal count/depth limit exceeded",
+        ));
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            entries.clear();
+            return push_error(output, path, error, context);
+        }
+    };
+    if let Err(error) = reject_link_ancestors(path) {
+        entries.clear();
+        return push_error(output, path, error, context);
+    }
+    #[cfg(windows)]
+    let system = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 4 != 0
+    };
+    #[cfg(not(windows))]
+    let system = false;
+    if !force && (hidden(&metadata, path) || system || metadata.permissions().readonly()) {
+        entries.clear();
+        return push_error(
+            output,
+            path,
+            "hidden/read-only item requires -Force",
+            context,
+        );
+    }
+    if is_directory(&metadata) && !is_link(&metadata) {
+        let children = match fs::read_dir(path) {
+            Ok(children) => children,
+            Err(error) => {
+                entries.clear();
+                return push_error(output, path, error, context);
+            }
+        };
+        for child in children {
+            context.check_cancelled()?;
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => {
+                    entries.clear();
+                    return push_error(output, path, error, context);
+                }
+            };
+            if !recurse {
+                entries.clear();
+                return push_error(
+                    output,
+                    path,
+                    "nonempty directory requires explicit -Recurse",
+                    context,
+                );
+            }
+            let errors = output.errors.len();
+            collect_removal(
+                &child.path(),
+                recurse,
+                force,
+                depth + 1,
+                count,
+                entries,
+                context,
+                output,
+            )?;
+            if output.errors.len() != errors {
+                entries.clear();
+                return Ok(());
+            }
+        }
+    }
+    entries.push((path.to_owned(), metadata));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let name = format!(
+                "native-pwsh-filesystem-test-{}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            );
+            let root = std::env::temp_dir().join(name);
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn context(&self) -> Context {
+            let mut context = Context::current().unwrap();
+            context.cwd = self.0.clone();
+            context
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Only remove this fixture, created with create_dir (not create_dir_all).
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn arguments(path: &str, named: &[(&str, Value)]) -> BoundArgs {
+        BoundArgs {
+            positional: vec![Value::String(path.into())],
+            named: named
+                .iter()
+                .map(|(key, value)| ((*key).into(), value.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn singleton_filesystem_and_location_values_are_native_objects_not_hashtables() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        let directory = execute("get-item", &arguments(".", &[]), &[], &mut context).unwrap();
+        let [Value::Object(directory)] = directory.values.as_slice() else {
+            panic!("a singleton directory must be one native object");
+        };
+        assert_eq!(directory.kind, ObjectKind::FileSystem);
+        assert_eq!(directory.fields.len(), 3);
+        assert!(!directory.fields.contains_key("Length"));
+        assert!(!directory.fields.contains_key("Count"));
+        fs::write(fixture.0.join("file"), b"data").unwrap();
+        let file = execute("get-item", &arguments("file", &[]), &[], &mut context).unwrap();
+        let [Value::Object(file)] = file.values.as_slice() else {
+            panic!("a singleton file must be one native object");
+        };
+        assert_eq!(file.kind, ObjectKind::FileSystem);
+        assert_eq!(file.fields.get("Length"), Some(&Value::Int(4)));
+        let location = execute("get-location", &BoundArgs::default(), &[], &mut context).unwrap();
+        let [Value::Object(location)] = location.values.as_slice() else {
+            panic!("a singleton location must be one native object");
+        };
+        assert_eq!(location.kind, ObjectKind::PathInfo);
+        assert_eq!(location.fields.len(), 2);
+        assert!(!location.fields.contains_key("Length"));
+        assert!(!location.fields.contains_key("Count"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filesystem_display_uses_actual_metadata_without_expanding_script_properties() {
+        use std::os::windows::fs::MetadataExt;
+        fn assert_display(value: &Value, metadata: &Metadata) {
+            let Value::Object(object) = value else {
+                panic!("expected filesystem object");
+            };
+            assert_eq!(object.kind, ObjectKind::FileSystem);
+            assert_eq!(
+                object.display,
+                Some(ObjectDisplay::FileSystem {
+                    attributes: metadata.file_attributes(),
+                    modified: metadata.modified().unwrap(),
+                })
+            );
+            assert!(!object.fields.contains_key("Attributes"));
+            assert!(!object.fields.contains_key("LastWriteTime"));
+        }
+
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        if listing_profile(&context).is_err() {
+            return;
+        }
+        context.cwd.push("résumé");
+        fs::create_dir(&context.cwd).unwrap();
+        let directory = execute(
+            "new-item",
+            &arguments("child", &[("itemtype", Value::String("Directory".into()))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        assert!(directory.errors.is_empty());
+        let directory_metadata = fs::symlink_metadata(context.cwd.join("child")).unwrap();
+        let created = execute("new-item", &arguments("file.txt", &[]), &[], &mut context).unwrap();
+        assert!(created.errors.is_empty());
+        let path = context.cwd.join("file.txt");
+        let created_metadata = fs::symlink_metadata(&path).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_135_840),
+            ),
+        )
+        .unwrap();
+        drop(file);
+        let attributes = created_metadata.file_attributes();
+        set_attributes(&path, attributes | 1 | 2).unwrap();
+        let expected = fs::symlink_metadata(&path).unwrap();
+        let queried = execute(
+            "get-item",
+            &arguments("file.txt", &[("force", Value::Bool(true))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        let listed = execute(
+            "get-childitem",
+            &BoundArgs {
+                named: BTreeMap::from([("force".into(), Value::Bool(true))]),
+                ..Default::default()
+            },
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        set_attributes(&path, attributes).unwrap();
+        assert_display(&directory.values[0], &directory_metadata);
+        assert_display(&created.values[0], &created_metadata);
+        assert!(queried.errors.is_empty());
+        assert_display(&queried.values[0], &expected);
+        assert!(listed.errors.is_empty());
+        assert_eq!(listed.values.len(), 2);
+        assert_display(&listed.values[0], &directory_metadata);
+        assert_display(&listed.values[1], &expected);
+        assert_eq!(
+            listed.values[1].property("FullName"),
+            Some(&Value::String(path_text(&path).unwrap().to_owned()))
+        );
+    }
+
+    #[test]
+    fn records_and_location_preserve_unicode_without_chdir() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        let original = std::env::current_dir().unwrap();
+        let result = execute(
+            "new-item",
+            &arguments("résumé", &[("itemtype", Value::String("Directory".into()))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(
+            result.values[0].property("Name"),
+            Some(&Value::String("résumé".into()))
+        );
+        assert_eq!(
+            result.values[0].property("PSIsContainer"),
+            Some(&Value::Bool(true))
+        );
+        assert!(result.values[0].property("Length").is_none());
+        execute("set-location", &arguments("résumé", &[]), &[], &mut context).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        let result = execute("get-location", &BoundArgs::default(), &[], &mut context).unwrap();
+        assert_eq!(
+            result.values[0].property("Path"),
+            Some(&Value::String(
+                path_text(&fixture.0.join("résumé")).unwrap().into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_path_types_and_nonterminating_missing_item() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("data.txt"), b"three").unwrap();
+        let mut context = fixture.context();
+        for (path, kind, expected) in [
+            ("data.txt", "Leaf", true),
+            ("data.txt", "Container", false),
+            (".", "Container", true),
+            ("missing", "Any", false),
+        ] {
+            let output = execute(
+                "test-path",
+                &arguments(path, &[("pathtype", Value::String(kind.into()))]),
+                &[],
+                &mut context,
+            )
+            .unwrap();
+            assert_eq!(output.values, vec![Value::Bool(expected)]);
+        }
+        let output = execute("get-item", &arguments("missing", &[]), &[], &mut context).unwrap();
+        assert!(output.values.is_empty());
+        assert_eq!(output.errors.len(), 1);
+        let output = execute("get-item", &arguments("data.txt", &[]), &[], &mut context).unwrap();
+        assert_eq!(output.values[0].property("Length"), Some(&Value::Int(5)));
+    }
+
+    #[test]
+    fn lexical_paths_reject_other_providers_and_do_not_resolve_symlinks() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        for path in [
+            "env:PATH",
+            "HKLM:\\Software",
+            "C:relative",
+            "*.txt",
+            "\\\\server\\share",
+        ] {
+            assert!(execute("get-item", &arguments(path, &[]), &[], &mut context).is_err());
+        }
+        #[cfg(windows)]
+        for root in [r"F:\", r"F:\\", r"F:\\\", "F:////"] {
+            assert_eq!(local_path(root, &context).unwrap(), Path::new(r"F:\"));
+        }
+        let args = BoundArgs {
+            positional: vec![
+                Value::String("parent".into()),
+                Value::String("child".into()),
+            ],
+            ..Default::default()
+        };
+        let output = execute("join-path", &args, &[], &mut context).unwrap();
+        assert_eq!(
+            output.values,
+            vec![Value::String(
+                path_text(&Path::new("parent").join("child"))
+                    .unwrap()
+                    .into()
+            )]
+        );
+        let output = execute(
+            "split-path",
+            &arguments("parent", &[("leaf", Value::Bool(true))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        assert_eq!(output.values, vec![Value::String("parent".into())]);
+    }
+
+    #[test]
+    fn name_comparison_proof_excludes_controls_without_restricting_listing() {
+        assert!(name_is_printable_ascii("ordinary notes'~.txt"));
+        for name in [
+            "control\u{1}.txt",
+            "tab\t.txt",
+            "newline\n.txt",
+            "delete\u{7f}.txt",
+            "café.txt",
+        ] {
+            assert!(!name_is_printable_ascii(name));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_icu_sort_profile_is_not_ordinal_and_fails_closed() {
+        let context = Context::current().unwrap();
+        let collator = listing_profile(&context).unwrap();
+        let mut budget = ListingBudget::new(&context);
+        let mut names = ["ab", "a.b", "a-b", "a_b", "Z", "alpha", "A"].to_vec();
+        names.sort_by_key(|name| collator.sort_key(name, &mut budget).unwrap());
+        assert_eq!(names, ["A", "a_b", "a-b", "a.b", "ab", "alpha", "Z"]);
+        assert!(collator.sort_key("résumé.txt", &mut budget).is_ok());
+        assert!(windows_icu::missing_library_is_rejected());
+        let mut unsupported = context.clone();
+        unsupported.set_env("DOTNET_SYSTEM_GLOBALIZATION_USENLS", Some("1".into()));
+        assert!(listing_profile(&unsupported).is_err());
+        unsupported.set_env("DOTNET_SYSTEM_GLOBALIZATION_USENLS", None);
+        unsupported.set_env(
+            "DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU",
+            Some("different-icu".into()),
+        );
+        assert!(listing_profile(&unsupported).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_icu_unicode_sort_keys_match_pinned_powershell_ignore_case() {
+        let fixture = Fixture::new();
+        let names = [
+            "a.txt",
+            "a b.txt",
+            "a'b.txt",
+            "a_b.txt",
+            "a-b.txt",
+            "a.b.txt",
+            "$cash.txt",
+            "(notes).txt",
+            "[notes].txt",
+            "!notes.txt",
+            "café",
+            "cafe\u{301}",
+            "résumé",
+            "資料",
+            "漢字",
+            "🦀",
+            "AB",
+            "ＡＢ",
+            "かな",
+            "カナ",
+            "ｶﾅ",
+            "が",
+            "ガ",
+            "ｶﾞ",
+            "ば",
+            "ぱ",
+            "ﾊﾞ",
+            "ﾊﾟ",
+            "ー",
+            "ｰ",
+            "Ａａ",
+            "ａａ",
+            "ﾠ",
+            "ㅤ",
+            "￥",
+            "¥",
+        ];
+        let literals = names
+            .iter()
+            .map(|name| format!("'{}'", name.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "$ErrorActionPreference='Stop';\
+             if($PSVersionTable.PSVersion.ToString() -ne '7.7.1'){{throw 'pinned pwsh required'}};\
+             $c=[Globalization.CultureInfo]::GetCultureInfo('en-US').CompareInfo;\
+             if($c.Version.FullVersion -ne 31129){{throw 'pinned ICU sort version required'}};\
+             @({literals}) | ForEach-Object {{\
+             [Convert]::ToHexString($c.GetSortKey($_,[Globalization.CompareOptions]::IgnoreCase).KeyData)}}"
+        );
+        let reference = std::process::Command::new("pwsh")
+            .current_dir(&fixture.0)
+            .env("TEMP", &fixture.0)
+            .env("TMP", &fixture.0)
+            .env(
+                "PSModuleAnalysisCachePath",
+                fixture.0.join("powershell-module-analysis-cache"),
+            )
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+            .output()
+            .expect("pinned pwsh 7.7.1 is required for the paired ICU oracle");
+        assert!(
+            reference.status.success(),
+            "reference ICU oracle failed: {}",
+            String::from_utf8(reference.stderr).unwrap()
+        );
+        let keys = String::from_utf8(reference.stdout).unwrap();
+        let expected = keys.lines().collect::<Vec<_>>();
+        assert_eq!(expected.len(), names.len());
+        let context = Context::current().unwrap();
+        let collator = listing_profile(&context).unwrap();
+        let mut budget = ListingBudget::new(&context);
+        for (name, expected) in names.iter().zip(expected) {
+            let actual = collator
+                .sort_key(name, &mut budget)
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>();
+            assert_eq!(
+                actual, expected,
+                "native ICU sort-key mismatch for {name:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_unicode_names_do_not_change_visible_listing_eligibility() {
+        use std::os::windows::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        fs::write(fixture.0.join("visible notes.txt"), b"x").unwrap();
+        let hidden_path = fixture.0.join("隠し資料");
+        fs::create_dir(&hidden_path).unwrap();
+        let attributes = fs::symlink_metadata(&hidden_path)
+            .unwrap()
+            .file_attributes();
+        set_attributes(&hidden_path, attributes | 2 | 4).unwrap();
+        let command = Command {
+            name: "get-childitem".into(),
+            arguments: vec![],
+        };
+        validate(&command, &context).unwrap();
+        validate_display(&command, &context).unwrap();
+        assert!(names_are_ascii(&command, &context).unwrap());
+        let visible = execute("get-childitem", &BoundArgs::default(), &[], &mut context).unwrap();
+        assert_eq!(visible.values.len(), 1);
+        let forced = Command {
+            name: "get-childitem".into(),
+            arguments: vec![Argument::Named("force".into(), None)],
+        };
+        let unicode_proof = names_are_ascii(&forced, &context).unwrap();
+        let all = execute(
+            "get-childitem",
+            &BoundArgs {
+                named: BTreeMap::from([("force".into(), Value::Bool(true))]),
+                ..Default::default()
+            },
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        set_attributes(&hidden_path, attributes).unwrap();
+        assert!(!unicode_proof);
+        assert_eq!(all.values.len(), 2);
+        assert_eq!(
+            all.values[0].property("Name"),
+            Some(&Value::String("隠し資料".into()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listing_groups_directories_filters_hidden_and_honors_limits() {
+        use std::os::windows::fs::MetadataExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        if listing_profile(&context).is_err() {
+            return;
+        }
+        fs::create_dir(fixture.0.join("z-dir")).unwrap();
+        for name in ["a.txt", "a-b", "a_b", "hidden"] {
+            fs::write(fixture.0.join(name), b"x").unwrap();
+        }
+        let hidden_path = fixture.0.join("hidden");
+        let name = hidden_path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let attributes = fs::metadata(&hidden_path).unwrap().file_attributes();
+        // SAFETY: name is a live NUL-terminated UTF-16 path.
+        assert_ne!(
+            unsafe { SetFileAttributesW(name.as_ptr(), attributes | 2) },
+            0
+        );
+        let args = BoundArgs {
+            named: BTreeMap::from([("name".into(), Value::Bool(true))]),
+            ..Default::default()
+        };
+        let output = execute("get-childitem", &args, &[], &mut context).unwrap();
+        assert_eq!(
+            output.values,
+            ["z-dir", "a_b", "a-b", "a.txt"].map(|v| Value::String(v.into()))
+        );
+        let mut hidden_args = args.clone();
+        hidden_args.named.insert("hidden".into(), Value::Bool(true));
+        let output = execute("get-childitem", &hidden_args, &[], &mut context).unwrap();
+        assert_eq!(output.values, [Value::String("hidden".into())]);
+        context.limits.max_values = 1;
+        assert!(execute("get-childitem", &args, &[], &mut context).is_err());
+        // Restore attributes before the fixture destructor.
+        assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), attributes) }, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listing_byte_budget_bounds_sort_buffers_and_object_results_before_collection() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        if listing_profile(&context).is_err() {
+            return;
+        }
+        for index in 0..12 {
+            fs::write(
+                fixture
+                    .0
+                    .join(format!("small-ordinary-fixture-file-{index}.txt")),
+                b"x",
+            )
+            .unwrap();
+        }
+        for name_only in [false, true] {
+            let args = BoundArgs {
+                named: BTreeMap::from([("name".into(), Value::Bool(name_only))]),
+                ..Default::default()
+            };
+            let command = Command {
+                name: "get-childitem".into(),
+                arguments: vec![Argument::Named(
+                    "name".into(),
+                    Some(Expr::Literal(Value::Bool(name_only))),
+                )],
+            };
+            context.limits.max_output_bytes = 4096;
+            let runtime = execute("get-childitem", &args, &[], &mut context)
+                .err()
+                .expect("small retained-byte budget must fail independently of value count");
+            assert!(runtime.message.contains("retained-byte limit"), "{runtime}");
+            let preflight = validate(&command, &context)
+                .expect_err("known listing byte overflow must reject before execution");
+            assert!(
+                preflight.reason.contains("retained-byte limit"),
+                "{preflight}"
+            );
+            context.limits.max_output_bytes = 128 * 1024;
+            validate(&command, &context).unwrap();
+            let output = execute("get-childitem", &args, &[], &mut context).unwrap();
+            assert!(output.errors.is_empty());
+            assert_eq!(output.values.len(), 12);
+        }
+    }
+
+    #[test]
+    fn file_mutations_and_nonrecursive_remove_do_not_delete_children() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        execute("new-item", &arguments("first", &[]), &[], &mut context).unwrap();
+        fs::write(fixture.0.join("first"), b"contents").unwrap();
+        let copy = arguments("first", &[("destination", Value::String("second".into()))]);
+        assert!(execute("copy-item", &copy, &[], &mut context)
+            .unwrap()
+            .errors
+            .is_empty());
+        let rename = arguments("second", &[("newname", Value::String("third".into()))]);
+        assert!(execute("rename-item", &rename, &[], &mut context)
+            .unwrap()
+            .errors
+            .is_empty());
+        assert_eq!(fs::read(fixture.0.join("third")).unwrap(), b"contents");
+        fs::create_dir(fixture.0.join("tree")).unwrap();
+        fs::write(fixture.0.join("tree").join("keep"), b"keep").unwrap();
+        let output = execute("remove-item", &arguments("tree", &[]), &[], &mut context).unwrap();
+        assert_eq!(output.errors.len(), 1);
+        assert!(fixture.0.join("tree").join("keep").exists());
+        let output = execute(
+            "remove-item",
+            &arguments("tree", &[("recurse", Value::Bool(true))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        assert!(output.errors.is_empty());
+        assert!(!fixture.0.join("tree").exists());
+        assert!(fixture.0.join("first").exists());
+    }
+
+    #[test]
+    fn copying_overwrites_regular_files_and_rejects_case_aliases() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        fs::write(fixture.0.join("source"), b"new contents").unwrap();
+        fs::write(fixture.0.join("destination"), b"old").unwrap();
+        let args = arguments(
+            "source",
+            &[("destination", Value::String("destination".into()))],
+        );
+        let result = execute("copy-item", &args, &[], &mut context).unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(
+            fs::read(fixture.0.join("destination")).unwrap(),
+            b"new contents"
+        );
+        #[cfg(windows)]
+        {
+            let args = arguments("source", &[("destination", Value::String("SOURCE".into()))]);
+            let result = execute("copy-item", &args, &[], &mut context).unwrap();
+            assert_eq!(result.errors.len(), 1);
+            assert_eq!(fs::read(fixture.0.join("source")).unwrap(), b"new contents");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removal_never_descends_into_directory_links() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("target")).unwrap();
+        fs::write(fixture.0.join("target").join("keep"), b"keep").unwrap();
+        fs::create_dir(fixture.0.join("tree")).unwrap();
+        if let Err(error) = std::os::windows::fs::symlink_dir(
+            fixture.0.join("target"),
+            fixture.0.join("tree").join("link"),
+        ) {
+            // Windows without Developer Mode or SeCreateSymbolicLinkPrivilege
+            // cannot exercise link fixtures; no subprocess/elevation is used.
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("directory-link fixture unavailable: {error}");
+                return;
+            }
+            panic!("cannot create directory-link fixture: {error}");
+        }
+        let mut context = fixture.context();
+        if listing_profile(&context).is_ok() {
+            let mut command = Command {
+                name: "get-childitem".into(),
+                arguments: vec![Argument::Positional(Expr::Literal(Value::String(
+                    "tree".into(),
+                )))],
+            };
+            validate(&command, &context).unwrap();
+            let display = validate_display(&command, &context).unwrap_err();
+            assert!(display.reason.contains("link-target"), "{display}");
+            command.arguments.push(Argument::Named("name".into(), None));
+            validate(&command, &context).unwrap();
+            validate_display(&command, &context).unwrap();
+            let names = execute(
+                "get-childitem",
+                &arguments("tree", &[("name", Value::Bool(true))]),
+                &[],
+                &mut context,
+            )
+            .unwrap();
+            assert_eq!(names.values, vec![Value::String("link".into())]);
+        }
+        let output = execute(
+            "remove-item",
+            &arguments("tree", &[("recurse", Value::Bool(true))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert!(!fixture.0.join("tree").exists());
+        assert_eq!(
+            fs::read(fixture.0.join("target").join("keep")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn force_removal_handles_hidden_readonly_system_attributes() {
+        use std::os::windows::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let path = fixture.0.join("protected");
+        fs::write(&path, b"keep").unwrap();
+        let attributes = fs::metadata(&path).unwrap().file_attributes();
+        set_attributes(&path, attributes | 1 | 2 | 4).unwrap();
+        let mut context = fixture.context();
+        let refused = execute(
+            "remove-item",
+            &arguments("protected", &[]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        let forced = execute(
+            "remove-item",
+            &arguments("protected", &[("force", Value::Bool(true))]),
+            &[],
+            &mut context,
+        )
+        .unwrap();
+        if path.exists() {
+            set_attributes(&path, attributes).unwrap();
+        }
+        assert_eq!(refused.errors.len(), 1);
+        assert!(forced.errors.is_empty(), "{:?}", forced.errors);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cancellation_and_removal_depth_fail_before_mutation() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("tree")).unwrap();
+        fs::write(fixture.0.join("tree").join("keep"), b"keep").unwrap();
+        let mut context = fixture.context();
+        context.limits.max_depth = 0;
+        let args = arguments("tree", &[("recurse", Value::Bool(true))]);
+        assert!(execute("remove-item", &args, &[], &mut context).is_err());
+        assert!(fixture.0.join("tree").join("keep").exists());
+        context.cancelled.store(true, Ordering::Relaxed);
+        assert!(execute(
+            "new-item",
+            &arguments("not-created", &[]),
+            &[],
+            &mut context
+        )
+        .is_err());
+        assert!(!fixture.0.join("not-created").exists());
+    }
+}

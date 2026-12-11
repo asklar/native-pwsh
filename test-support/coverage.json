@@ -1,0 +1,352 @@
+{
+  "schema": "native-pwsh-behavioral-coverage-v1",
+  "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
+  "counts": { "total": 184, "native": 160, "fallback": 24 },
+  "invocationOptions": {
+    "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
+    "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
+    "legacy": "--command retains the existing clean one-literal-source interface, with native options allowed afterward.",
+    "profileSafety": "Absent -NoProfile is classified with explain/native-only tests only: no tests execute the user's profiles."
+  },
+  "evidence": "Every listed case has executable case_matrix differential assertions against real pwsh. A declared route is not a successful test result. Native rows require native-only execution; fallback rows are not native coverage. Test/benchmark results are separate evidence and must identify the exact catalog revision.",
+  "advertisedCmdletFamilies": [
+    "Get-ChildItem", "Get-Item", "Test-Path", "Resolve-Path", "Join-Path",
+    "Split-Path", "Get-Location", "Set-Location", "New-Item", "Copy-Item",
+    "Move-Item", "Rename-Item", "Remove-Item", "Get-Content", "Set-Content",
+    "Add-Content", "Select-String", "Out-File", "Where-Object",
+    "ForEach-Object", "Select-Object", "Write-Output", "Write-Error",
+    "Sort-Object", "Measure-Object", "ConvertFrom-Json", "ConvertTo-Json"
+  ],
+  "assertions": {
+    "nativeRoute": "--mode native-only for every recorded native case; exit 65 is a failure, never an auto-fallback success.",
+    "fallbackRoute": "Actual-binary auto --explain once per sandbox/executable/case must report fallback, execution=false, exit 0, empty stderr, and unchanged filesystem. Recreate the slot before the recorded auto invocation.",
+    "comparison": ["exact stdout bytes", "exact stderr bytes", "exit code", "filesystem entry kinds", "filesystem attributes", "file bytes"],
+    "normalization": "None: no ANSI stripping, output sorting, caret removal, Unicode normalization, or timestamp-text replacement. Singleton displayed hashtables avoid unspecified multi-key order.",
+    "filesystemTimes": "Seed last-write/access times are fixed natively. Fresh mutation-target timestamp equality is not asserted.",
+    "replay": "Effectful native error, throw, .NET fallback and unknown-command prefixes must leave exactly one trace line."
+  },
+  "executionRegime": {
+    "fixture": "Exclusively created owned parent under std::env::temp_dir(); slot and work directory instances are removed/recreated before each invocation, with the same absolute path for paired byte comparisons.",
+    "childEnvironment": {
+      "NATIVE_PWSH_CASE_STATE": "inherited (fixed literal)",
+      "TEMP": "<owned-root>\\slot",
+      "TMP": "<owned-root>\\slot",
+      "TMPDIR": "<owned-root>\\slot",
+      "PSModuleAnalysisCachePath": "<owned-root>\\slot\\NUL",
+      "POWERSHELL_UPDATECHECK": "Off",
+      "POWERSHELL_TELEMETRY_OPTOUT": "1"
+    },
+    "inheritedEnvironment": "Snapshot all other caller environment entries once; replay identically to both backends. Do not modify the parent environment or cwd. TERM/NO_COLOR are not overridden.",
+    "oracle": "PWSH_TEST_ORACLE or resolved pwsh; -NoLogo -NoProfile -NonInteractive -Command with the exact catalog source.",
+    "oracleMetadata": "oracle_identity(executable) runs one fixed readonly Version/Home/Framework/Culture JSON probe in a fresh owned fixture with the same child isolation and bounds. It accepts no caller-supplied script and is not a catalog/benchmark workload.",
+    "cacheRegime": "Windows NUL module-analysis-cache path bypasses persistent PowerShell module-cache reuse and sinks its writes. Every invocation is a fresh process. OS image/filesystem caches are not flushed. This is not normal user-cache steady-state pwsh startup.",
+    "bounds": { "timeoutSeconds": 20, "combinedOutputBytes": 1048576, "stdinBytes": 4096 },
+    "containment": "On Windows create the child suspended, assign the private kill-on-close job, then discover and resume its initial thread using Toolhelp. Kill and reap owned children on capture failure.",
+    "timingIncludes": ["suspended process spawn", "job assignment", "Toolhelp thread discovery/resume", "pipe-reader startup", "stdin write/close", "output draining", "process completion observation"],
+    "timingExcludes": ["fixture allocation/reset/seeding", "command/environment construction", "job creation", "fallback explain/preflight", "filesystem snapshots", "comparison", "post-capture cleanup"],
+    "timingSegments": {
+      "elapsed": "Before suspended spawn through both pipe EOFs and observed process completion; includes all three segments.",
+      "spawn": "Immediately before Command::spawn through its return with the Windows child suspended.",
+      "containment": "After spawn returns through successful ResumeThread; the child is explicitly suspended during this interval.",
+      "run_after_resume": "Immediately after successful ResumeThread through capture/process completion, including thread-handle cleanup, reader startup, execution, pipe draining and exit observation.",
+      "partition": "elapsed == spawn + containment + run_after_resume. spawn + run_after_resume excludes the known explicit suspension interval; it is not pure engine execution time."
+    },
+    "exitObservation": "Output is channel-driven with a 5 ms receive timeout. A conditional 1 ms sleep applies only after both pipe EOFs while child exit is not yet observed; Windows scheduling can quantize that tail."
+  },
+  "operatorContextCoverage": {
+    "comparisonSpellings": ["eq", "ne", "gt", "ge", "lt", "le", "ieq", "ine", "igt", "ige", "ilt", "ile", "ceq", "cne", "cgt", "cge", "clt", "cle"],
+    "qualification": "These are required native-only differential examples, not unqualified full type/culture/operator parity. Scalar comparisons produce Booleans; collection-left comparisons retain matching original values. Case-sensitive string ordering must match invariant culture (lowercase before uppercase), not Rust ordinal order.",
+    "contexts": [
+      { "context": "scalar integer expressions", "nativeCaseIds": ["comparison-scalar-numeric-default", "comparison-scalar-numeric-insensitive", "comparison-scalar-numeric-sensitive"] },
+      { "context": "scalar string expressions and case-sensitive culture ordering", "nativeCaseIds": ["comparison-scalar-string-default", "comparison-scalar-string-insensitive", "comparison-scalar-string-sensitive"] },
+      { "context": "integer collection-left filtering", "nativeCaseIds": ["comparison-collection-numeric-default", "comparison-collection-numeric-insensitive", "comparison-collection-numeric-sensitive"] },
+      { "context": "string collection-left filtering with original case/order", "nativeCaseIds": ["comparison-collection-string-default", "comparison-collection-string-insensitive", "comparison-collection-string-sensitive"] },
+      { "context": "assignments", "nativeCaseIds": ["comparison-assignment-context"] },
+      { "context": "if/boolean composition and collection truth", "nativeCaseIds": ["comparison-if-context"] },
+      { "context": "finite foreach language statement", "nativeCaseIds": ["comparison-foreach-context"] },
+      { "context": "ForEach-Object callback body", "nativeCaseIds": ["comparison-foreach-object-context"] },
+      { "context": "Write-Output parenthesized expression arguments", "nativeCaseIds": ["comparison-output-expression-context"] },
+      { "context": "Where-Object script-block predicates", "nativeCaseIds": ["comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive"] },
+      { "context": "Where-Object positional/named Property and Value", "nativeCaseIds": ["comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive"] },
+      { "context": "null equality and null collection retention", "nativeCaseIds": ["comparison-null-equality"] }
+    ],
+    "calculatedSelect": { "nativeCaseIds": [], "fallbackCaseIds": ["fallback-select-calculated-property"], "reason": "Calculated property binding is not supported; it is not silently projected or reported as native operator coverage." }
+  },
+  "whereObjectBinding": {
+    "reference": {
+      "artifact": "pwsh-cmdlet-parameter-reference.json",
+      "sha256": "124B8CFFBDADCF4EBBD6975200BFD170A8D1B027AC14A832D497EA335ED513C5",
+      "version": "7.7.1",
+      "culture": "en-US",
+      "parameterSetCount": 32,
+      "use": "Offline development inventory, never production-time command introspection."
+    },
+    "qualification": "Code-present does not mean every parameter combination/value is natively admitted. NativeCaseIds identify required whole-source native-only differential examples, not proof of complete parameter-set parity. Empty case lists are untested forms, not passing coverage.",
+    "referenceBindings": {
+      "FilterScript": { "type": "System.Management.Automation.ScriptBlock", "position": 0, "mandatory": true },
+      "Property": { "type": "System.String", "position": 0, "mandatory": true },
+      "Value": { "type": "System.Object", "position": 1, "mandatory": false },
+      "InputObject": { "type": "System.Management.Automation.PSObject", "position": null, "mandatory": false, "valueFromPipeline": true, "valueFromPipelineByPropertyName": false },
+      "operatorSwitches": "Named SwitchParameter; mandatory in the corresponding operator set except optional/default EQ. The script-block set has FilterScript instead of Property/Value."
+    },
+    "nativeBindingRestrictions": [
+      "Qualified pipeline values only; explicit -InputObject is not implemented.",
+      "Named -FilterScript or positional script block; Where-Object, where and ? command spellings.",
+      "FilterScript must currently be a literal script block; script-block variables require additional proof and are not admitted.",
+      "Property and Value bind by their exact names or positions 0 and 1, including mixed forms in the fixed examples.",
+      "A property filter currently requires an explicit Value and exactly one enabled supported operator; omitted Value/operator-false forms delegate even though real PowerShell metadata allows more combinations.",
+      "Default/i and c operator spellings share the evaluator helpers and frontend proofs; unsupported value/culture/identity domains delegate before effects.",
+      "General parameter aliases, abbreviations, common-parameter handling and PowerShell's full parameter-set-resolution/error taxonomy are not claimed."
+    ],
+    "domainRestrictions": {
+      "membership": "Primitive scalar/collection values with printable ASCII strings and qualified coercions; rich-object/nested-array identity and unproven culture/number conversion delegate.",
+      "comparisons": "Scalar Boolean or collection-left filtering that retains original values. Primitive equality shares qualified membership coercions; relational numeric text is integral decimal only. String ordering is restricted to ASCII alphanumerics with invariant primary/case-sensitive tertiary ordering (lowercase before uppercase), not ordinal ordering. Unknown/unqualified string ordering, punctuation/culture domains and rich identity comparisons delegate.",
+      "wildcards": "Shared bounded UTF-16 wildcard matching for *, ?, character sets/ranges and backtick escapes. Scalar input yields a Boolean; collection input yields matching strings. Malformed patterns delegate; pattern length is bounded to 4096 UTF-16 units and class range expansion to 65536.",
+      "selectedObjects": "The exact GCI / Select-Object -Property FullName repros retain Selected objects and use qualified string-field PS conversion, not an injected ExpandProperty projection. Arbitrary nested/rich Selected or FileSystem conversion is not blanket support.",
+      "culture": "Unicode/culture-dependent pattern/value domains outside the helper's proof profile delegate rather than substituting an unqualified ordinal comparison."
+    },
+    "forms": [
+      { "form": "positional FilterScript", "nativeCaseIds": ["where-object", "like-where-scalar-block"] },
+      { "form": "typed Selected-object predicate without ExpandProperty", "nativeCaseIds": ["like-selected-object-block"] },
+      { "form": "named FilterScript", "nativeCaseIds": ["where-named-filter-script"] },
+      { "form": "where alias", "nativeCaseIds": ["where-alias"] },
+      { "form": "? alias", "nativeCaseIds": ["where-question-alias"] },
+      { "form": "positional Property and Value", "nativeCaseIds": ["membership-where-simplified-tags", "like-selected-property-positional"] },
+      { "form": "named Property and Value", "nativeCaseIds": ["membership-where-named-tags"] },
+      { "form": "named Property with positional Value", "nativeCaseIds": ["like-selected-property-named"] },
+      { "form": "explicit IContains/INotContains/IIn/INotIn aliases, including IContains:$true", "nativeCaseIds": ["membership-where-property-operator-family"] },
+      { "form": "explicit ILike/INotLike aliases", "nativeCaseIds": ["like-where-property-operator-family"] },
+      { "form": "EQ/NE/GT/GE/LT/LE property operators, named and positional", "nativeCaseIds": ["comparison-where-property-default"] },
+      { "form": "IEQ/INE/IGT/IGE/ILT/ILE aliases", "nativeCaseIds": ["comparison-where-property-insensitive"] },
+      { "form": "CEQ/CNE/CGT/CGE/CLT/CLE and case-sensitive string properties", "nativeCaseIds": ["comparison-where-property-sensitive"] },
+      { "form": "actual Length data and missing/null property", "nativeCaseIds": ["membership-where-length-data", "membership-where-missing-null"] }
+    ],
+    "sets": [
+      { "name": "EqualSet", "operator": "EQ", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
+      { "name": "ScriptBlockSet", "operator": "FilterScript", "codePresent": true, "nativeCaseIds": ["where-object", "where-named-filter-script", "like-selected-object-block"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveEqualSet", "operator": "CEQ", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "NotEqualSet", "operator": "NE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotEqualSet", "operator": "CNE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "GreaterThanSet", "operator": "GT", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default", "fallback-where-comparison-set"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveGreaterThanSet", "operator": "CGT", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "LessThanSet", "operator": "LT", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveLessThanSet", "operator": "CLT", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "GreaterOrEqualSet", "operator": "GE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveGreaterOrEqualSet", "operator": "CGE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "LessOrEqualSet", "operator": "LE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-default"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveLessOrEqualSet", "operator": "CLE", "codePresent": true, "nativeCaseIds": ["comparison-where-property-sensitive"], "fallbackCaseIds": [] },
+      { "name": "LikeSet", "operator": "Like", "codePresent": true, "nativeCaseIds": ["like-selected-property-named", "like-selected-property-positional"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveLikeSet", "operator": "CLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "NotLikeSet", "operator": "NotLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotLikeSet", "operator": "CNotLike", "codePresent": true, "nativeCaseIds": ["like-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "MatchSet", "operator": "Match", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-regex-set"] },
+      { "name": "CaseSensitiveMatchSet", "operator": "CMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "NotMatchSet", "operator": "NotMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotMatchSet", "operator": "CNotMatch", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "ContainsSet", "operator": "Contains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-tags", "membership-where-named-tags"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveContainsSet", "operator": "CContains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-sensitive"], "fallbackCaseIds": [] },
+      { "name": "NotContainsSet", "operator": "NotContains", "codePresent": true, "nativeCaseIds": ["membership-where-simplified-negated"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotContainsSet", "operator": "CNotContains", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "InSet", "operator": "In", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveInSet", "operator": "CIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "NotInSet", "operator": "NotIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "CaseSensitiveNotInSet", "operator": "CNotIn", "codePresent": true, "nativeCaseIds": ["membership-where-property-operator-family"], "fallbackCaseIds": [] },
+      { "name": "IsSet", "operator": "Is", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-type-set"] },
+      { "name": "IsNotSet", "operator": "IsNot", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": [] },
+      { "name": "Not", "operator": "Not", "codePresent": false, "nativeCaseIds": [], "fallbackCaseIds": ["fallback-where-presence-set"] }
+    ],
+    "remainingSetFamilies": [
+      { "family": "regex", "sets": ["MatchSet", "CaseSensitiveMatchSet", "NotMatchSet", "CaseSensitiveNotMatchSet"], "representativeFallbackCaseIds": ["fallback-where-regex-set"] },
+      { "family": "type checks", "sets": ["IsSet", "IsNotSet"], "representativeFallbackCaseIds": ["fallback-where-type-set"] },
+      { "family": "presence/Not", "sets": ["Not"], "representativeFallbackCaseIds": ["fallback-where-presence-set"] }
+    ]
+  },
+  "otherParameterGaps": {
+    "qualification": "Reference parameter names absent from the current bounded command specs, excluding common parameters listed separately. A parameter being present in a spec is code inventory, not native admission or a tested parameter-form claim. Existing features/nativeCases supply the actual executable examples.",
+    "commonParameters": "Outside Write-Error's qualified ErrorAction handling, general Verbose/Debug/ErrorAction/WarningAction/InformationAction/ProgressAction and variable/buffering common-parameter semantics are not implemented. WhatIf/Confirm are not claimed. General alias/abbreviation parity is incomplete.",
+    "families": [
+      { "command": "Get-ChildItem", "referenceParameterSets": 2, "missing": ["Attributes", "Depth", "Exclude", "Filter", "FollowSymlink", "Include", "ReadOnly", "Recurse", "System"], "restriction": "Qualified static local filesystem paths and ASCII-name ordering; the existing Recurse fallback case is not native support." },
+      { "command": "Get-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "Stream"], "restriction": "Qualified local literal filesystem items, not general provider/array/pipeline parameter binding." },
+      { "command": "Test-Path", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "IsValid", "NewerThan", "OlderThan"], "restriction": "Qualified literal path and PathType forms, not date/provider/type-conversion parity." },
+      { "command": "Resolve-Path", "referenceParameterSets": 2, "missing": ["Credential", "Force", "RelativeBasePath"], "restriction": "Declared Relative is not evidence that every real-pwsh binding combination is tested." },
+      { "command": "Join-Path", "referenceParameterSets": 1, "missing": ["AdditionalChildPath", "Credential", "Extension", "Resolve"], "restriction": "Two bounded scalar positional/named components, not remaining-argument or general String[] binding." },
+      { "command": "Split-Path", "referenceParameterSets": 8, "missing": ["Credential", "Extension", "IsAbsolute", "LeafBase", "NoQualifier", "Qualifier", "Resolve"], "restriction": "Parent/Leaf examples only; not all eight real parameter sets." },
+      { "command": "Get-Location", "referenceParameterSets": 2, "missing": ["PSDrive", "PSProvider", "Stack", "StackName"], "restriction": "Current filesystem location only." },
+      { "command": "Set-Location", "referenceParameterSets": 3, "missing": ["PassThru", "StackName"], "restriction": "Path/LiteralPath filesystem location; no location-stack/provider parity." },
+      { "command": "Get-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Delimiter", "Exclude", "Filter", "Force", "Include", "ReadCount", "Stream", "Tail", "Wait"], "restriction": "Bounded content, Raw/TotalCount and UTF8/UTF8NoBOM/Unicode encoding spec; not arbitrary encodings or streaming." },
+      { "command": "Set-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Exclude", "Filter", "Force", "Include", "PassThru", "Stream"], "restriction": "Bounded scalar content/NoNewline and qualified encodings, not full provider/String[] binding." },
+      { "command": "Add-Content", "referenceParameterSets": 2, "missing": ["AsByteStream", "Credential", "Exclude", "Filter", "Force", "Include", "PassThru", "Stream"], "restriction": "Bounded scalar append/NoNewline and qualified encodings." },
+      { "command": "Select-String", "referenceParameterSets": 6, "missing": ["AllMatches", "Context", "Culture", "Exclude", "Include", "InputObject", "List", "NoEmphasis", "NotMatch", "Raw"], "restriction": "Literal SimpleMatch and proven printable-ASCII pipeline values; regex/file and all six parameter sets are not claimed." },
+      { "command": "ForEach-Object", "referenceParameterSets": 3, "missing": ["ArgumentList", "AsJob", "Begin", "End", "InputObject", "MemberName", "Parallel", "RemainingScripts", "ThrottleLimit", "TimeoutSeconds", "UseNewRunspace"], "restriction": "Qualified Process blocks only; no member invocation, parallelism, or runspace semantics." },
+      { "command": "Select-Object", "referenceParameterSets": 4, "missing": ["CaseInsensitive", "ExcludeProperty", "Index", "InputObject", "Last", "Skip", "SkipIndex", "SkipLast", "Unique", "Wait"], "restriction": "Qualified Property/ExpandProperty/First only; effectful early-stop inputs remain gated." },
+      { "command": "Sort-Object", "referenceParameterSets": 3, "missing": ["Bottom", "CaseSensitive", "Culture", "InputObject", "Top", "Unique"], "restriction": "Property/Stable/Descending are code-present but sorting is frontend-quarantined; no native Sort case." },
+      { "command": "Measure-Object", "referenceParameterSets": 2, "missing": ["AllStats", "Average", "Character", "IgnoreWhiteSpace", "InputObject", "Line", "Maximum", "Minimum", "StandardDeviation", "Word"], "restriction": "Count is qualified; Sum is code-present but frontend-quarantined." },
+      { "command": "Write-Output", "referenceParameterSets": 1, "missing": [], "restriction": "InputObject/NoEnumerate names present does not imply arbitrary object conversion or every pipeline/cardinality form is admitted/tested." },
+      { "command": "Write-Error", "referenceParameterSets": 3, "missing": ["Category", "CategoryActivity", "CategoryReason", "CategoryTargetName", "CategoryTargetType", "ErrorId", "ErrorRecord", "Exception", "RecommendedAction", "TargetObject"], "restriction": "Message plus qualified ErrorAction/errors/status/redirection, not exception/error-record construction or all three sets." },
+      { "command": "Out-File", "referenceParameterSets": 2, "missing": ["Force", "NoClobber", "Width"], "restriction": "Qualified content/formatting/append/encoding forms; not width/overwrite policy parity." },
+      { "command": "ConvertFrom-Json", "referenceParameterSets": 1, "missing": ["AsHashtable", "DateKind", "Depth"], "restriction": "Constant qualified scalar/array JSON only; NoEnumerate is spec-present, not full object/date/number parity." },
+      { "command": "ConvertTo-Json", "referenceParameterSets": 1, "missing": ["AsArray", "EnumsAsStrings", "EscapeHandling"], "restriction": "Constant scalar/array input, Compress required, qualified depth; rich adaptation/nested depth semantics are not claimed." },
+      { "command": "New-Item", "referenceParameterSets": 2, "missing": ["Credential", "Name", "Value"], "restriction": "Qualified local File/Directory creation, not general provider/item-type/value binding." },
+      { "command": "Copy-Item", "referenceParameterSets": 2, "missing": ["Container", "Credential", "Exclude", "Filter", "FromSession", "Include", "PassThru", "Recurse", "ToSession"], "restriction": "Qualified local leaf copies; directory copying and remote sessions are not enabled." },
+      { "command": "Move-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "PassThru"], "restriction": "Qualified local move forms only." },
+      { "command": "Rename-Item", "referenceParameterSets": 2, "missing": ["Credential", "Force", "PassThru"], "restriction": "Qualified literal source/NewName forms only." },
+      { "command": "Remove-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "Stream"], "restriction": "Qualified local leaf/tree removal, not general provider/filter/stream semantics." }
+    ]
+  },
+  "features": [
+    { "feature": "invocation:pwsh-options", "nativeCases": ["cli-command-full", "cli-command-short", "cli-command-case", "cli-command-tail", "cli-command-option-tail", "cli-command-repeated-switches", "cli-command-exit"], "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"] },
+    { "feature": "Add-Content", "nativeCases": ["add-content"], "fallbackCases": [] },
+    { "feature": "ConvertFrom-Json", "nativeCases": ["json-from-array", "json-from-null"], "fallbackCases": ["json-object-known-limitation"] },
+    { "feature": "ConvertTo-Json", "nativeCases": ["json-to-integer", "json-to-string", "json-to-boolean"], "fallbackCases": [] },
+    { "feature": "Copy-Item", "nativeCases": ["copy-item"], "fallbackCases": [] },
+    { "feature": "fallback:dotnet", "nativeCases": [], "fallbackCases": ["fallback-dotnet-once"] },
+    { "feature": "fallback:stdin", "nativeCases": [], "fallbackCases": ["fallback-stdin"] },
+    { "feature": "fallback:throw", "nativeCases": [], "fallbackCases": ["fallback-throw-once"] },
+    { "feature": "fallback:unknown-command", "nativeCases": [], "fallbackCases": ["fallback-unknown-select-property"] },
+    { "feature": "ForEach-Object", "nativeCases": ["foreach-object", "foreach-percent", "foreach-numeric-callback-known-limitation", "comparison-foreach-object-context"], "fallbackCases": [] },
+    {
+      "feature": "Get-ChildItem",
+      "nativeCases": ["gci-alias-noargs", "gci-full-noargs", "gci-dot", "gci-full-dot", "gci-path-dot", "gci-literal-dot", "gci-quoted-dot", "gci-relative-dot", "gci-relative-child", "gci-parent", "gci-quoted-parent", "gci-name", "gci-file", "gci-directory", "gci-force"],
+      "fallbackCases": ["fallback-recursion-known-limitation", "fallback-wildcard-known-limitation"]
+    },
+    { "feature": "Get-Content", "nativeCases": ["get-content-lines", "get-content-raw", "get-content-empty"], "fallbackCases": [] },
+    { "feature": "Get-Item", "nativeCases": ["get-item-default", "get-item-properties", "get-item-directory"], "fallbackCases": [] },
+    { "feature": "Get-Location", "nativeCases": ["get-location-default", "get-location-property"], "fallbackCases": [] },
+    { "feature": "Join-Path", "nativeCases": ["join-path"], "fallbackCases": [] },
+    { "feature": "language:arrays", "nativeCases": ["arrays-index-count"], "fallbackCases": [] },
+    {
+      "feature": "language:comparison",
+      "nativeCases": ["comparison-and-arithmetic", "comparison-scalar-numeric-default", "comparison-scalar-numeric-insensitive", "comparison-scalar-numeric-sensitive", "comparison-scalar-string-default", "comparison-scalar-string-insensitive", "comparison-scalar-string-sensitive", "comparison-collection-numeric-default", "comparison-collection-numeric-insensitive", "comparison-collection-numeric-sensitive", "comparison-collection-string-default", "comparison-collection-string-insensitive", "comparison-collection-string-sensitive", "comparison-assignment-context", "comparison-if-context", "comparison-foreach-context", "comparison-null-equality"],
+      "fallbackCases": []
+    },
+    { "feature": "language:environment", "nativeCases": ["environment-child-only", "environment-empty-unicode"], "fallbackCases": [] },
+    { "feature": "language:errors", "nativeCases": ["native-error-no-replay", "redirection-error-file"], "fallbackCases": [] },
+    { "feature": "language:exit", "nativeCases": ["explicit-exit"], "fallbackCases": [] },
+    { "feature": "language:foreach", "nativeCases": ["foreach-statement"], "fallbackCases": [] },
+    { "feature": "language:hashtables", "nativeCases": ["hashtable-property", "hashtable-default"], "fallbackCases": [] },
+    { "feature": "language:if", "nativeCases": ["if-elseif-else"], "fallbackCases": [] },
+    { "feature": "language:interpolation", "nativeCases": ["interpolation"], "fallbackCases": [] },
+    {
+      "feature": "language:membership",
+      "nativeCases": ["membership-empty", "membership-singleton", "membership-multiple", "membership-null", "membership-numbers", "membership-strings-default", "membership-strings-insensitive", "membership-strings-sensitive", "membership-scalar-not-substring", "membership-variables", "membership-null-scalar", "membership-booleans", "membership-numeric-string-coercion", "membership-boolean-string-coercion"],
+      "fallbackCases": ["fallback-membership-unicode", "fallback-membership-numeric-format"]
+    },
+    { "feature": "language:null", "nativeCases": ["null-and-booleans"], "fallbackCases": [] },
+    { "feature": "language:redirection", "nativeCases": ["redirection-append", "redirection-object"], "fallbackCases": [] },
+    { "feature": "language:scope", "nativeCases": ["block-child-scope"], "fallbackCases": [] },
+    { "feature": "language:status", "nativeCases": ["success-status"], "fallbackCases": [] },
+    { "feature": "language:variables", "nativeCases": ["variables-case-insensitive"], "fallbackCases": [] },
+    {
+      "feature": "language:wildcards",
+      "nativeCases": ["like-star", "like-question", "like-range-and-set", "like-backtick-escapes", "like-case-default", "like-case-insensitive", "like-case-sensitive", "like-null-and-empty", "like-string-collection", "like-collection-case-sensitive", "like-empty-collection"],
+      "fallbackCases": ["fallback-like-invalid-bracket", "fallback-like-invalid-range"]
+    },
+    { "feature": "Measure-Object", "nativeCases": ["measure-object-count", "measure-object-projection"], "fallbackCases": ["measure-sum-known-limitation"] },
+    { "feature": "Move-Item", "nativeCases": ["move-item"], "fallbackCases": [] },
+    { "feature": "New-Item", "nativeCases": ["new-item-file", "new-item-directory"], "fallbackCases": [] },
+    { "feature": "Out-File", "nativeCases": ["out-file", "out-file-append"], "fallbackCases": [] },
+    { "feature": "Remove-Item", "nativeCases": ["remove-item-file", "remove-item-tree"], "fallbackCases": [] },
+    { "feature": "Rename-Item", "nativeCases": ["rename-item"], "fallbackCases": [] },
+    { "feature": "Resolve-Path", "nativeCases": ["resolve-path-default", "resolve-path-property"], "fallbackCases": [] },
+    { "feature": "Select-Object", "nativeCases": ["select-object", "select-expand"], "fallbackCases": ["fallback-select-calculated-property"] },
+    { "feature": "Select-String", "nativeCases": ["select-string-default", "select-string-property"], "fallbackCases": [] },
+    { "feature": "Set-Content", "nativeCases": ["set-content", "set-content-no-newline"], "fallbackCases": [] },
+    { "feature": "Set-Location", "nativeCases": ["set-location"], "fallbackCases": [] },
+    { "feature": "Sort-Object", "nativeCases": [], "fallbackCases": ["sort-object-known-limitation"] },
+    { "feature": "Split-Path", "nativeCases": ["split-path-leaf", "split-path-parent"], "fallbackCases": [] },
+    { "feature": "Test-Path", "nativeCases": ["test-path-leaf", "test-path-container", "test-path-missing"], "fallbackCases": [] },
+    {
+      "feature": "Where-Object",
+      "nativeCases": ["where-object", "where-alias", "where-question-alias", "where-named-filter-script", "where-numeric-callback-known-limitation", "comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive", "comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive", "fallback-where-comparison-set", "membership-where-block-tags", "membership-where-simplified-tags", "membership-where-block-inverse", "membership-where-simplified-negated", "membership-where-block-conjunction", "membership-where-simplified-sensitive", "membership-where-named-tags", "membership-where-missing-null", "membership-where-length-data", "membership-where-property-operator-family", "like-where-scalar-block", "like-selected-object-block", "like-selected-property-named", "like-selected-property-positional", "like-where-property-operator-family"],
+      "fallbackCases": ["fallback-where-regex-set", "fallback-where-type-set", "fallback-where-presence-set"]
+    },
+    { "feature": "Write-Error", "nativeCases": ["write-error", "write-error-continue", "write-error-stop", "write-error-suppressed", "write-error-merged"], "fallbackCases": [] },
+    { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] }
+  ],
+  "unsupportedGaps": [
+    {
+      "feature": "host invocation modes outside the native command contract",
+      "reason": "File, encoded-command, stdin-source and alternate output-format modes delegate the original argv. Unsupported source inside a compatible command delegates before effects; the effectful prefix runs exactly once. Native support requires explicit -NoProfile. Tests do not execute user profiles.",
+      "specification": ["src\\main.rs", "src\\process.rs"],
+      "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"]
+    },
+    {
+      "feature": "Sort-Object",
+      "reason": "Frontend requires future statically proven ordering/input-domain admission; the family is not native coverage.",
+      "specification": ["src\\frontend.rs"],
+      "fallbackCases": ["sort-object-known-limitation"]
+    },
+    {
+      "feature": "Measure-Object",
+      "reason": "Count is admitted; -Sum remains behind the frontend input-domain proof gate.",
+      "specification": ["src\\frontend.rs"],
+      "fallbackCases": ["measure-sum-known-limitation"]
+    },
+    {
+      "feature": "numeric pipeline callbacks",
+      "reason": "Unproven callbacks still require finite per-item type/overflow proofs. The two historical *-numeric-callback-known-limitation IDs now require Native after the frontend gained finite-item proofs; their sources are unchanged and the historical IDs are retained for traceability. This is not a claim that arbitrary dynamic callbacks are admitted.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs"],
+      "fallbackCases": []
+    },
+    {
+      "feature": "Where-Object parameter sets beyond the qualified 25-set family",
+      "reason": "The pinned oracle exposes 32 sets. Code-present families are ScriptBlockSet, eight membership, four wildcard and twelve comparison property sets, with qualified native-required examples. Four regex sets, Is/IsNot, and presence/Not remain explicit gaps. Full InputObject/common-parameter/default implicit-EQ/omitted-Value/false-operator-switch parity is not claimed. The historical fallback-where-comparison-set ID now requires Native after the shared comparison/binding implementation; its source is unchanged.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs", "pwsh-cmdlet-parameter-reference.json (offline development reference)"],
+      "fallbackCases": ["fallback-where-regex-set", "fallback-where-type-set", "fallback-where-presence-set"]
+    },
+    {
+      "feature": "membership domains and coercions",
+      "reason": "The shared helper admits primitive null/bool/int/printable-ASCII-string scalar or collection membership and direction reversal, returning a Boolean. Numeric-string coercion is limited to qualified signed decimal integer text (including ASCII spaces/leading zero/empty-to-zero cases); Unicode/control strings, other numeric formats/overflow, rich-object equality and nested-array identity require upfront fallback. Where property lookup uses actual adapted data/missing-null semantics, not manufactured scalar Count/Length values.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs"],
+      "fallbackCases": ["fallback-membership-unicode", "fallback-membership-numeric-format"]
+    },
+    {
+      "feature": "invalid wildcard patterns",
+      "reason": "The shared wildcard helper rejects unclosed character classes and reversed ranges. These sources delegate upfront and retain real pwsh error output; an effectful prefix must run exactly once.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs"],
+      "fallbackCases": ["fallback-like-invalid-bracket", "fallback-like-invalid-range"]
+    },
+    {
+      "feature": "JSON object adaptation",
+      "reason": "JSON admission is limited to qualified constant scalar/array forms, not general PowerShell object/date/number adaptation.",
+      "specification": ["src\\frontend.rs", "src\\intrinsics\\json.rs"],
+      "fallbackCases": ["json-object-known-limitation"]
+    },
+    {
+      "feature": "filesystem enumeration",
+      "reason": "Wildcards and recursive GCI are not admitted. Native directory enumeration is limited to the qualified Windows en-US ASCII-name ordering/rendering profile; root-drive grammar has separate read-only/parser coverage.",
+      "specification": ["src\\frontend.rs", "src\\intrinsics\\filesystem.rs"],
+      "fallbackCases": ["fallback-recursion-known-limitation", "fallback-wildcard-known-limitation"]
+    },
+    {
+      "feature": "exception language and arbitrary .NET",
+      "reason": "Unsupported whole-source constructs delegate before effects; these fallback rows are not native language support.",
+      "specification": ["src\\frontend.rs", "src\\process.rs"],
+      "fallbackCases": ["fallback-throw-once", "fallback-dotnet-once", "fallback-stdin"]
+    },
+    {
+      "feature": "unknown commands",
+      "reason": "Select-Property is not a PowerShell alias or implemented cmdlet. Auto mode preserves the real pwsh CommandNotFound/exit-1 result rather than inventing native support.",
+      "specification": ["src\\frontend.rs"],
+      "fallbackCases": ["fallback-unknown-select-property"]
+    },
+    {
+      "feature": "Select-String",
+      "reason": "Only literal -SimpleMatch over statically proven printable ASCII pipeline input is covered. General regex/file matching is not claimed.",
+      "specification": ["src\\frontend.rs", "src\\intrinsics\\content.rs"],
+      "fallbackCases": []
+    },
+    {
+      "feature": "Select-Object calculated properties",
+      "reason": "The Property parameter name is code-present, but calculated-property hashtable/script-block binding is not admitted. This fallback row tests that distinct cmdlet-binding gap; it is not evidence that comparison expressions cannot be used in supported command arguments.",
+      "specification": ["src\\frontend.rs", "src\\eval.rs"],
+      "fallbackCases": ["fallback-select-calculated-property"]
+    },
+    {
+      "feature": "general PowerShell language and host compatibility",
+      "reason": "Profiles, arbitrary CLR/ETS adapters, custom providers, dynamically constructed commands, general encodings/locales, unqualified rendering profiles, and effectful early-stop pipelines are outside this bounded native contract. Empty fallbackCases means documented scope, not an executed gap test.",
+      "specification": ["README.md", "src\\frontend.rs", "src\\model.rs"],
+      "fallbackCases": []
+    }
+  ]
+}

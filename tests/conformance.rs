@@ -1,0 +1,858 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Differential fixtures require the real Windows pwsh, not a mock or auto-fallback oracle.
+//! PATH selects the executable once; NATIVE_PWSH_TEST_PWSH can explicitly pin another path.
+//! NATIVE_PWSH_TEST_VERSION must explicitly acknowledge a reference other than 7.7.1.
+//! Native cases call plan/execute or use native-only, so fallback cannot hide missing support.
+//! Each backend recreates its slot beneath an exclusively owned std::env::temp_dir() parent.
+
+#![cfg(windows)]
+
+use native_pwsh::{execute, plan, CapturedOutput, Context};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+const STATE: &str = "NATIVE_PWSH_CONFORMANCE_STATE";
+const INPUT: &str = "NATIVE_PWSH_CONFORMANCE_INPUT";
+const EMPTY: &str = "NATIVE_PWSH_CONFORMANCE_EMPTY";
+const UNICODE: &str = "雪-café-🦀";
+
+struct Oracle {
+    executable: PathBuf,
+    version: String,
+}
+
+fn oracle() -> &'static Oracle {
+    static ORACLE: OnceLock<Oracle> = OnceLock::new();
+    ORACLE.get_or_init(|| {
+        let executable = std::env::var_os("NATIVE_PWSH_TEST_PWSH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::split_paths(
+                    &std::env::var_os("PATH").expect("PATH is required to locate real pwsh"),
+                )
+                .map(|directory| directory.join("pwsh.exe"))
+                .find(|path| path.is_file())
+                .expect("Real pwsh is required; set NATIVE_PWSH_TEST_PWSH to its executable")
+            });
+        assert!(
+            executable.is_absolute(),
+            "The reference pwsh must be absolute"
+        );
+        let version_fixture = Fixture::new("oracle-version");
+        let result = version_fixture
+            .command(&executable)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$PSVersionTable.PSVersion.ToString()",
+            ])
+            .output()
+            .expect("The pinned reference pwsh must launch");
+        assert!(
+            result.status.success(),
+            "Reference pwsh version probe failed"
+        );
+        assert!(
+            result.stderr.is_empty(),
+            "Reference pwsh version probe wrote errors"
+        );
+        let version = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+        let expected =
+            std::env::var("NATIVE_PWSH_TEST_VERSION").unwrap_or_else(|_| "7.7.1".to_owned());
+        assert_eq!(
+            version, expected,
+            "Reference version changed; explicitly pin NATIVE_PWSH_TEST_VERSION for this host"
+        );
+        eprintln!("Conformance oracle: {} ({version})", executable.display());
+        Oracle {
+            executable,
+            version,
+        }
+    })
+}
+
+type Snapshot = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+fn snapshot(root: &Path) -> Snapshot {
+    fn visit(root: &Path, directory: &Path, entries: &mut Snapshot) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert!(!metadata.file_type().is_symlink(), "Fixture created a link");
+            if metadata.is_dir() {
+                entries.insert(relative, None);
+                visit(root, &path, entries);
+            } else {
+                entries.insert(relative, Some(fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+struct Fixture {
+    owner: PathBuf,
+    root: PathBuf,
+    initial: Snapshot,
+    fixed_modified: Option<SystemTime>,
+    hidden_files: BTreeSet<PathBuf>,
+    startup_environment: BTreeMap<OsString, OsString>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let owner = std::env::temp_dir().join(format!(
+            "npwsh-{}-{}-{}-{}",
+            name,
+            std::process::id(),
+            nonce,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(
+            owner.is_absolute(),
+            "The configured temp directory must be absolute"
+        );
+        fs::create_dir(&owner).expect("A fresh, exclusively owned fixture parent is required");
+        // Preserve the long Directory-header case without depending on the caller's temp path.
+        let prefix = "backend-slot-";
+        let padding =
+            140_usize.saturating_sub(owner.as_os_str().encode_wide().count() + 1 + prefix.len());
+        let root = owner.join(format!("{prefix}{}", "w".repeat(padding)));
+        let mut fixture = Self {
+            owner,
+            root,
+            initial: BTreeMap::new(),
+            fixed_modified: None,
+            hidden_files: BTreeSet::new(),
+            startup_environment: BTreeMap::new(),
+        };
+        fs::create_dir(&fixture.root).unwrap();
+        fs::create_dir(fixture.root.join("listing")).unwrap();
+        fs::create_dir(fixture.root.join("work")).unwrap();
+        fs::write(fixture.root.join("listing").join("alpha.txt"), b"alpha\r\n").unwrap();
+        fs::write(fixture.root.join("listing").join("beta.log"), b"beta\r\n").unwrap();
+        fs::write(fixture.root.join("listing").join("gamma.txt"), b"gamma\r\n").unwrap();
+        fixture.initial = snapshot(&fixture.root);
+        fixture
+    }
+
+    fn reset(&self) {
+        fs::remove_dir_all(&self.root).unwrap();
+        fs::create_dir(&self.root).unwrap();
+        for (path, contents) in &self.initial {
+            let path = self.root.join(path);
+            match contents {
+                Some(contents) => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    let mut options = File::options();
+                    options.create_new(true).write(true);
+                    if self
+                        .hidden_files
+                        .contains(path.strip_prefix(&self.root).unwrap())
+                    {
+                        options.attributes(0x2); // FILE_ATTRIBUTE_HIDDEN
+                    }
+                    options.open(path).unwrap().write_all(contents).unwrap();
+                }
+                None => fs::create_dir_all(path).unwrap(),
+            }
+        }
+        if let Some(modified) = self.fixed_modified {
+            for path in self.initial.keys() {
+                // Directory handles need BACKUP_SEMANTICS; only attribute access is requested.
+                File::options()
+                    .read(true)
+                    .access_mode(0x100) // FILE_WRITE_ATTRIBUTES
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(self.root.join(path))
+                    .unwrap()
+                    .set_times(
+                        fs::FileTimes::new()
+                            .set_accessed(modified)
+                            .set_modified(modified),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    fn command(&self, executable: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command
+            .current_dir(&self.root)
+            .env(INPUT, UNICODE)
+            .env(EMPTY, "")
+            .env(STATE, "inherited")
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .env("TEMP", &self.root)
+            .env("TMP", &self.root)
+            .env("TMPDIR", &self.root)
+            .env("PSModuleAnalysisCachePath", self.root.join("NUL"))
+            .env("POWERSHELL_UPDATECHECK", "Off")
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+            .envs(&self.startup_environment);
+        command
+    }
+
+    fn reference(&self, source: &str) -> Command {
+        let mut command = self.command(&oracle().executable);
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            source,
+        ]);
+        command
+    }
+
+    fn cli(&self, mode: &str, source: &str) -> Command {
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")));
+        command
+            .args(["--mode", mode, "--fallback-pwsh"])
+            .arg(&oracle().executable)
+            .args(["--command", source]);
+        command
+    }
+
+    fn context(&self) -> Context {
+        let mut context = Context::current().unwrap();
+        context.cwd = self.root.clone();
+        context.set_env(INPUT, Some(UNICODE.into()));
+        context.set_env(EMPTY, Some("".into()));
+        context.set_env(STATE, Some("inherited".into()));
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            context.set_env(name, Some(self.root.clone().into_os_string()));
+        }
+        context.set_env(
+            "PSModuleAnalysisCachePath",
+            Some(self.root.join("NUL").into_os_string()),
+        );
+        context.set_env("POWERSHELL_UPDATECHECK", Some("Off".into()));
+        context.set_env("POWERSHELL_TELEMETRY_OPTOUT", Some("1".into()));
+        for (name, value) in &self.startup_environment {
+            context.set_env(name.to_str().unwrap(), Some(value.clone()));
+        }
+        context
+    }
+
+    fn paired_native(&self, source: &str) -> Context {
+        self.reset();
+        let reference = self.reference(source).output().unwrap();
+        let expected_files = snapshot(&self.root);
+        self.reset();
+        let mut context = self.context();
+        let native_plan = plan(source, &context)
+            .unwrap_or_else(|reason| panic!("Expected native eligibility: {reason}\n{source}"));
+        let mut actual = CapturedOutput::default();
+        let completion = execute(native_plan, &mut context, &mut actual)
+            .unwrap_or_else(|error| panic!("Native execution failed: {error}\n{source}"));
+        assert_eq!(
+            Some(completion.exit_code),
+            reference.status.code(),
+            "Exit code differs on pwsh {}: {source}",
+            oracle().version
+        );
+        assert_bytes("stdout", source, &actual.stdout, &reference.stdout);
+        assert_bytes("stderr", source, &actual.stderr, &reference.stderr);
+        assert_file_effects(source, &self.root, &expected_files);
+        context
+    }
+
+    fn paired_cli(&self, mode: &str, source: &str) {
+        self.reset();
+        let reference = self.reference(source).output().unwrap();
+        let expected_files = snapshot(&self.root);
+        self.reset();
+        let actual = self.cli(mode, source).output().unwrap();
+        assert_output(source, &actual, &reference);
+        assert_file_effects(source, &self.root, &expected_files);
+    }
+
+    fn captured_reference(&self, source: &str, cwd: &Path) -> (Output, Snapshot) {
+        self.reset();
+        let reference = inherited_terminal_environment(self.reference(source))
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        let expected_files = snapshot(&self.root);
+        eprintln!(
+            "Captured pwsh {source:?}: exit={:?}, stdout={:?}, stderr={:?}",
+            reference.status.code(),
+            String::from_utf8_lossy(&reference.stdout),
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        for (path, contents) in &expected_files {
+            if self.initial.get(path) != Some(contents) {
+                match contents {
+                    Some(bytes) => eprintln!(
+                        "Captured pwsh effect {} ({} bytes): {:?}",
+                        path.display(),
+                        bytes.len(),
+                        String::from_utf8_lossy(bytes)
+                    ),
+                    None => eprintln!("Captured pwsh directory: {}", path.display()),
+                }
+            }
+        }
+        (reference, expected_files)
+    }
+
+    fn paired_captured_cli(&self, mode: &str, source: &str, cwd: &Path) {
+        let (reference, expected_files) = self.captured_reference(source, cwd);
+        self.reset();
+        let actual = inherited_terminal_environment(self.cli(mode, source))
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &reference);
+        assert_file_effects(source, &self.root, &expected_files);
+    }
+}
+
+fn inherited_terminal_environment(mut command: Command) -> Command {
+    for name in ["NO_COLOR", "TERM"] {
+        match std::env::var_os(name) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    command
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.owner) {
+            let message = format!(
+                "Could not clean owned fixture {}: {error}",
+                self.owner.display()
+            );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
+    }
+}
+
+fn assert_bytes(stream: &str, source: &str, actual: &[u8], expected: &[u8]) {
+    assert!(
+        actual == expected,
+        "{stream} differs: {source}\nactual ({} bytes): {:?}\nreference ({} bytes): {:?}",
+        actual.len(),
+        String::from_utf8_lossy(actual),
+        expected.len(),
+        String::from_utf8_lossy(expected)
+    );
+}
+
+fn assert_output(source: &str, actual: &Output, expected: &Output) {
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "Exit code: {source}\nactual stderr: {:?}\nreference stderr: {:?}",
+        String::from_utf8_lossy(&actual.stderr),
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    assert_bytes("stdout", source, &actual.stdout, &expected.stdout);
+    assert_bytes("stderr", source, &actual.stderr, &expected.stderr);
+}
+
+fn assert_file_effects(source: &str, root: &Path, expected: &Snapshot) {
+    let actual = snapshot(root);
+    assert_eq!(
+        actual.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>(),
+        "Created or removed paths differ: {source}"
+    );
+    for (path, expected_contents) in expected {
+        let actual_contents = actual.get(path).unwrap();
+        match (actual_contents, expected_contents) {
+            (Some(actual), Some(expected)) => {
+                assert_bytes(
+                    &format!("file {}", path.display()),
+                    source,
+                    actual,
+                    expected,
+                );
+            }
+            _ => assert_eq!(actual_contents, expected_contents, "File kind: {path:?}"),
+        }
+    }
+}
+
+fn explain(fixture: &Fixture, mode: &str, source: &str) -> serde_json::Value {
+    fixture.reset();
+    let output = fixture.cli(mode, source).arg("--explain").output().unwrap();
+    assert!(output.status.success(), "Explain failed: {:?}", output);
+    assert!(output.stderr.is_empty(), "Explain contaminated stderr");
+    serde_json::from_slice(&output.stdout).expect("Explain must return structured routing metadata")
+}
+
+#[test]
+fn scalar_locals_arrays_and_control_flow_match_real_pwsh() {
+    let fixture = Fixture::new("language");
+    for source in [
+        "$word = 'snow'; $number = 7; \"$word-$number\"; $number + 2",
+        "$items = @('alpha', 'beta'); foreach ($item in $items) { if ($item -eq 'alpha') { $item } else { 'other' } }",
+        "$items = @('first', 'second'); $items[1]; if ($false) { 'wrong' } elseif ($true) { 'right' }",
+    ] {
+        fixture.paired_native(source);
+    }
+}
+
+#[test]
+fn closed_objects_and_hashtables_use_real_pwsh_member_adapters() {
+    let fixture = Fixture::new("member-adapters");
+    for source in [
+        "$d = Get-Item -LiteralPath 'work'; $d.Length; $d.Count",
+        "@(1, 2) | Measure-Object | Select-Object -ExpandProperty Count",
+        "$h = @{a=1; b=2}; $h.Length; $h.Count",
+    ] {
+        fixture.paired_native(source);
+    }
+    fixture.paired_captured_cli(
+        "native-only",
+        "$d = Get-Item -LiteralPath 'work'; $d.Length; $d.Count; $d | Select-Object Name,Length,Count",
+        &fixture.root,
+    );
+}
+
+#[test]
+fn environment_empty_unicode_deletion_and_relative_cwd_match_real_pwsh() {
+    let fixture = Fixture::new("state");
+    let caller_cwd = std::env::current_dir().unwrap();
+    let caller_env = std::env::var_os(STATE);
+    let source = r#"
+        $env:NATIVE_PWSH_CONFORMANCE_INPUT
+        $null -eq $env:NATIVE_PWSH_CONFORMANCE_EMPTY
+        $env:NATIVE_PWSH_CONFORMANCE_EMPTY -eq ''
+        $env:NATIVE_PWSH_CONFORMANCE_STATE = '雪-café-🦀'
+        $env:NATIVE_PWSH_CONFORMANCE_STATE
+        $env:NATIVE_PWSH_CONFORMANCE_STATE = ''
+        $null -eq $env:NATIVE_PWSH_CONFORMANCE_STATE
+        $env:NATIVE_PWSH_CONFORMANCE_STATE -eq ''
+        $env:NATIVE_PWSH_CONFORMANCE_STATE = $null
+        $null -eq $env:NATIVE_PWSH_CONFORMANCE_STATE
+        Set-Location 'work'
+        'relative' > 'relative.txt'
+        Get-Location | Select-Object -ExpandProperty Path
+    "#;
+    let context = fixture.paired_native(source);
+    assert_eq!(context.cwd, fixture.root.join("work"));
+    assert_eq!(context.env(STATE), None);
+    assert_eq!(context.env(INPUT), Some(&OsString::from(UNICODE)));
+    assert_eq!(std::env::current_dir().unwrap(), caller_cwd);
+    assert_eq!(std::env::var_os(STATE), caller_env);
+}
+
+#[test]
+fn directory_names_filter_foreach_and_projection_match_real_pwsh() {
+    let fixture = Fixture::new("directory");
+    for source in [
+        "Get-ChildItem 'listing' -Name",
+        "Get-ChildItem 'listing' -File | Where-Object { $_.Name -ne 'beta.log' } | % { $_.Name }",
+        "Get-ChildItem 'listing' -File | Where-Object { $_.Name -ne 'beta.log' } | Select-Object -ExpandProperty Name",
+    ] {
+        fixture.paired_native(source);
+    }
+}
+
+#[test]
+fn bare_directory_objects_render_natively_with_captured_host_style() {
+    let mut fixture = Fixture::new("bare-directory");
+    let listing = fixture.root.join("listing");
+    fs::create_dir(listing.join("nested")).unwrap();
+    fs::write(listing.join("empty.dat"), b"").unwrap();
+    fs::write(listing.join("payload.bin"), vec![b'x'; 1234]).unwrap();
+    fs::write(listing.join("hidden.txt"), b"hidden").unwrap();
+    fixture
+        .hidden_files
+        .insert(PathBuf::from("listing\\hidden.txt"));
+    fixture.fixed_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_164_640));
+    fixture.initial = snapshot(&fixture.root);
+    for source in ["Get-ChildItem", "gci", "Get-ChildItem -Force"] {
+        fixture.paired_captured_cli("native-only", source, &listing);
+    }
+    fixture.paired_captured_cli("native-only", "gci", &fixture.root.join("work"));
+}
+
+#[test]
+fn unicode_directory_names_and_display_match_pinned_pwsh_without_normalization() {
+    let mut fixture = Fixture::new("unicode-directory");
+    let listing = fixture.root.join("listing");
+    for name in [
+        "café.txt".to_owned(),
+        "cafe\u{301}.txt".to_owned(),
+        "漢字.txt".to_owned(),
+        "🦀.txt".to_owned(),
+        "AB.txt".to_owned(),
+        "ＡＢ.txt".to_owned(),
+        "かな.txt".to_owned(),
+        "カナ.txt".to_owned(),
+        "ｶﾅ.txt".to_owned(),
+    ] {
+        File::options()
+            .create_new(true)
+            .write(true)
+            .open(listing.join(name))
+            .unwrap()
+            .write_all(b"unicode")
+            .unwrap();
+    }
+    fs::create_dir(listing.join("資料")).unwrap();
+    fixture.fixed_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_164_640));
+    fixture.initial = snapshot(&fixture.root);
+    for source in [
+        "Get-ChildItem -Name",
+        "gci",
+        "Get-ChildItem -File | Select-Object Name,Length",
+    ] {
+        fixture.paired_captured_cli("native-only", source, &listing);
+    }
+    for name in [
+        format!("{}x.txt", "界".repeat(32)),
+        format!("{}xy.txt", "界".repeat(32)),
+        format!("{}x.txt", "🦀".repeat(32)),
+        format!("{}xy.txt", "🦀".repeat(32)),
+    ] {
+        File::options()
+            .create_new(true)
+            .write(true)
+            .open(listing.join(name))
+            .unwrap()
+            .write_all(b"unicode")
+            .unwrap();
+    }
+    fixture.initial = snapshot(&fixture.root);
+    for source in [
+        "gci",
+        "Get-ChildItem -File | Select-Object Name,Length",
+        "Get-ChildItem > '..\\unicode-table.txt'",
+    ] {
+        fixture.paired_captured_cli("native-only", source, &listing);
+    }
+}
+
+#[test]
+fn directory_ascii_collation_profile_is_exact_or_rejected_before_output() {
+    let source = "'before-listing'; Get-ChildItem 'listing' -Name";
+    for outside_profile in [None, Some("a b.txt"), Some("a'b.txt")] {
+        let mut fixture = Fixture::new("ascii-name-profile");
+        for name in ["a-b.txt", "ab.txt", "a_b.txt", "a.b.txt", "A.txt", "b.txt"]
+            .into_iter()
+            .chain(outside_profile)
+        {
+            fs::write(fixture.root.join("listing").join(name), b"fixture").unwrap();
+        }
+        fixture.initial = snapshot(&fixture.root);
+        let route = explain(&fixture, "auto", source);
+        assert_eq!(snapshot(&fixture.root), fixture.initial);
+        match route["mode"].as_str() {
+            Some("native") => fixture.paired_cli("native-only", source),
+            Some("fallback") => {
+                let reason = route["reason"]
+                    .as_str()
+                    .expect("Missing profile gate reason");
+                assert!(!reason.is_empty());
+                eprintln!("GCI ASCII profile {outside_profile:?}: {reason}");
+                assert!(plan(source, &fixture.context()).is_err());
+                fixture.reset();
+                let rejected = fixture.cli("native-only", source).output().unwrap();
+                assert!(!rejected.status.success(), "Native-only silently delegated");
+                assert!(
+                    rejected.stdout.is_empty(),
+                    "Profile rejection occurred after partial output: {outside_profile:?}"
+                );
+                assert_eq!(
+                    snapshot(&fixture.root),
+                    fixture.initial,
+                    "Profile rejection changed the filesystem"
+                );
+            }
+            other => panic!("Unexpected GCI profile route: {other:?}"),
+        }
+        fixture.paired_cli("auto", source);
+    }
+}
+
+#[test]
+fn content_raw_append_and_source_redirection_match_real_pwsh_bytes() {
+    let fixture = Fixture::new("content");
+    for source in [
+        "Set-Content 'content.txt' -Value '雪'; Add-Content 'content.txt' -Value 'café'; Get-Content 'content.txt'; Get-Content 'content.txt' -Raw",
+        "'雪' > 'redirect.txt'; 'café' >> 'redirect.txt'; Get-Content 'redirect.txt' -Raw",
+    ] {
+        fixture.paired_native(source);
+    }
+}
+
+#[test]
+fn explicit_exit_preserves_prior_effects_and_prevents_later_effects() {
+    let fixture = Fixture::new("exit");
+    let source = "'before' > 'before.txt'; '雪'; exit 23; 'after' > 'after.txt'";
+    fixture.paired_native(source);
+    fixture.paired_cli("native-only", source);
+}
+
+#[test]
+fn native_nonterminating_and_stopping_errors_match_captured_pwsh() {
+    let fixture = Fixture::new("error-status");
+    for source in [
+        "Write-Error 'boom'",
+        "Write-Error 'boom'; $?; 'continued'",
+        "Write-Error 'boom' 2>$null; $?; 'continued'",
+        "Write-Error 'boom' -EA Stop; 'unreachable'",
+        "Write-Error 'boom' -EA Stop 2>$null; 'unreachable'",
+        "Write-Error 'boom'; $?; exit 23",
+        "$r = Write-Error 'boom' 2>$null; $?; $null -eq $r",
+        "$r = Write-Error 'boom' -EA Stop 2>&1; 'unreachable'",
+    ] {
+        fixture.paired_captured_cli("native-only", source, &fixture.root);
+    }
+}
+
+#[test]
+fn native_error_records_preserve_explicit_and_default_destinations() {
+    let fixture = Fixture::new("error-destinations");
+    let sources = [
+        "Write-Error 'boom' 2>&1",
+        "$r = Write-Error 'boom' 2>&1; $r",
+        "$r = Write-Error 'boom' 2>&1; Write-Output $r",
+        "$r = Write-Error 'boom' 2>&1; $r 2>&1",
+        "$r = Write-Error 'boom' 2>&1; $r > 'error-record.txt'",
+        "$r = Write-Error 'boom' 2>&1; $r 2>$null",
+        "$r = Write-Error 'boom' 2>&1; $r 2> 'error-record-stderr.txt'",
+        "$r = Write-Error 'boom' 2>&1; $?; \"$r\"; $r",
+    ];
+    // Capture every separate-handle oracle result before a native mismatch can stop the matrix.
+    let references: Vec<_> = sources
+        .iter()
+        .map(|source| (source, fixture.captured_reference(source, &fixture.root)))
+        .collect();
+    for (source, (reference, expected_files)) in references {
+        fixture.reset();
+        let actual = inherited_terminal_environment(fixture.cli("native-only", source))
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &reference);
+        assert_file_effects(source, &fixture.root, &expected_files);
+    }
+}
+
+#[test]
+fn native_child_status_and_explicit_last_exit_code_match_pwsh() {
+    let mut fixture = Fixture::new("native-status");
+    let executable = PathBuf::from(
+        std::env::var_os("SystemRoot").expect("SystemRoot is required for the native exit fixture"),
+    )
+    .join("System32")
+    .join("where.exe");
+    assert!(executable.is_file(), "The Windows native helper must exist");
+    let missing = "guaranteed-missing-command.exe";
+    assert!(!fixture.root.join(missing).exists());
+    assert!(!fixture.root.join("work").join(missing).exists());
+    fixture
+        .startup_environment
+        .insert("PATH".into(), fixture.root.join("work").into_os_string());
+    let invocation = format!(
+        "& '{}' /q '{}'",
+        executable.to_str().unwrap().replace('\'', "''"),
+        missing
+    );
+    for tail in [
+        "",
+        "; $LASTEXITCODE",
+        "; $?; $LASTEXITCODE",
+        "; exit $LASTEXITCODE",
+        "; if ($?) { exit 99 } else { exit 23 }",
+    ] {
+        fixture.paired_captured_cli("native-only", &format!("{invocation}{tail}"), &fixture.root);
+    }
+}
+
+#[test]
+fn thrown_exception_is_explicitly_fallback_and_matches_captured_pwsh() {
+    let fixture = Fixture::new("fallback-throw");
+    let source = "'before'; throw 'boom'; 'unreachable'";
+    assert_eq!(explain(&fixture, "auto", source)["mode"], "fallback");
+    fixture.reset();
+    let rejected = fixture.cli("native-only", source).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(
+        rejected.stdout.is_empty(),
+        "Native-only executed a fallback exception"
+    );
+    assert_eq!(snapshot(&fixture.root), fixture.initial);
+    fixture.paired_captured_cli("auto", source, &fixture.root);
+}
+
+#[test]
+fn cli_native_routing_and_explain_do_not_execute_source() {
+    let fixture = Fixture::new("explain");
+    let source = "'native' >> 'trace.txt'; '雪'";
+    let initial = snapshot(&fixture.root);
+    let route = explain(&fixture, "auto", source);
+    assert_eq!(route["mode"], "native");
+    assert_eq!(route["execution"], false);
+    assert_eq!(snapshot(&fixture.root), initial, "Explain executed source");
+    fixture.paired_cli("native-only", source);
+    fixture.paired_cli("auto", source);
+
+    let unsupported = "'not executed' >> 'trace.txt'; [int]::Parse('7')";
+    fixture.reset();
+    let route = explain(&fixture, "auto", unsupported);
+    assert_eq!(route["mode"], "fallback");
+    assert_eq!(route["execution"], false);
+    assert!(route["reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty()));
+    assert_eq!(snapshot(&fixture.root), fixture.initial);
+
+    fixture.reset();
+    let mut no_host = fixture.command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")));
+    no_host
+        .args([
+            "--mode",
+            "auto",
+            "--command",
+            unsupported,
+            "--fallback-pwsh",
+        ])
+        .arg(fixture.root.join("does-not-exist.exe"))
+        .arg("--explain");
+    let output = no_host.output().unwrap();
+    assert!(
+        output.status.success(),
+        "Explain must not launch or resolve pwsh"
+    );
+    assert_eq!(snapshot(&fixture.root), fixture.initial);
+}
+
+#[test]
+fn unsupported_later_and_nested_source_falls_back_once_before_any_effect() {
+    let fixture = Fixture::new("atomic-fallback");
+    for source in [
+        "'once' >> 'trace.txt'; 'visible'; [int]::Parse('7')",
+        "'once' >> 'trace.txt'; if ($true) { [int]::Parse('7') }",
+        "'once' >> 'trace.txt'; if ($false) { [int]::Parse('7') }; 'done'",
+        "$env:NATIVE_PWSH_CONFORMANCE_STATE = $env:NATIVE_PWSH_CONFORMANCE_STATE + '-changed'; Set-Location 'work'; 'once' >> 'trace.txt'; [int]::Parse('7'); $env:NATIVE_PWSH_CONFORMANCE_STATE; $env:NATIVE_PWSH_CONFORMANCE_INPUT; $null -eq $env:NATIVE_PWSH_CONFORMANCE_EMPTY; $env:NATIVE_PWSH_CONFORMANCE_EMPTY -eq ''",
+    ] {
+        fixture.reset();
+        let route = explain(&fixture, "auto", source);
+        assert_eq!(route["mode"], "fallback", "Entire source must be preflighted");
+        assert_eq!(snapshot(&fixture.root), fixture.initial);
+        fixture.reset();
+        let rejected = fixture.cli("native-only", source).output().unwrap();
+        assert!(!rejected.status.success(), "Native-only silently delegated source");
+        assert!(rejected.stdout.is_empty(), "Partial native output before rejection");
+        assert_eq!(snapshot(&fixture.root), fixture.initial, "Partial source effects");
+        assert!(plan(source, &fixture.context()).is_err());
+        fixture.paired_cli("auto", source);
+    }
+}
+
+fn with_input(mut command: Command, input: &[u8]) -> Output {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let result = child.stdin.take().unwrap().write_all(input);
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("Could not supply fixture stdin: {error}");
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn caller_redirected(
+    mut command: Command,
+    root: &Path,
+    source: &str,
+    merge_error: bool,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut stdout = File::create(root.join("caller-stdout.txt")).unwrap();
+    let mut stderr = File::create(root.join("caller-stderr.txt")).unwrap();
+    stdout.write_all(b"prefix:").unwrap();
+    stderr.write_all(b"error-prefix:").unwrap();
+    command
+        .stdin(File::open(root.join("stdin.txt")).unwrap())
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(if merge_error {
+            stdout.try_clone().unwrap()
+        } else {
+            stderr.try_clone().unwrap()
+        });
+    let status = command.status().unwrap();
+    stdout.write_all(b":suffix").unwrap();
+    stderr.write_all(b":error-suffix").unwrap();
+    drop((stdout, stderr));
+    assert!(status.code().is_some(), "No process exit code: {source}");
+    (
+        status.code().unwrap(),
+        fs::read(root.join("caller-stdout.txt")).unwrap(),
+        fs::read(root.join("caller-stderr.txt")).unwrap(),
+    )
+}
+
+#[test]
+fn native_and_fallback_preserve_stdin_and_caller_open_output_handles() {
+    let fixture = Fixture::new("stdio");
+    let source = "[Console]::Out.Write([Console]::In.ReadToEnd()); [Console]::Error.Write('error-雪'); exit 17";
+    let input = "first\r\n雪-café\r\nlast".as_bytes();
+    assert_eq!(explain(&fixture, "auto", source)["mode"], "fallback");
+    fixture.reset();
+    let reference = with_input(fixture.reference(source), input);
+    fixture.reset();
+    let actual = with_input(fixture.cli("auto", source), input);
+    assert_output(source, &actual, &reference);
+    for (mode, source) in [("native-only", "'雪'; exit 17"), ("auto", source)] {
+        for merge_error in [false, true] {
+            fixture.reset();
+            fs::write(fixture.root.join("stdin.txt"), input).unwrap();
+            let reference = caller_redirected(
+                fixture.reference(source),
+                &fixture.root,
+                source,
+                merge_error,
+            );
+            let expected_files = snapshot(&fixture.root);
+            fixture.reset();
+            fs::write(fixture.root.join("stdin.txt"), input).unwrap();
+            let actual = caller_redirected(
+                fixture.cli(mode, source),
+                &fixture.root,
+                source,
+                merge_error,
+            );
+            assert_eq!(actual, reference, "Caller redirection changed handles");
+            assert_eq!(snapshot(&fixture.root), expected_files);
+        }
+    }
+}

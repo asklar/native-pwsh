@@ -1,0 +1,56 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+pub(crate) mod eval;
+pub(crate) mod formatter;
+pub(crate) mod frontend;
+pub(crate) mod intrinsics;
+pub mod model;
+pub mod process;
+pub(crate) mod sinks;
+
+pub use model::*;
+
+pub struct NativePlan {
+    script: Script,
+}
+
+pub fn plan(source: &str, context: &Context) -> Result<NativePlan, Unsupported> {
+    if source.len() > context.limits.max_source_bytes {
+        return Err(Unsupported::new("source limit exceeded"));
+    }
+    let script = frontend::parse(source)?;
+    frontend::validate(&script, context)?;
+    Ok(NativePlan { script })
+}
+
+pub fn execute(
+    plan: NativePlan,
+    context: &mut Context,
+    output: &mut dyn Output,
+) -> Result<Completion, EngineError> {
+    eval::execute(&plan.script, context, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_real_variable_source() {
+        let mut context = Context::current().unwrap();
+        let plan = plan("$x = 'ready'; $x", &context).unwrap();
+        let mut output = CapturedOutput::default();
+        assert_eq!(
+            execute(plan, &mut context, &mut output).unwrap().exit_code,
+            0
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "ready");
+    }
+
+    #[test]
+    fn rejects_later_unsupported_source_before_execution() {
+        let context = Context::current().unwrap();
+        assert!(plan("$x = 'ready'; $x; [Unsupported.Type]::Call()", &context).is_err());
+    }
+}
