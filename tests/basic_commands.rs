@@ -38,7 +38,10 @@ impl Fixture {
         if explain {
             command.arg("--explain");
         }
-        command.args(["--command", source]).output().unwrap()
+        command
+            .args(["-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap()
     }
 }
 

@@ -14,7 +14,7 @@ fn native(source: &str, mode: &str, fixture: &support::FreshWorkingDirectory) ->
         .env("TMP", fixture.path())
         .arg("--fallback-pwsh")
         .arg(std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle"))
-        .args(["--mode", mode, "--command", source])
+        .args(["--mode", mode, "-nop", "-noni", "-Command", source])
         .output()
         .unwrap()
 }

@@ -234,7 +234,7 @@ impl Fixture {
         command
             .args(["--mode", mode, "--fallback-pwsh"])
             .arg(&oracle().executable)
-            .args(["--command", source]);
+            .args(["-nop", "-noni", "-Command", source]);
         command
     }
 
@@ -1023,15 +1023,9 @@ fn cli_native_routing_and_explain_do_not_execute_source() {
     fixture.reset();
     let mut no_host = fixture.command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")));
     no_host
-        .args([
-            "--mode",
-            "auto",
-            "--command",
-            unsupported,
-            "--fallback-pwsh",
-        ])
+        .args(["--mode", "auto", "--fallback-pwsh"])
         .arg(fixture.root.join("does-not-exist.exe"))
-        .arg("--explain");
+        .args(["--explain", "-nop", "-noni", "-Command", unsupported]);
     let output = no_host.output().unwrap();
     assert!(
         output.status.success(),

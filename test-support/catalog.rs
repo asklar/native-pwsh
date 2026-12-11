@@ -457,7 +457,14 @@ impl Sandbox {
         self.reset()?;
         let before = snapshot(&self.root.join("slot"))?;
         let mut command = self.command(executable);
-        command.args(["--mode", "native-only", "--command", case.source]);
+        command.args([
+            "--mode",
+            "native-only",
+            "-nop",
+            "-noni",
+            "-Command",
+            case.source,
+        ]);
         let output = bounded_output(command, None)?;
         if output.exit_code != Some(65)
             || !output.stdout.is_empty()
@@ -614,7 +621,10 @@ impl Sandbox {
                 explain
                     .args(["--mode", "auto", "--explain", "--fallback-pwsh"])
                     .arg(&self.oracle)
-                    .args(case.invocation.unwrap_or(&["--command", case.source]));
+                    .args(
+                        case.invocation
+                            .unwrap_or(&["-nop", "-noni", "-Command", case.source]),
+                    );
                 let before = snapshot(&self.root.join("slot"))?;
                 let output = bounded_output(explain, None)?;
                 let route: Value =
@@ -650,7 +660,10 @@ impl Sandbox {
                         "--fallback-pwsh",
                     ])
                     .arg(&self.oracle)
-                    .args(case.invocation.unwrap_or(&["--command", case.source]));
+                    .args(
+                        case.invocation
+                            .unwrap_or(&["-nop", "-noni", "-Command", case.source]),
+                    );
             }
             Backend::Pwsh => {
                 command.args(case.invocation.unwrap_or(&[

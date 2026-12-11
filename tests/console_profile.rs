@@ -159,7 +159,9 @@ fn private_console_profile_helper() {
                 "--mode",
                 "native-only",
                 "--explain",
-                "--command",
+                "-nop",
+                "-noni",
+                "-Command",
                 "Get-ChildItem",
             ])
             .output()
@@ -188,7 +190,14 @@ fn private_console_profile_helper() {
 
         let native_fixture = Listing::new(&owner, index * 3 + 2);
         let actual = command(&native, &native_fixture)
-            .args(["--mode", "native-only", "--command", "Get-ChildItem"])
+            .args([
+                "--mode",
+                "native-only",
+                "-nop",
+                "-noni",
+                "-Command",
+                "Get-ChildItem",
+            ])
             .output()
             .unwrap();
         let oracle_fixture = native_fixture.recreate();

@@ -62,7 +62,15 @@ fn explain_identifies_the_actual_cli_artifact_and_cwd_without_execution() {
     ] {
         let result = std::process::Command::new(&executable)
             .current_dir(&workspace.0)
-            .args(["--mode", mode, "--explain", "--command", source])
+            .args([
+                "--mode",
+                mode,
+                "--explain",
+                "-nop",
+                "-noni",
+                "-Command",
+                source,
+            ])
             .output()
             .unwrap();
         assert_eq!(

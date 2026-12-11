@@ -25,7 +25,7 @@ fn engine(source: &str, mode: &str) -> Output {
     let fixture = support::FreshWorkingDirectory::new().expect("fresh native fixture");
     Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
         .current_dir(fixture.path())
-        .args(["--mode", mode, "--command", source])
+        .args(["--mode", mode, "-nop", "-noni", "-Command", source])
         .output()
         .expect("native engine")
 }

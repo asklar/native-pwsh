@@ -107,7 +107,7 @@ From the standalone repository root (`F:\native-pwsh` on this machine):
 ```powershell
 cargo test
 cargo build --release
-.\target\release\native-pwsh.exe --command '$x = ''ready''; $x'
+.\target\release\native-pwsh.exe -nop -noni -c '$x = ''ready''; $x'
 ```
 
 The CLI uses a complete source string. It must finish parsing and eligibility
@@ -138,9 +138,8 @@ delegated invocations. Native-only mode refuses them before source execution.
 Extensions must precede the first unsupported host option or file operand;
 the remaining argument tail belongs unchanged to pwsh or the script.
 
-The original `--command <one literal source argument>` interface remains a
-legacy clean, no-profile, noninteractive contract; unlike `-Command`, it permits
-native options afterward. It is not the pwsh-compatible command-tail interface.
+There is one command-line contract: PowerShell's `-Command` / `-c` behavior.
+No prototype-specific literal-source or legacy grammar is maintained.
 
 `--mode native-only` refuses unsupported source without starting PowerShell.
 `--explain` reports the routing decision without running the source. These modes
@@ -149,8 +148,8 @@ help distinguish actual native support from successful fallback.
 Ordinary output does not require a projection:
 
 ```powershell
-.\target\release\native-pwsh.exe --explain --command gci
-.\target\release\native-pwsh.exe --mode native-only --command gci
+.\target\release\native-pwsh.exe -explain -nop -noni -c gci
+.\target\release\native-pwsh.exe -mode native-only -nop -noni -c gci
 ```
 
 PowerShell profiles, arbitrary .NET members, custom providers, dynamically
