@@ -45,6 +45,12 @@ function portable(report, identity) {
       startedUtc: identity.StartedUtc || null,
       completedUtc: identity.CompletedUtc || null,
       rust: identity.Rust || null,
+      host: {
+        os: identity.OS || null,
+        architecture: identity.Architecture || report.architecture || null,
+        logicalProcessors: identity.LogicalProcessors || null,
+        powerPolicy: identity.PowerPolicy || null
+      },
       inputsUnchanged: true,
       inputHashes: hashes,
       hostLoad: identity.HostContention || identity.Qualification ||

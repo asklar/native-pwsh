@@ -16,12 +16,15 @@ const report = {
 };
 const input = { Path: "F:\\private-user\\build\\native-pwsh.exe", SHA256: hash };
 const identity = {
-  Commit: revision, ComputerName: "private-host", InputsUnchanged: true, Before: [input], After: [input]
+  Commit: revision, ComputerName: "private-host", OS: "Windows fixture",
+  LogicalProcessors: 8, InputsUnchanged: true, Before: [input], After: [input]
 };
 test("portable evidence preserves exact measurements/hash identity but omits local paths and host identifiers", () => {
   const actual = portable(report, identity);
   assert.equal(actual.nativeExecutable, "native-pwsh.exe");
   assert.equal(actual.provenance.revision, revision);
+  assert.equal(actual.provenance.host.os, "Windows fixture");
+  assert.equal(actual.provenance.host.logicalProcessors, 8);
   assert.deepEqual(actual.provenance.inputHashes, [{ file: "native-pwsh.exe", sha256: hash }]);
   assert.equal(actual.cases, report.cases);
   assert.equal(actual.oracleIdentity.Home, undefined);
