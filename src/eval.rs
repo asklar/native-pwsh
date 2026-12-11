@@ -773,6 +773,7 @@ impl Evaluator<'_> {
                     "false" => Value::Bool(false),
                     "null" => Value::Null,
                     "?" => Value::Bool(self.success),
+                    "pwd" => crate::intrinsics::filesystem::current_location(self.context)?,
                     "lastexitcode" => {
                         self.locals.get("lastexitcode").cloned().unwrap_or_else(|| {
                             self.last_exit
@@ -810,7 +811,7 @@ impl Evaluator<'_> {
             }
             Variable::Local(name) => {
                 let name = name.to_ascii_lowercase();
-                if matches!(name.as_str(), "true" | "false" | "null" | "?") {
+                if matches!(name.as_str(), "true" | "false" | "null" | "?" | "pwd") {
                     return Err(EngineError::new(
                         "cannot assign a read-only automatic variable",
                     ));

@@ -77,7 +77,7 @@ fn static_arguments(
 ) -> Result<BoundArgs, Unsupported> {
     let metadata =
         spec(&command.name).ok_or_else(|| Unsupported::new("unknown filesystem command"))?;
-    if read_command(&command.name) {
+    if read_command(&command.name) || command.name == "set-location" {
         for argument in &command.arguments {
             if let Argument::Positional(expr) | Argument::Named(_, Some(expr)) = argument {
                 reserve_listing_argument(expr, 0, context, listing_budget)
@@ -135,6 +135,19 @@ pub(crate) fn normalize_arguments(command: &Command, args: &mut BoundArgs) {
 pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported> {
     let mut listing_budget = ListingBudget::new(context);
     let args = static_arguments(command, context, &mut listing_budget)?;
+    if command.name == "set-location" {
+        let text = location_argument(&args).map_err(|error| Unsupported::new(error.message))?;
+        reserve_location_path(&text, context, &mut listing_budget)
+            .map_err(|error| Unsupported::new(error.message))?;
+        if args.get("literalpath").is_none() && has_provider_wildcards(&text) {
+            resolve_location(&args, context, &mut listing_budget)
+                .map_err(|error| Unsupported::new(error.message))?;
+        } else {
+            read_source("set-location", &text, &args, context, &mut listing_budget)
+                .map_err(|error| Unsupported::new(error.message))?;
+        }
+        return Ok(());
+    }
     if read_command(&command.name) {
         let (_, output) = read_query(&command.name, &args, &[], context, &mut listing_budget)
             .map_err(|error| Unsupported::new(error.message))?;
@@ -299,6 +312,14 @@ pub fn execute(
         return path_command(name, args, input, context);
     }
     let mut listing_budget = ListingBudget::new(context);
+    if name == "set-location" {
+        let (path, output) = resolve_location(args, context, &mut listing_budget)?;
+        context.check_cancelled()?;
+        if let Some(path) = path {
+            context.cwd = path;
+        }
+        return Ok(output);
+    }
     if read_command(name) {
         let (entries, mut output) = read_query(name, args, input, context, &mut listing_budget)?;
         for entry in entries {
@@ -336,11 +357,6 @@ pub fn execute(
                     };
                     push_value(&mut output, value, context)?;
                 }
-                Err(error) => push_error(&mut output, &path, error, context)?,
-            },
-            "set-location" => match fs::metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => context.cwd = path,
-                Ok(_) => push_error(&mut output, &path, "not a directory", context)?,
                 Err(error) => push_error(&mut output, &path, error, context)?,
             },
             "new-item" => new_item(&path, args, context, &mut output)?,
@@ -672,6 +688,241 @@ fn location_record(path: &Path) -> Result<Value, EngineError> {
             ("ProviderPath".into(), Value::String(text)),
         ]),
     )))
+}
+
+pub(crate) fn current_location(context: &Context) -> Result<Value, EngineError> {
+    location_record(&context.cwd)
+}
+
+fn location_argument(args: &BoundArgs) -> Result<String, EngineError> {
+    let text = scalar_string(
+        args.get("literalpath")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.positional.first())
+            .ok_or_else(|| EngineError::new("Set-Location requires an explicit local path"))?,
+    )?;
+    if text.is_empty()
+        || text.chars().any(|ch| ch.is_control())
+        || text.contains(['<', '>', '|', '"'])
+        || (args.get("literalpath").is_none() && matches!(text.as_str(), "-" | "+"))
+    {
+        return Err(EngineError::new(
+            "home/history or invalid local Set-Location paths require pwsh",
+        ));
+    }
+    Ok(text)
+}
+
+fn reserve_location_path(
+    text: &str,
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<(), EngineError> {
+    context.check_cancelled()?;
+    if context.limits.max_values == 0 || context.limits.max_steps == 0 {
+        return Err(EngineError::new("location path count limit exceeded"));
+    }
+    budget.reserve(
+        context
+            .cwd
+            .as_os_str()
+            .len()
+            .saturating_add(text.len())
+            .saturating_add(2)
+            .saturating_mul(16),
+    )
+}
+
+fn location_failure(
+    text: &str,
+    multiple: bool,
+    budget: &mut ListingBudget,
+) -> Result<(Option<PathBuf>, CommandOutput), EngineError> {
+    budget.reserve(text.len().saturating_mul(2).saturating_add(256))?;
+    let message = if multiple {
+        format!("Cannot set the location because path '{text}' resolved to multiple containers. You can only set the location to a single container at a time.")
+    } else {
+        format!("Cannot find path '{text}' because it does not exist.")
+    };
+    Ok((
+        None,
+        CommandOutput {
+            error_records: vec![NativeErrorRecord::new("Set-Location", message)],
+            ..Default::default()
+        },
+    ))
+}
+
+fn resolve_location(
+    args: &BoundArgs,
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<(Option<PathBuf>, CommandOutput), EngineError> {
+    let text = location_argument(args)?;
+    reserve_location_path(&text, context, budget)?;
+    let literal = args.get("literalpath").is_some();
+    if literal || !has_provider_wildcards(&text) {
+        let path = read_source("set-location", &text, args, context, budget)?.path;
+        return match fs::metadata(&path) {
+            Ok(metadata) if is_directory(&metadata) => Ok((
+                Some(canonical_location(&path, budget)?),
+                CommandOutput::default(),
+            )),
+            Ok(_) => location_failure(&text, false, budget),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let missing = if literal {
+                    text.as_str()
+                } else {
+                    path_text(&path)?
+                };
+                location_failure(missing, false, budget)
+            }
+            Err(error) => Err(error.into()),
+        };
+    }
+    // SessionState.SetLocation resolves every path, ignores files, and rejects
+    // a second container. It does not choose the first sorted wildcard match.
+    let mut chars = text.char_indices();
+    let first_glob = loop {
+        let (index, ch) = chars
+            .next()
+            .ok_or_else(|| EngineError::new("missing location wildcard"))?;
+        if ch == '`' {
+            chars.next();
+        } else if matches!(ch, '*' | '?' | '[' | ']') {
+            break index;
+        }
+    };
+    let prefix = text[..first_glob]
+        .rfind(['\\', '/'])
+        .map_or(".", |end| &text[..=end]);
+    let prefix = provider_literal_path(prefix, context)?;
+    match fs::metadata(&prefix) {
+        Ok(metadata) if !is_directory(&metadata) => return location_failure(&text, false, budget),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return location_failure(path_text(&prefix)?, false, budget);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let (parent, leaf) = text.rfind(['\\', '/']).map_or((".", text.as_str()), |end| {
+        (&text[..=end], &text[end + 1..])
+    });
+    let parent = if has_provider_wildcards(parent) {
+        parent.trim_end_matches(['\\', '/'])
+    } else {
+        parent
+    };
+    let mut query = ReadQuery {
+        args,
+        context,
+        budget,
+        collator: Some(listing_profile(context)?),
+        filter: None,
+        include: Vec::new(),
+        exclude: Vec::new(),
+        visited: 0,
+        entries: Vec::new(),
+        output: CommandOutput::default(),
+        resolving: false,
+        path_manual: false,
+        normalized_pattern: false,
+    };
+    let parents = query.parents(parent, 0)?;
+    if leaf.is_empty() {
+        for parent in parents {
+            let metadata = fs::symlink_metadata(&parent)?;
+            query.retain(&parent, &metadata, file_name(&parent)?.into())?;
+        }
+    } else {
+        let pattern = PathPattern::parse(leaf, args, query.budget)?;
+        for parent in parents {
+            if is_link(&fs::symlink_metadata(&parent)?) {
+                return Err(EngineError::new(
+                    "location glob enumeration through a reparse-point root requires pwsh",
+                ));
+            }
+            query.directory(&parent, &parent, Some(&pattern), 0)?;
+        }
+    }
+    if !query.output.errors.is_empty() {
+        return Err(EngineError::new("location provider enumeration failed"));
+    }
+    let mut directory = None;
+    for entry in query.entries {
+        context.check_cancelled()?;
+        if is_directory(&entry.metadata) {
+            // Metadata follows only this named target, never a recursive walk.
+            if !fs::metadata(&entry.path)?.is_dir() {
+                continue;
+            }
+            if directory.is_some() {
+                return location_failure(&text, true, query.budget);
+            }
+            directory = Some(entry.path);
+        }
+    }
+    match directory {
+        Some(path) => Ok((
+            Some(canonical_location(&path, query.budget)?),
+            CommandOutput::default(),
+        )),
+        None => location_failure(&text, false, query.budget),
+    }
+}
+
+fn canonical_location(path: &Path, budget: &mut ListingBudget) -> Result<PathBuf, EngineError> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLongPathNameW(short: *const u16, long: *mut u16, length: u32) -> u32;
+        }
+        let text = path_text(path)?;
+        budget.reserve(text.len().saturating_mul(8).saturating_add(32))?;
+        let extended = format!("\\\\?\\{text}");
+        let wide: Vec<_> = extended.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: input is NUL terminated; a null output queries required size.
+        let size = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if size == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        budget.reserve((size as usize).saturating_mul(8))?;
+        let mut output = vec![0u16; size as usize];
+        // SAFETY: output has exactly the queried number of writable UTF-16 units.
+        let written = unsafe { GetLongPathNameW(wide.as_ptr(), output.as_mut_ptr(), size) };
+        if written == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if written >= size {
+            return Err(EngineError::new("canonical location changed during lookup"));
+        }
+        let text = String::from_utf16(&output[..written as usize])
+            .map_err(|_| EngineError::new("location path cannot be represented as Unicode"))?;
+        let text = text
+            .strip_prefix("\\\\?\\")
+            .ok_or_else(|| EngineError::new("unexpected canonical location namespace"))?;
+        let mut text = text.to_owned();
+        if text.as_bytes().get(1) == Some(&b':') {
+            text[..1].make_ascii_uppercase();
+        }
+        Ok(PathBuf::from(text))
+    }
+    #[cfg(not(windows))]
+    {
+        budget.reserve(path.as_os_str().len().saturating_mul(2))?;
+        Ok(path.to_owned())
+    }
 }
 
 struct Entry {
@@ -1021,7 +1272,7 @@ struct ReadSource {
     globbed: bool,
 }
 
-fn has_provider_wildcards(text: &str) -> bool {
+pub(crate) fn has_provider_wildcards(text: &str) -> bool {
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch == '`' {
@@ -3273,6 +3524,47 @@ mod tests {
             listed.values[1].property("FullName"),
             Some(&Value::String(path_text(&path).unwrap().to_owned()))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn location_globs_change_only_context_and_obey_limits() {
+        let fixture = Fixture::new();
+        let host_cwd = std::env::current_dir().unwrap();
+        let mut context = fixture.context();
+        let environment = context.environment.clone();
+        fs::create_dir(fixture.0.join("child-one")).unwrap();
+        let args = arguments("child-*", &[]);
+        let output = execute("set-location", &args, &[], &mut context).unwrap();
+        assert!(output.error_records.is_empty());
+        assert_eq!(context.cwd, fixture.0.join("child-one"));
+        execute("set-location", &arguments("..", &[]), &[], &mut context).unwrap();
+        fs::create_dir(fixture.0.join("child-two")).unwrap();
+        let command = Command {
+            name: "set-location".into(),
+            arguments: vec![Argument::Positional(Expr::Literal(Value::String(
+                "child-*".into(),
+            )))],
+        };
+        let limits = context.limits.clone();
+        context.limits.max_values = 1;
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("set-location", &args, &[], &mut context).is_err());
+        context.limits = limits.clone();
+        context.limits.max_steps = 1;
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("set-location", &args, &[], &mut context).is_err());
+        context.limits = limits.clone();
+        context.limits.max_output_bytes = 128;
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("set-location", &args, &[], &mut context).is_err());
+        context.limits = limits;
+        context.cancelled.store(true, Ordering::Relaxed);
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("set-location", &args, &[], &mut context).is_err());
+        assert_eq!(context.cwd, fixture.0);
+        assert_eq!(context.environment, environment);
+        assert_eq!(std::env::current_dir().unwrap(), host_cwd);
     }
 
     #[test]

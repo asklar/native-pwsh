@@ -2512,6 +2512,15 @@ impl Validator<'_> {
                 ))
             };
         }
+        if name == "pwd" {
+            return if assigning {
+                Err(Unsupported::new(
+                    "assigning $PWD requires automatic-variable shadowing support",
+                ))
+            } else {
+                Ok(Shape::PathRecord)
+            };
+        }
         if matches!(name.as_str(), "_" | "psitem") {
             if assigning {
                 return Err(Unsupported::new(
@@ -3383,9 +3392,6 @@ impl Validator<'_> {
                 ));
             }
         }
-        if name == "set-location" {
-            self.lookup_changed = true;
-        }
         let validation_command = validation_command(command, &name, &self.constants)?;
         let validation_args = bind(&validation_command, spec)?;
         if matches!(
@@ -3461,7 +3467,23 @@ impl Validator<'_> {
                     .is_some_and(|path| {
                         static_string(path).is_none_or(|path| path.contains(['*', '?', '[', ']']))
                     });
-            if (name == "get-childitem" || wildcard_read)
+            let wildcard_location = name == "set-location"
+                && !validation_args.named.contains_key("literalpath")
+                && validation_args
+                    .named
+                    .get("path")
+                    .or_else(|| validation_args.positional.first())
+                    .is_some_and(|path| {
+                        static_string(path)
+                            .as_deref()
+                            .is_none_or(crate::intrinsics::filesystem::has_provider_wildcards)
+                    });
+            if wildcard_location && self.current.is_some() {
+                return Err(Unsupported::new(
+                    "wildcard Set-Location in a callback requires an iteration-aware location plan",
+                ));
+            }
+            if (name == "get-childitem" || wildcard_read || wildcard_location)
                 && (self.lookup_changed || self.filesystem_changed)
             {
                 return Err(Unsupported::new(
@@ -3469,6 +3491,9 @@ impl Validator<'_> {
                 ));
             }
             crate::intrinsics::filesystem::validate(&validation_command, self.context)?;
+            if name == "set-location" {
+                self.lookup_changed = true;
+            }
             if matches!(name.as_str(), "get-item" | "new-item")
                 || (name == "get-childitem" && !args.literal_flag("name"))
             {
@@ -3858,7 +3883,10 @@ impl Validator<'_> {
     fn filesystem(&self, name: &str, args: &Arguments<'_>) -> Result<(), Unsupported> {
         // Read-only filesystem commands prove literal/leaf-pattern forms and
         // bounded recursive enumeration in the shared filesystem preflight.
-        if matches!(name, "get-childitem" | "get-item" | "test-path") {
+        if matches!(
+            name,
+            "get-childitem" | "get-item" | "test-path" | "set-location"
+        ) {
             return Ok(());
         }
         for (parameter, value) in &args.named {

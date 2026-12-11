@@ -145,15 +145,20 @@ fn filesystem_v1_catalog_matches_pinned_pwsh_with_native_only_positives() {
     let mut sandbox = Sandbox::new().unwrap();
     for case in cases().iter().filter(|case| {
         case.invocation.is_some()
-            && matches!(case.feature, "Get-ChildItem" | "Get-Item" | "Test-Path")
+            && matches!(
+                case.feature,
+                "Get-ChildItem" | "Get-Item" | "Test-Path" | "Set-Location"
+            )
     }) {
         let actual = sandbox.run(native, case, Backend::Native).unwrap();
         let expected = sandbox
             .run(Path::new(&oracle), case, Backend::Pwsh)
             .unwrap();
         compare(case, &actual, &expected).unwrap();
-        assert_eq!(actual.exit_code, Some(0), "{}", case.id);
-        assert!(actual.stderr.is_empty(), "{}", case.id);
+        if case.feature != "Set-Location" {
+            assert_eq!(actual.exit_code, Some(0), "{}", case.id);
+            assert!(actual.stderr.is_empty(), "{}", case.id);
+        }
     }
 }
 

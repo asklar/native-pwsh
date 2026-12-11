@@ -429,6 +429,252 @@ fn explain(fixture: &Fixture, mode: &str, source: &str) -> serde_json::Value {
 }
 
 #[test]
+fn filesystem_set_location_globs_preserve_cwd_errors_and_status() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+    let mut fixture = Fixture::new("filesystem-location-globs");
+    for directory in [
+        "nav\\One-Dir\\Child",
+        "nav\\many-a",
+        "nav\\many-b",
+        "nav\\mixed-dir",
+        "nav\\literal[1]",
+        "nav\\雪-dir",
+        "nav\\hidden-dir",
+        "nav\\tick`dir",
+    ] {
+        fs::create_dir_all(fixture.root.join(directory)).unwrap();
+    }
+    for name in [
+        "nav\\mixed-file.txt",
+        "nav\\many-file.txt",
+        "nav\\files-a.txt",
+        "nav\\files-b.txt",
+        "nav\\One-Dir\\cwd.txt",
+    ] {
+        fs::write(fixture.root.join(name), b"owned\r\n").unwrap();
+    }
+    fixture.initial = snapshot(&fixture.root);
+    let seed = || {
+        fixture.reset();
+        let hidden: Vec<_> = fixture
+            .root
+            .join("nav\\hidden-dir")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: hidden names an exclusively owned fixture directory.
+        assert_ne!(unsafe { SetFileAttributesW(hidden.as_ptr(), 0x12) }, 0);
+    };
+    for source in [
+        r"Set-Location 'nav\One-*'; $?; (Get-Location).Path; $PWD.Path",
+        r"$target = 'nav\One-*'; Set-Location $target; $?; $PWD.Path",
+        r"cd 'nav\one*'; $?; $PWD.Path",
+        r"sl 'nav\One-?ir'; $?; $PWD.Path",
+        r"chdir 'nav\[O]ne-*'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*\Ch*'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*\Child'; $?; $PWD.Path",
+        r"Set-Location 'nav\雪*'; $?; $PWD.Path",
+        r"Set-Location 'NAV\ONE-DIR'; $?; $PWD.Path",
+        r"Set-Location 'nav\mixed*'; $?; $PWD.Path",
+        r"Set-Location 'nav\many*'; $?; $PWD.Path",
+        r"Set-Location 'nav\files-*'; $?; $PWD.Path",
+        r"Set-Location 'nav\missing*'; $?; $PWD.Path",
+        r"Set-Location 'nav\missing\*'; $?; $PWD.Path",
+        r"Set-Location 'NAV\MISSING\*'; $?; $PWD.Path",
+        r"Set-Location 'nav\mixed-file.txt\*'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*\missing*'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*\missing'; $?; $PWD.Path",
+        r"Set-Location 'nav\missing'; $?; $PWD.Path",
+        r"Set-Location 'NAV\MISSING'; $?; $PWD.Path",
+        r"Set-Location 'nav\mixed-file.txt'; $?; $PWD.Path",
+        r"Set-Location -LiteralPath 'nav\missing'; $?; $PWD.Path",
+        r"Set-Location -LiteralPath 'nav\mixed-file.txt'; $?; $PWD.Path",
+        r"Set-Location 'nav\literal`[1`]'; $?; $PWD.Path",
+        r"Set-Location -LiteralPath 'nav\literal[1]'; $?; $PWD.Path",
+        r"Set-Location 'nav\tick``dir'; $?; $PWD.Path",
+        r"Set-Location 'nav\tick``*'; $?; $PWD.Path",
+        r"Set-Location 'nav\hidden*'; $?; $PWD.Path",
+        r"Set-Location 'nav\hidden-dir'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*\'; $?; $PWD.Path",
+        r"Set-Location 'nav\One-*'; Set-Location '..'; $?; $PWD.Path",
+        r"$env:TEMP; Set-Location 'nav\One-*'; $env:TEMP; $env:NATIVE_PWSH_CONFORMANCE_STATE; $PWD.Path",
+        r"Set-Location 'nav\One-*'; Get-Content 'cwd.txt'; $PWD.Path",
+        r"'before'; Set-Location 'nav\many*'; 'after'; $PWD.Path",
+        r"Set-Location 'nav\many*' 2>$null; $?; $PWD.Path",
+        r"Set-Location 'nav\missing*'",
+        r"cd 'nav\many*'",
+    ] {
+        seed();
+        let expected = fixture.reference(source).output().unwrap();
+        let expected_files = snapshot(&fixture.root);
+        seed();
+        let actual = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &expected);
+        assert_file_effects(source, &fixture.root, &expected_files);
+    }
+}
+
+#[test]
+fn filesystem_set_location_links_preserve_logical_location_without_walking_cycles() {
+    let fixture = Fixture::new("filesystem-location-link");
+    let seed = || -> std::io::Result<()> {
+        fixture.reset();
+        fs::create_dir(fixture.root.join("nav-target"))?;
+        fs::write(fixture.root.join("nav-target\\owned.txt"), b"owned")?;
+        std::os::windows::fs::symlink_dir(
+            fixture.root.join("nav-target"),
+            fixture.root.join("nav-link"),
+        )
+    };
+    if let Err(error) = seed() {
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("directory link fixture requires Developer Mode/privilege: {error}");
+            return;
+        }
+        panic!("owned directory link fixture: {error}");
+    }
+    for source in [
+        r"Set-Location -LiteralPath 'nav-link'; $?; $PWD.Path",
+        r"Set-Location 'nav-li*'; $?; $PWD.Path",
+        r"Set-Location 'nav-*'; $?; $PWD.Path",
+    ] {
+        seed().unwrap();
+        let expected = fixture.reference(source).output().unwrap();
+        seed().unwrap();
+        let actual = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &expected);
+        assert!(fs::symlink_metadata(fixture.root.join("nav-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(fixture.root.join("nav-target\\owned.txt")).unwrap(),
+            b"owned"
+        );
+    }
+    seed().unwrap();
+    let rejected = fixture
+        .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+        .args([
+            "--mode",
+            "native-only",
+            "-nop",
+            "-noni",
+            "-Command",
+            "'before'; Set-Location 'nav-link\\*'",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(65));
+    assert!(rejected.stdout.is_empty());
+}
+
+#[test]
+fn filesystem_set_location_glob_races_remain_native_without_replay() {
+    for change in ["ambiguous", "missing", "file"] {
+        let fixture = Fixture::new("filesystem-location-race");
+        fs::create_dir(fixture.root.join("race-one")).unwrap();
+        let mut context = fixture.context();
+        context.set_env("NO_COLOR", Some("1".into()));
+        context.set_env("TERM", Some("dumb".into()));
+        context.rendering.ansi = false;
+        let host_cwd = std::env::current_dir().unwrap();
+        let environment = context.environment.clone();
+        let source = "'before'; Set-Location 'race-*'; $?; $PWD.Path";
+        let native_plan = plan(source, &context).unwrap();
+        match change {
+            "ambiguous" => fs::create_dir(fixture.root.join("race-two")).unwrap(),
+            "missing" => fs::remove_dir(fixture.root.join("race-one")).unwrap(),
+            "file" => {
+                fs::remove_dir(fixture.root.join("race-one")).unwrap();
+                fs::write(fixture.root.join("race-one"), b"owned").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let expected_files = snapshot(&fixture.root);
+        let expected = fixture.reference(source).output().unwrap();
+        let mut actual = CapturedOutput::default();
+        let completion = execute(native_plan, &mut context, &mut actual).unwrap();
+        assert_eq!(
+            Some(completion.exit_code),
+            expected.status.code(),
+            "{change}"
+        );
+        assert_bytes("stdout", source, &actual.stdout, &expected.stdout);
+        assert_bytes("stderr", source, &actual.stderr, &expected.stderr);
+        assert_eq!(context.cwd, fixture.root, "{change}");
+        assert_eq!(context.environment, environment, "{change}");
+        assert_eq!(std::env::current_dir().unwrap(), host_cwd, "{change}");
+        assert_eq!(snapshot(&fixture.root), expected_files, "{change}");
+    }
+}
+
+#[test]
+fn filesystem_set_location_unsafe_forms_reject_before_effects() {
+    let fixture = Fixture::new("filesystem-location-rejection");
+    for body in [
+        r"Set-Location 'listing*'",
+        r"Set-Location 'listing'; Set-Location '..\listing*'",
+        r"'ready' | ForEach-Object { Set-Location 'listing*' }",
+        r"Set-Location 'env:*'",
+        r"Set-Location '\\server\share\*'",
+        r"Set-Location 'C:relative*'",
+        r"Set-Location 'listing\['",
+        r"Set-Location -LiteralPath 'listing\*'",
+        r"Set-Location 'listing','work'",
+        r"Set-Location -",
+        r"Set-Location 'listing*' -ErrorAction Stop",
+        r"$PWD = 'spoof'; Set-Location 'listing*'",
+        r"Set-Location 'listing*' 2>&1",
+    ] {
+        let source = format!("'once' >> 'trace.txt'; {body}");
+        fixture.reset();
+        let rejected = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args([
+                "--mode",
+                "native-only",
+                "-nop",
+                "-noni",
+                "-Command",
+                &source,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{body}");
+        assert!(rejected.stdout.is_empty(), "{body}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial, "{body}");
+    }
+    for source in [
+        r"Set-Location 'listing'; Set-Location '..\listing*'",
+        r"'ready' | ForEach-Object { Set-Location 'listing*' }",
+        r"$PWD = 'spoof'; Set-Location 'listing*'",
+    ] {
+        fixture.reset();
+        let rejected = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial, "{source}");
+    }
+}
+
+#[test]
 fn scalar_locals_arrays_and_control_flow_match_real_pwsh() {
     let fixture = Fixture::new("language");
     for source in [
