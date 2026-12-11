@@ -39,6 +39,11 @@ Generate an evidence-linked Markdown summary from a completed report with
 refuses failed, partial or missing-pair evidence and does not invent an engine
 revision if one was not recorded. Keep the summary, full raw report and
 build/host identity together when updating this section.
+Use `node tools\export-benchmark.cjs report.json identity.json new-output.json`
+to prepare portable per-case evidence with raw measurements and input hashes,
+but without local executable paths, PSHOME or device/account identifiers.
+It refuses changed/missing input identities and never overwrites an existing
+report. Only the fixed synthetic catalog belongs in published evidence.
 
 ## Project contract and implementation plan
 
