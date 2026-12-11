@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 574, "native": 505, "fallback": 69 },
+  "counts": { "total": 582, "native": 514, "fallback": 68 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -117,7 +117,7 @@
       "wildcards": "Shared bounded UTF-16 wildcard matching for *, ?, character sets/ranges and backtick escapes. Scalar input yields a Boolean; collection input yields matching strings. Malformed patterns delegate; pattern length is bounded to 4096 UTF-16 units and class range expansion to 65536.",
       "regex": "Shared -match/-notmatch, i/c aliases, scalar Boolean versus collection filtering with original elements. Statically proven primitive input only: null/bool/int and printable ASCII strings; patterns are bounded printable ASCII (1024 bytes), basic classes/alternation/anchors/greedy atom quantifiers, optional groups and distinct ASCII named captures. Backreferences, lookarounds, inline options, repeated groups, lazy/possessive quantifiers, class subtraction, Unicode/control inputs, and unproven patterns delegate. At most 32 groups; scalar capture payload is bounded to 16 KiB. Ignore-case requires the existing pinned Windows en-US ICU profile. Rust regex is not substituted for general .NET Regex.",
       "captures": "Successful scalar matches (also successful underlying -notmatch) replace $Matches; scalar failures and collection matches preserve it. Native access requires proven scalar initialization and supports static integer/named-string dictionary indexing plus Count/Length, not general hashtable display/member adaptation/assignment. Named capture keys are ASCII-case-insensitive strings; unnamed keys are integers, so string '0' does not mean integer 0. Captures are never folded into domain proofs. Child blocks isolate state; callbacks share caller state but cannot establish a new post-callback initialization proof. Multiple value arguments containing regex expressions delegate until argument evaluation order has a state-aware proof.",
-      "types": "Shared -is/-isnot with static type literals or recognized type-name strings, for proven native string/bool/null/array/hashtable and wide int64 values. Records remain hashtables, not CLR PSCustomObjects. Object/string/bool/array/object[]/hashtable/int/int32/long/int64 and qualified aliases are bounded model predicates, not arbitrary CLR reflection. Int32-range integer provenance for int/long queries delegates rather than pretending i64 storage identifies PowerShell Int32; NoOutput, unknown CLR types and unproven rich-object identities delegate.",
+      "types": "Shared -is/-isnot uses explicit Int32/Int64/UInt64/Double provenance, not range guesses. Literals and Measure Count retain Int32, JSON integers and file Length retain Int64, and MatchInfo LineNumber retains UInt64. Records remain hashtables, not CLR PSCustomObjects. NoOutput, unknown CLR types and unproven rich-object identities still delegate; this is not arbitrary CLR reflection.",
       "selectedObjects": "The exact GCI / Select-Object -Property FullName repros retain Selected objects and use qualified string-field PS conversion, not an injected ExpandProperty projection. Arbitrary nested/rich Selected or FileSystem conversion is not blanket support.",
       "culture": "Unicode/culture-dependent pattern/value domains outside the helper's proof profile delegate rather than substituting an unqualified ordinal comparison."
     },
@@ -209,7 +209,7 @@
     ]
   },
   "features": [
-    { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
+    { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision", "stats-count-integer-type", "stats-zero-type-provenance", "stats-runtime-count-provenance", "stats-count-adapter-types", "stats-match-line-type", "stats-integer-promotion", "stats-integer-negative-boundary", "stats-capture-integer-key-type"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {
       "feature": "language:v1",
       "nativeCases": ["language-function-parameters", "language-function-default-scope", "language-function-dynamic-scope", "language-function-return-stream", "language-function-return-cardinality", "language-function-composition", "language-function-nested-argument", "language-function-filesystem", "language-for-continue", "language-while-composition", "language-do-while", "language-do-until", "language-loop-zero-and-once", "language-nested-loop-boundaries", "language-foreach-local-control", "language-function-loop-return", "language-loop-output-capture", "language-loop-effects-order", "language-integer-branch-proof", "language-function-unused", "language-function-status-binding", "language-function-callback", "language-function-exit-boundary", "language-foreach-runtime-content", "language-foreach-runtime-files", "language-runtime-array-index", "language-empty-loop-capture"],
@@ -267,8 +267,8 @@
     { "feature": "language:status", "nativeCases": ["success-status"], "fallbackCases": [] },
     {
       "feature": "language:types",
-      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach", "fallback-type-unknown-clr"],
-      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unimplemented-clr"]
+      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach", "fallback-type-int-provenance", "fallback-type-unknown-clr"],
+      "fallbackCases": ["fallback-type-unimplemented-clr"]
     },
     { "feature": "language:variables", "nativeCases": ["variables-case-insensitive"], "fallbackCases": [] },
     {
@@ -372,9 +372,9 @@
     },
     {
       "feature": "closed-model type provenance",
-      "reason": "Static type-name recognition is not CLR emulation. Primitive/container/wide-int, Double/BigInteger and JSON date cases are qualified; Int32-range integer provenance for int/long queries and other CLR types delegate. The historical fallback-type-unknown-clr source remains unchanged but now requires native execution because DateTime has a closed-model representation. A separate Version case still proves unsupported CLR types delegate before effects. Records are not labeled PSCustomObjects; unproven rich-object identities remain excluded.",
+      "reason": "Explicit Int32/Int64/UInt64 variants preserve equal-valued literal/count, JSON/file-length and MatchInfo line-number provenance through arithmetic, projections and serialization. DateTime now has a closed representation. Historical int-provenance and DateTime sources require native execution; a separate Version predicate proves other CLR identities still delegate before effects.",
       "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
-      "fallbackCases": ["fallback-type-int-provenance", "fallback-type-unimplemented-clr"]
+      "fallbackCases": ["fallback-type-unimplemented-clr"]
     },
     {
       "feature": "membership domains and coercions",

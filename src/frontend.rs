@@ -557,7 +557,11 @@ fn valid_identifier(name: &str) -> bool {
 
 fn numeric_literal(text: &str) -> Option<Value> {
     if let Ok(value) = text.parse::<i64>() {
-        return Some(Value::Int(value));
+        return Some(
+            i32::try_from(value)
+                .map(Value::Int32)
+                .unwrap_or(Value::Int(value)),
+        );
     }
     if !text.contains(['.', 'e', 'E'])
         || !text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
@@ -904,7 +908,7 @@ impl Parser {
                     op,
                     value: Script {
                         statements: vec![Statement::Pipeline(Pipeline {
-                            stages: vec![Stage::Expression(Expr::Literal(Value::Int(1)))],
+                            stages: vec![Stage::Expression(Expr::Literal(Value::Int32(1)))],
                             redirections: Vec::new(),
                         })],
                     },
@@ -1352,7 +1356,12 @@ impl Parser {
         let mut left = if self.eat(&TokenKind::Not) {
             Expr::Unary(UnaryOp::Not, Box::new(self.expression(6)?))
         } else if self.eat(&TokenKind::Minus) {
-            Expr::Unary(UnaryOp::Negate, Box::new(self.expression(6)?))
+            let value = self.expression(6)?;
+            if matches!(value, Expr::Literal(Value::Int(2_147_483_648))) {
+                Expr::Literal(Value::Int32(i32::MIN))
+            } else {
+                Expr::Unary(UnaryOp::Negate, Box::new(value))
+            }
         } else if self.eat(&TokenKind::Plus) {
             return Err(self.error("unary plus is not implemented"));
         } else if self.eat(&TokenKind::Comma) {
@@ -1589,7 +1598,13 @@ fn pure_status_tail(
     fn scalar(value: &Value) -> bool {
         matches!(
             value,
-            Value::NoOutput | Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_)
+            Value::NoOutput
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Int32(_)
+                | Value::Int(_)
+                | Value::UInt64(_)
+                | Value::String(_)
         )
     }
     fn expr(
@@ -1754,7 +1769,7 @@ impl Validator<'_> {
 
     fn integer_expr(&self, expr: &Expr) -> bool {
         if let Some(value) = constant_expr(expr, &self.constants) {
-            return matches!(value, Value::Int(_));
+            return value.as_integer().is_some();
         }
         match ungroup(expr) {
             Expr::Variable(Variable::Local(name)) => self.integer_locals.contains(name),
@@ -2416,7 +2431,7 @@ impl Validator<'_> {
                         self.integer_locals.remove(variable);
                         self.array_locals.remove(variable);
                         if !values.is_empty()
-                            && values.iter().all(|value| matches!(value, Value::Int(_)))
+                            && values.iter().all(|value| value.as_integer().is_some())
                         {
                             self.integer_locals.insert(variable.clone());
                         }
@@ -2467,7 +2482,7 @@ impl Validator<'_> {
                             for value in values {
                                 self.integer_locals.remove(variable);
                                 self.array_locals.remove(variable);
-                                if matches!(value, Value::Int(_)) {
+                                if value.as_integer().is_some() {
                                     self.integer_locals.insert(variable.clone());
                                 }
                                 if matches!(value, Value::Array(_)) {
@@ -2509,7 +2524,9 @@ impl Validator<'_> {
                     }
                     if let Some(value) = value {
                         if !scalar_shape(self.expr(value)?)
-                            || !(matches!(constant_expr(value, &self.constants), Some(Value::Int(value)) if i32::try_from(value).is_ok())
+                            || !(constant_expr(value, &self.constants)
+                                .and_then(|value| value.as_integer())
+                                .is_some_and(|value| i32::try_from(value).is_ok())
                                 || (self.externals > 0
                                     && matches!(value, Expr::Variable(Variable::Local(name)) if name == "lastexitcode")))
                         {
@@ -2816,7 +2833,8 @@ impl Validator<'_> {
                 }
                 if matches!(ungroup(value), Expr::Variable(Variable::Local(name)) if name == "matches")
                 {
-                    if !matches!(constant_expr(index, &self.constants), Some(Value::Int(_)))
+                    if !constant_expr(index, &self.constants)
+                        .is_some_and(|value| value.as_integer().is_some())
                         && !matches!(constant_expr(index, &self.constants), Some(Value::String(key)) if key.is_ascii())
                     {
                         return Err(Unsupported::new(
@@ -2841,10 +2859,11 @@ impl Validator<'_> {
                         Unsupported::new("indexing requires a statically proven index")
                     })?;
                     match (&base, &key) {
-                        (Value::String(text), Value::Int(_))
-                            if text.encode_utf16().count() == text.chars().count() => {}
-                        (Value::Array(_), Value::Int(_)) | (Value::Record(_), Value::String(_)) => {
-                        }
+                        (Value::String(text), key)
+                            if key.as_integer().is_some()
+                                && text.encode_utf16().count() == text.chars().count() => {}
+                        (Value::Array(_), key) if key.as_integer().is_some() => {}
+                        (Value::Record(_), Value::String(_)) => {}
                         (Value::Object(object), Value::String(_))
                             if object.kind == ObjectKind::OrderedHashtable => {}
                         _ => {
@@ -3545,7 +3564,8 @@ impl Validator<'_> {
         }
         for key in ["first", "totalcount"] {
             if let Some(value) = validation_args.named.get(key) {
-                if !matches!(value, Expr::Literal(Value::Int(0..))) {
+                if !matches!(value, Expr::Literal(value) if value.as_integer().is_some_and(|value| value >= 0))
+                {
                     return Err(Unsupported::new(
                         "count parameters must be static nonnegative integers",
                     ));
@@ -4277,7 +4297,12 @@ fn adapted_property_is_proven(value: &Value, name: &str) -> bool {
         Value::Object(_) => record_property(value_shape(value), name),
         Value::String(_) => !name.eq_ignore_ascii_case("chars"),
         Value::Array(_) => matches!(name.to_ascii_lowercase().as_str(), "count" | "length"),
-        Value::NoOutput | Value::Null | Value::Int(_) | Value::Bool(_) => true,
+        Value::NoOutput
+        | Value::Null
+        | Value::Int32(_)
+        | Value::Int(_)
+        | Value::UInt64(_)
+        | Value::Bool(_) => true,
         _ => false,
     }
 }
@@ -4597,7 +4622,7 @@ fn runtime_calculation(
         if let Some(value) = constant_expr(expr, constants) {
             return match value {
                 Value::String(_) => Some(Shape::Text),
-                Value::Int(_) => Some(Shape::Integer),
+                Value::Int32(_) | Value::Int(_) | Value::UInt64(_) => Some(Shape::Integer),
                 Value::Float(_) => Some(Shape::Float),
                 Value::Bool(_) => Some(Shape::Boolean),
                 Value::Null | Value::NoOutput => Some(Shape::Scalar),
@@ -4688,7 +4713,12 @@ fn printable_match_input(value: &Value) -> bool {
         Value::String(text) => text
             .bytes()
             .all(|ch| matches!(ch, 0x09..=0x0d | 0x20..=0x7e)),
-        Value::Int(_) | Value::Bool(_) | Value::Null | Value::NoOutput => true,
+        Value::Int32(_)
+        | Value::Int(_)
+        | Value::UInt64(_)
+        | Value::Bool(_)
+        | Value::Null
+        | Value::NoOutput => true,
         _ => false,
     }
 }
@@ -5334,8 +5364,7 @@ fn constant_pipeline_stage(
         let first = argument(args.named.get("first").copied())?;
         let limit = match first {
             None => usize::MAX,
-            Some(Value::Int(value)) => usize::try_from(value).ok()?,
-            _ => return None,
+            Some(value) => usize::try_from(value.as_integer()?).ok()?,
         };
         let property = args
             .named
@@ -5533,6 +5562,12 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             .collect::<Option<BTreeMap<_, _>>>()
             .map(Value::Record),
         Expr::Unary(UnaryOp::Negate, value) => match constant_expr(value, constants)? {
+            Value::Int32(value) => Some(
+                value
+                    .checked_neg()
+                    .map(Value::Int32)
+                    .unwrap_or_else(|| Value::Float(-f64::from(value))),
+            ),
             Value::Int(value) => value.checked_neg().map(Value::Int),
             Value::Float(value) if value.is_finite() => Some(Value::Float(-value)),
             _ => None,
@@ -5593,12 +5628,12 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             }
             match (value, name.to_ascii_lowercase().as_str()) {
                 (Value::Array(items), "count" | "length") => {
-                    Some(Value::Int(items.len().try_into().ok()?))
+                    Some(Value::Int32(items.len().try_into().ok()?))
                 }
-                (Value::Record(items), "count") => Some(Value::Int(items.len().try_into().ok()?)),
-                (Value::Record(_), "length") => Some(Value::Int(1)),
+                (Value::Record(items), "count") => Some(Value::Int32(items.len().try_into().ok()?)),
+                (Value::Record(_), "length") => Some(Value::Int32(1)),
                 (Value::String(text), "length") => {
-                    Some(Value::Int(text.encode_utf16().count().try_into().ok()?))
+                    Some(Value::Int32(text.encode_utf16().count().try_into().ok()?))
                 }
                 (Value::Record(_), _) | (Value::Null | Value::NoOutput, _) => Some(Value::Null),
                 _ => None,
@@ -5620,9 +5655,7 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
                         .unwrap_or(Value::Null),
                 );
             }
-            let Value::Int(mut index) = index else {
-                return None;
-            };
+            let mut index = index.as_integer()?;
             let values = match value {
                 Value::Array(values) => values,
                 Value::String(text) if text.encode_utf16().count() == text.chars().count() => text
@@ -5670,16 +5703,10 @@ fn constant_arithmetic(left: Value, op: BinaryOp, right: Value) -> Option<Value>
     let left_cost = proof_value_cost(&left, MAX_PROOF_VALUE, 0)?;
     proof_value_cost(&right, MAX_PROOF_VALUE.checked_sub(left_cost)?, 0)?;
     match (left, right) {
-        (left @ Value::Float(_), right @ (Value::Int(_) | Value::Float(_)))
-        | (left @ Value::Int(_), right @ Value::Float(_)) => {
-            crate::eval::arithmetic(left, op, right).ok()
-        }
-        (Value::Int(left), Value::Int(right)) => if op == BinaryOp::Add {
-            left.checked_add(right)
-        } else {
-            left.checked_sub(right)
-        }
-        .map(Value::Int),
+        (
+            left @ (Value::Int32(_) | Value::Int(_) | Value::Float(_)),
+            right @ (Value::Int32(_) | Value::Int(_) | Value::Float(_)),
+        ) => crate::eval::arithmetic(left, op, right).ok(),
         (Value::String(mut left), right) if op == BinaryOp::Add => {
             let right = right.text().ok()?;
             if right.len() > (16 * 1024 * 1024usize).saturating_sub(left.len()) {
@@ -5721,7 +5748,7 @@ fn comparison_kind(
     if let Some(value) = constant_expr(expr, constants) {
         return match value {
             Value::Null | Value::NoOutput => Some(Comparable::Null),
-            Value::Int(_) => Some(Comparable::Int),
+            Value::Int32(_) | Value::Int(_) | Value::UInt64(_) => Some(Comparable::Int),
             Value::Bool(_) => Some(Comparable::Bool),
             Value::String(value) if value.is_ascii() => Some(Comparable::Ascii),
             _ => None,
@@ -5973,14 +6000,13 @@ fn static_scalar(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Literal(Value::String(value)) => Some(value.clone()),
         Expr::Literal(Value::Int(value)) => Some(value.to_string()),
+        Expr::Literal(Value::Int32(value)) => Some(value.to_string()),
+        Expr::Literal(Value::UInt64(value)) => Some(value.to_string()),
         Expr::Literal(Value::Bool(value)) => Some(if *value { "True" } else { "False" }.into()),
-        Expr::Unary(UnaryOp::Negate, value) => {
-            if let Expr::Literal(Value::Int(value)) = value.as_ref() {
-                value.checked_neg().map(|n| n.to_string())
-            } else {
-                None
-            }
-        }
+        Expr::Unary(UnaryOp::Negate, value) => match value.as_ref() {
+            Expr::Literal(value) => value.as_integer()?.checked_neg().map(|n| n.to_string()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -6279,7 +6305,7 @@ mod tests {
             "'text' -like '[z-a]'",
             "Where-Object -Property Tags -Contains 'x'",
             "'text' -match 't(?=ext)'",
-            "1 -is [int]",
+            "1 -is [decimal]",
         ] {
             let source = format!("'prefix'; {tail}");
             assert!(

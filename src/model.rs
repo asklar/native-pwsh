@@ -16,7 +16,9 @@ pub enum Value {
     NoOutput,
     Null,
     Bool(bool),
+    Int32(i32),
     Int(i64),
+    UInt64(u64),
     Float(f64),
     BigInt(String),
     DateTime(NativeDateTime),
@@ -145,7 +147,9 @@ impl Value {
         match self {
             Self::NoOutput | Self::Null => Ok(String::new()),
             Self::Bool(value) => Ok(if *value { "True" } else { "False" }.into()),
+            Self::Int32(value) => Ok(value.to_string()),
             Self::Int(value) => Ok(value.to_string()),
+            Self::UInt64(value) => Ok(value.to_string()),
             Self::Float(value) => Ok(crate::intrinsics::json::float_text(*value, false)),
             Self::BigInt(value) => Ok(value.clone()),
             Self::DateTime(value) => {
@@ -170,6 +174,15 @@ impl Value {
             Self::Record(_) | Self::Object(_) | Self::Block(_) => Err(EngineError::new(
                 "This value requires an unsupported conversion",
             )),
+        }
+    }
+
+    pub fn as_integer(&self) -> Option<i64> {
+        match self {
+            Self::Int32(value) => Some(i64::from(*value)),
+            Self::Int(value) => Some(*value),
+            Self::UInt64(value) => i64::try_from(*value).ok(),
+            _ => None,
         }
     }
 

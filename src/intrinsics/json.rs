@@ -422,7 +422,13 @@ fn error(message: &str) -> EngineError {
 fn depth(args: &BoundArgs, default: usize, maximum: i64) -> Result<usize, EngineError> {
     match args.get("depth") {
         None => Ok(default),
-        Some(Value::Int(value)) if (0..=maximum).contains(value) => Ok(*value as usize),
+        Some(value)
+            if value
+                .as_integer()
+                .is_some_and(|value| (0..=maximum).contains(&value)) =>
+        {
+            Ok(value.as_integer().unwrap() as usize)
+        }
         _ => Err(error("JSON depth must be a supported constant integer")),
     }
 }
@@ -522,9 +528,12 @@ fn convert_inner(
             .map(|value| {
                 let text = match value {
                     Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
-                    Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
-                        std::borrow::Cow::Owned(value.text()?)
-                    }
+                    Value::Bool(_)
+                    | Value::Int32(_)
+                    | Value::Int(_)
+                    | Value::UInt64(_)
+                    | Value::Float(_)
+                    | Value::BigInt(_) => std::borrow::Cow::Owned(value.text()?),
                     _ => return Err(error("ConvertFrom-Json requires scalar string input")),
                 };
                 bytes = bytes
@@ -654,6 +663,8 @@ fn check(value: &Value, level: usize, nodes: &mut usize) -> Result<usize, Engine
         Value::Null
         | Value::Bool(_)
         | Value::Int(_)
+        | Value::Int32(_)
+        | Value::UInt64(_)
         | Value::Float(_)
         | Value::BigInt(_)
         | Value::DateTime(_) => {}
@@ -1101,6 +1112,8 @@ fn write_json(
                 Value::Null => "null".into(),
                 Value::Bool(value) => value.to_string(),
                 Value::Int(value) => value.to_string(),
+                Value::Int32(value) => value.to_string(),
+                Value::UInt64(value) => value.to_string(),
                 Value::Float(value) if !value.is_finite() => quoted(
                     if value.is_nan() {
                         "NaN"

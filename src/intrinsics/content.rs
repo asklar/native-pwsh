@@ -488,8 +488,9 @@ fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, Eng
     let raw = flag(args, "raw");
     let count = match arg(args, "totalcount") {
         None => usize::MAX,
-        Some(Value::Int(value)) if *value >= 0 => {
-            usize::try_from(*value).map_err(|_| EngineError::new("TotalCount is too large"))?
+        Some(value) if value.as_integer().is_some_and(|value| value >= 0) => {
+            let value = value.as_integer().unwrap();
+            usize::try_from(value).map_err(|_| EngineError::new("TotalCount is too large"))?
         }
         _ => return Err(EngineError::new("TotalCount must be a nonnegative integer")),
     };
@@ -794,7 +795,7 @@ fn content_text(
             }
             value
                 if matches!(value, Value::String(_))
-                    || (scalar_objects && matches!(value, Value::Bool(_) | Value::Int(_))) =>
+                    || (scalar_objects && matches!(value, Value::Bool(_) | Value::Int32(_) | Value::Int(_) | Value::UInt64(_))) =>
             {
                 bounded_extend(bytes, value.text()?.as_bytes(), limit)?;
                 if !no_newline {
@@ -1015,7 +1016,7 @@ impl Matcher {
             let size = line.len() + path.len() + 24 + pattern.len();
             let fields = BTreeMap::from([
                 ("Line".into(), Value::String(line.into())),
-                ("LineNumber".into(), Value::Int((index + 1) as i64)),
+                ("LineNumber".into(), Value::UInt64((index + 1) as u64)),
                 ("Path".into(), Value::String(path.into())),
             ]);
             push_value(
@@ -1365,7 +1366,7 @@ mod tests {
         ));
         assert_eq!(
             result.values[0].property("LineNumber"),
-            Some(&Value::Int(1))
+            Some(&Value::UInt64(1))
         );
         assert_eq!(
             result.values[0].property("Path"),

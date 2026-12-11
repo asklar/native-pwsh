@@ -831,7 +831,14 @@ impl OutputSession {
                     first
                         .and_then(|object| get_field(object, name))
                         .is_some_and(|value| {
-                            matches!(value, Value::Int(_) | Value::Float(_) | Value::BigInt(_))
+                            matches!(
+                                value,
+                                Value::Int32(_)
+                                    | Value::Int(_)
+                                    | Value::UInt64(_)
+                                    | Value::Float(_)
+                                    | Value::BigInt(_)
+                            )
                         })
                 })
                 .collect::<Vec<_>>();

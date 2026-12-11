@@ -446,7 +446,10 @@ fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
         return Err(EngineError::new("Parent and Leaf are mutually exclusive"));
     }
     if let Some(depth) = args.get("depth") {
-        if !matches!(depth, Value::Int(0..=4_294_967_295)) {
+        if !depth
+            .as_integer()
+            .is_some_and(|value| (0..=4_294_967_295).contains(&value))
+        {
             return Err(EngineError::new("Depth must be a constant UInt32"));
         }
     }
@@ -1833,9 +1836,11 @@ fn recursive(args: &BoundArgs) -> bool {
 
 fn descend(args: &BoundArgs, depth: usize) -> bool {
     recursive(args)
-        && args.get("depth").is_none_or(
-            |limit| matches!(limit, Value::Int(limit) if (depth as u64) < *limit as u64),
-        )
+        && args.get("depth").is_none_or(|limit| {
+            limit
+                .as_integer()
+                .is_some_and(|limit| (depth as u64) < limit as u64)
+        })
 }
 
 struct ListingBudget {
@@ -1905,7 +1910,7 @@ fn reserve_listing_argument(
     }
     budget.reserve(std::mem::size_of::<Value>().saturating_mul(4))?;
     match expr {
-        Expr::Literal(Value::Int(_) | Value::Bool(_)) => {
+        Expr::Literal(Value::Int32(_) | Value::Int(_) | Value::UInt64(_) | Value::Bool(_)) => {
             budget.reserve(std::mem::size_of::<Value>())
         }
         Expr::Literal(Value::String(value)) => budget.reserve(value.len()),

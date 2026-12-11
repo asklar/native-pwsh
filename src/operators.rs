@@ -135,7 +135,12 @@ pub(crate) fn compile(pattern: &str, operator: BinaryOp) -> Result<Regex, Engine
 
 fn input_text(value: &Value) -> Result<String, EngineError> {
     let text = match value {
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_) => value.text()?,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int32(_)
+        | Value::Int(_)
+        | Value::UInt64(_)
+        | Value::String(_) => value.text()?,
         _ => return Err(excluded()),
     };
     if text.len() > 16 * 1024 || !text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
@@ -200,7 +205,8 @@ pub(crate) fn regex(
 
 pub(crate) fn capture_index(value: &NativeObject, key: &Value) -> Result<Value, EngineError> {
     let key = match key {
-        Value::Int(key) => key.to_string(),
+        Value::Int32(key) => key.to_string(),
+        Value::Int(_) | Value::UInt64(_) => return Ok(Value::Null),
         Value::String(key) if !key.is_ascii() => return Err(excluded()),
         Value::String(key) if !key.bytes().all(|byte| byte.is_ascii_digit()) => key.clone(),
         Value::String(_) => return Ok(Value::Null),
@@ -241,6 +247,7 @@ pub(crate) fn type_test(
         "bigint" | "system.numerics.biginteger" => 10,
         "datetime" | "system.datetime" => 11,
         "datetimeoffset" | "system.datetimeoffset" => 12,
+        "ulong" | "uint64" | "system.uint64" => 13,
         _ => return Err(EngineError::new("type is outside the closed native model")),
     };
     if matches!(left, Value::NoOutput)
@@ -249,8 +256,6 @@ pub(crate) fn type_test(
                 left,
                 Value::Float(_) | Value::BigInt(_) | Value::DateTime(_)
             ))
-        || (matches!(kind, 5 | 6)
-            && matches!(left, Value::Int(value) if i32::try_from(*value).is_ok()))
         || (kind == 7
             && matches!(left, Value::Object(_) | Value::ErrorRecord(_))
             && !matches!(
@@ -281,7 +286,7 @@ pub(crate) fn type_test(
                     })
             ),
             5 => matches!(left, Value::Int(_)),
-            6 => false,
+            6 => matches!(left, Value::Int32(_)),
             7 => {
                 matches!(
                     left,
@@ -316,6 +321,7 @@ pub(crate) fn type_test(
                     ..
                 })
             ),
+            13 => matches!(left, Value::UInt64(_)),
             _ => unreachable!(),
         };
     Ok(Value::Bool(matched != (operator == BinaryOp::IsNot)))
@@ -361,7 +367,7 @@ mod tests {
             panic!("expected captures")
         };
         assert_eq!(
-            capture_index(&captures, &Value::Int(1)).unwrap(),
+            capture_index(&captures, &Value::Int32(1)).unwrap(),
             pattern("b")
         );
         assert_eq!(
@@ -373,7 +379,7 @@ mod tests {
             Value::Null
         );
         assert_eq!(
-            capture_index(&captures, &Value::Int(2)).unwrap(),
+            capture_index(&captures, &Value::Int32(2)).unwrap(),
             Value::Null
         );
     }
@@ -412,8 +418,22 @@ mod tests {
 
     #[test]
     fn closed_types_do_not_invent_clr_identity_or_integer_provenance() {
-        assert!(type_test(&Value::Int(1), BinaryOp::Is, &pattern("int")).is_err());
-        assert!(type_test(&Value::Int(1), BinaryOp::Is, &pattern("long")).is_err());
+        assert_eq!(
+            type_test(&Value::Int(1), BinaryOp::Is, &pattern("int")).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            type_test(&Value::Int(1), BinaryOp::Is, &pattern("long")).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            type_test(&Value::Int32(1), BinaryOp::Is, &pattern("int")).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            type_test(&Value::Int32(1), BinaryOp::Is, &pattern("long")).unwrap(),
+            Value::Bool(false)
+        );
         assert_eq!(
             type_test(&Value::Int(2147483648), BinaryOp::Is, &pattern("long")).unwrap(),
             Value::Bool(true)

@@ -797,9 +797,7 @@ impl Evaluator<'_> {
                     "pwd" => crate::intrinsics::filesystem::current_location(self.context)?,
                     "lastexitcode" => {
                         self.locals.get("lastexitcode").cloned().unwrap_or_else(|| {
-                            self.last_exit
-                                .map(|code| Value::Int(code.into()))
-                                .unwrap_or(Value::Null)
+                            self.last_exit.map(Value::Int32).unwrap_or(Value::Null)
                         })
                     }
                     "psitem" => self.locals.get("_").cloned().unwrap_or(Value::Null),
@@ -850,11 +848,8 @@ impl Evaluator<'_> {
                     if self.block_depth == 0 {
                         self.last_exit = code;
                     } else {
-                        self.locals.insert(
-                            name,
-                            code.map(|code| Value::Int(code.into()))
-                                .unwrap_or(Value::Null),
-                        );
+                        self.locals
+                            .insert(name, code.map(Value::Int32).unwrap_or(Value::Null));
                     }
                 } else {
                     self.locals
@@ -982,6 +977,15 @@ impl Evaluator<'_> {
                 let value = self.expression(expression)?;
                 match operator {
                     UnaryOp::Not => Ok(Value::Bool(!truth(&value))),
+                    UnaryOp::Negate if matches!(value, Value::Int32(_)) => {
+                        let Value::Int32(number) = value else {
+                            unreachable!()
+                        };
+                        Ok(number
+                            .checked_neg()
+                            .map(Value::Int32)
+                            .unwrap_or_else(|| Value::Float(-f64::from(number))))
+                    }
                     UnaryOp::Negate if matches!(value, Value::Float(number) if number.is_finite()) =>
                     {
                         let Value::Float(number) = value else {
@@ -1762,7 +1766,7 @@ impl Evaluator<'_> {
                 if properties.len() > 1 {
                     return Err(EngineError::new("only one measure property is supported"));
                 }
-                let mut count = 0i64;
+                let mut count = 0i32;
                 let mut sum = 0.0;
                 let mut minimum = None;
                 let mut maximum = None;
@@ -1837,7 +1841,7 @@ impl Evaluator<'_> {
                     return Ok((result, flow));
                 }
                 let mut fields = BTreeMap::new();
-                fields.insert("Count".into(), Value::Int(count));
+                fields.insert("Count".into(), Value::Int32(count));
                 if let Some(property) = properties.first() {
                     self.reserve(0, property.len())?;
                 }
@@ -2142,7 +2146,9 @@ pub(crate) fn projection_property_name(value: &Value, name: &str) -> String {
 
 fn membership_scalar(value: &Value) -> Result<(), EngineError> {
     match value {
-        Value::NoOutput | Value::Null | Value::Bool(_) | Value::Int(_) => Ok(()),
+        Value::NoOutput | Value::Null | Value::Bool(_) | Value::Int32(_) | Value::Int(_) => Ok(()),
+        Value::UInt64(value) if i64::try_from(*value).is_ok() => Ok(()),
+        Value::Float(value) if value.is_finite() => Ok(()),
         Value::String(value) if value.bytes().all(|byte| (32..=126).contains(&byte)) => Ok(()),
         _ => Err(EngineError::new("membership requires proven primitive scalars and printable ASCII string comparison; object identity/culture-sensitive domains are unsupported")),
     }
@@ -2176,6 +2182,8 @@ fn measure_number(value: &Value) -> Result<f64, EngineError> {
     let number = match value {
         Value::Null | Value::NoOutput => 0.0,
         Value::Int(value) => *value as f64,
+        Value::Int32(value) => f64::from(*value),
+        Value::UInt64(value) => *value as f64,
         Value::Float(value) => *value,
         Value::Bool(value) => f64::from(u8::from(*value)),
         Value::String(value) => {
@@ -2233,6 +2241,11 @@ fn primitive_text(value: &Value) -> Result<Cow<'_, str>, EngineError> {
     match value {
         Value::String(value) => Ok(Cow::Borrowed(value)),
         Value::Int(value) => Ok(Cow::Owned(value.to_string())),
+        Value::Int32(value) => Ok(Cow::Owned(value.to_string())),
+        Value::UInt64(value) => Ok(Cow::Owned(value.to_string())),
+        Value::Float(value) if value.is_finite() => Ok(Cow::Owned(
+            crate::intrinsics::json::float_text(*value, false),
+        )),
         Value::Bool(value) => Ok(Cow::Borrowed(if *value { "True" } else { "False" })),
         _ => Err(EngineError::new("unsupported primitive string coercion")),
     }
@@ -2247,12 +2260,18 @@ fn membership_equal(left: &Value, right: &Value, sensitive: bool) -> Result<bool
     }
     match left {
         Value::Bool(left) => Ok(*left == truth(right)),
-        Value::Int(left) => match right {
-            Value::Int(right) => Ok(left == right),
-            Value::Bool(right) => Ok(*left == i64::from(*right)),
-            Value::String(right) => Ok(integral_text(right)?.is_some_and(|right| *left == right)),
+        left if left.as_integer().is_some() => match right {
+            right if right.as_integer().is_some() => Ok(left.as_integer() == right.as_integer()),
+            Value::Bool(right) => Ok(left.as_integer() == Some(i64::from(*right))),
+            Value::String(right) => Ok(integral_text(right)? == left.as_integer()),
+            Value::Float(right)
+                if right.is_finite() && left.as_integer().unwrap().unsigned_abs() <= 1u64 << 53 =>
+            {
+                Ok(left.as_integer().unwrap() as f64 == *right)
+            }
             _ => Err(EngineError::new("unsupported numeric membership coercion")),
         },
+        Value::Float(left) if left.is_finite() => Ok(*left == measure_number(right)?),
         Value::String(left) => {
             let right = primitive_text(right)?;
             Ok(if sensitive {
@@ -2733,7 +2752,9 @@ pub(crate) fn truth(value: &Value) -> bool {
     match value {
         Value::Null | Value::NoOutput => false,
         Value::Bool(value) => *value,
+        Value::Int32(value) => *value != 0,
         Value::Int(value) => *value != 0,
+        Value::UInt64(value) => *value != 0,
         Value::Float(value) => *value != 0.0,
         Value::BigInt(value) => value != "0",
         Value::DateTime(_) => true,
@@ -2748,12 +2769,9 @@ pub(crate) fn truth(value: &Value) -> bool {
 }
 
 fn integer(value: &Value) -> Result<i64, EngineError> {
-    match value {
-        Value::Int(value) => Ok(*value),
-        _ => Err(EngineError::new(
-            "this operation requires an integer in the native subset",
-        )),
-    }
+    value
+        .as_integer()
+        .ok_or_else(|| EngineError::new("this operation requires an integer in the native subset"))
 }
 
 pub(crate) fn arithmetic(
@@ -2762,8 +2780,31 @@ pub(crate) fn arithmetic(
     right: Value,
 ) -> Result<Value, EngineError> {
     match (left, right) {
-        (left @ Value::Float(_), right @ (Value::Int(_) | Value::Float(_)))
-        | (left @ Value::Int(_), right @ Value::Float(_)) => {
+        (Value::Int32(left), Value::Int32(right)) => {
+            let value = if operator == BinaryOp::Add {
+                left.checked_add(right)
+            } else {
+                left.checked_sub(right)
+            };
+            Ok(value.map(Value::Int32).unwrap_or_else(|| {
+                Value::Float(if operator == BinaryOp::Add {
+                    f64::from(left) + f64::from(right)
+                } else {
+                    f64::from(left) - f64::from(right)
+                })
+            }))
+        }
+        (Value::Int32(left), Value::Int(right)) => {
+            arithmetic(Value::Int(i64::from(left)), operator, Value::Int(right))
+        }
+        (Value::Int(left), Value::Int32(right)) => {
+            arithmetic(Value::Int(left), operator, Value::Int(i64::from(right)))
+        }
+        (
+            left @ Value::Float(_),
+            right @ (Value::Int32(_) | Value::Int(_) | Value::UInt64(_) | Value::Float(_)),
+        )
+        | (left @ (Value::Int32(_) | Value::Int(_) | Value::UInt64(_)), right @ Value::Float(_)) => {
             let left = measure_number(&left)?;
             let right = measure_number(&right)?;
             let value = if operator == BinaryOp::Add {
@@ -2804,7 +2845,9 @@ pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
     }
     match (value, name.to_ascii_lowercase().as_str()) {
         (Value::Object(object), "count") if object.kind == ObjectKind::OrderedHashtable => {
-            Ok(Value::Int(object.fields.len() as i64))
+            i32::try_from(object.fields.len())
+                .map(Value::Int32)
+                .map_err(|_| EngineError::new("dictionary is too long"))
         }
         (Value::Object(object), "keys" | "values")
             if object.kind == ObjectKind::OrderedHashtable =>
@@ -2826,30 +2869,34 @@ pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
             ))
         }
         (Value::Object(object), "count") if object.kind == ObjectKind::RegexCaptures => {
-            Ok(Value::Int(object.fields.len() as i64))
+            i32::try_from(object.fields.len())
+                .map(Value::Int32)
+                .map_err(|_| EngineError::new("capture map is too long"))
         }
-        (Value::Array(values), "count" | "length") => i64::try_from(values.len())
-            .map(Value::Int)
+        (Value::Array(values), "count" | "length") => i32::try_from(values.len())
+            .map(Value::Int32)
             .map_err(|_| EngineError::new("array is too long")),
-        (Value::Record(fields), "count") => i64::try_from(fields.len())
-            .map(Value::Int)
+        (Value::Record(fields), "count") => i32::try_from(fields.len())
+            .map(Value::Int32)
             .map_err(|_| EngineError::new("hashtable is too long")),
         (Value::Record(_), "length")
         | (Value::Object(_), "count" | "length")
         | (Value::ErrorRecord(_), "count" | "length")
         | (
             Value::Bool(_)
+            | Value::Int32(_)
             | Value::Int(_)
+            | Value::UInt64(_)
             | Value::Float(_)
             | Value::BigInt(_)
             | Value::DateTime(_),
             "count" | "length",
         )
-        | (Value::String(_), "count") => Ok(Value::Int(1)),
-        (Value::String(value), "length") => i64::try_from(value.encode_utf16().count())
-            .map(Value::Int)
+        | (Value::String(_), "count") => Ok(Value::Int32(1)),
+        (Value::String(value), "length") => i32::try_from(value.encode_utf16().count())
+            .map(Value::Int32)
             .map_err(|_| EngineError::new("string is too long")),
-        (Value::Null | Value::NoOutput, "count") => Ok(Value::Int(0)),
+        (Value::Null | Value::NoOutput, "count") => Ok(Value::Int32(0)),
         (Value::Object(object), "isreadonly" | "isfixedsize" | "issynchronized")
             if object.kind == ObjectKind::OrderedHashtable =>
         {
@@ -2860,7 +2907,9 @@ pub(crate) fn member(value: &Value, name: &str) -> Result<Value, EngineError> {
             Value::Null
             | Value::NoOutput
             | Value::Bool(_)
+            | Value::Int32(_)
             | Value::Int(_)
+            | Value::UInt64(_)
             | Value::Float(_)
             | Value::BigInt(_)
             | Value::String(_)
@@ -2952,6 +3001,12 @@ fn ordered_values(
             context.check_cancelled()?;
             let next = match value {
                 Value::Null | Value::NoOutput => continue,
+                Value::Int32(_) => 0,
+                Value::UInt64(number)
+                    if i64::try_from(*number).is_ok() && (!floating || *number <= 1u64 << 53) =>
+                {
+                    0
+                }
                 Value::Int(number) if !floating || number.unsigned_abs() <= 1u64 << 53 => 0,
                 Value::Float(number) if number.is_finite() => 0,
                 Value::Bool(_) => 1,
@@ -2981,6 +3036,10 @@ fn ordered_values(
         for (row, value) in values.into_iter().enumerate() {
             keys[row].push(match value {
                 Value::Null | Value::NoOutput => Key::Null,
+                Value::Int32(value) if floating => float_key(f64::from(value)),
+                Value::Int32(value) => Key::Integer(i64::from(value)),
+                Value::UInt64(value) if floating => float_key(value as f64),
+                Value::UInt64(value) => Key::Integer(value as i64),
                 Value::Int(value) if floating => float_key(value as f64),
                 Value::Int(value) => Key::Integer(value),
                 Value::Float(value) => float_key(value),
@@ -3059,10 +3118,50 @@ pub(crate) fn prove_transform(
 
 fn scalar_order(left: &Value, right: &Value, sensitive: bool) -> Result<Ordering, EngineError> {
     match (left, right) {
+        (Value::Int32(left), right) => {
+            scalar_order(&Value::Int(i64::from(*left)), right, sensitive)
+        }
+        (left, Value::Int32(right)) => {
+            scalar_order(left, &Value::Int(i64::from(*right)), sensitive)
+        }
+        (Value::UInt64(left), right) => scalar_order(
+            &Value::Int(
+                i64::try_from(*left)
+                    .map_err(|_| EngineError::new("unsigned comparison range exceeded"))?,
+            ),
+            right,
+            sensitive,
+        ),
+        (left, Value::UInt64(right)) => scalar_order(
+            left,
+            &Value::Int(
+                i64::try_from(*right)
+                    .map_err(|_| EngineError::new("unsigned comparison range exceeded"))?,
+            ),
+            sensitive,
+        ),
+        (Value::Null, Value::Int(right)) => Ok(0.cmp(right)),
+        (Value::Int(left), Value::Null) => Ok(left.cmp(&0)),
+        (Value::Null, Value::Float(right)) if right.is_finite() => {
+            Ok(0.0f64.partial_cmp(right).unwrap())
+        }
+        (Value::Float(left), Value::Null) if left.is_finite() => {
+            Ok(left.partial_cmp(&0.0).unwrap())
+        }
         (Value::Null | Value::NoOutput, Value::Null | Value::NoOutput) => Ok(Ordering::Equal),
         (Value::Null | Value::NoOutput, _) => Ok(Ordering::Less),
         (_, Value::Null | Value::NoOutput) => Ok(Ordering::Greater),
         (Value::Int(left), Value::Int(right)) => Ok(left.cmp(right)),
+        (Value::Float(left), right) if left.is_finite() => left
+            .partial_cmp(&measure_number(right)?)
+            .ok_or_else(|| EngineError::new("finite numeric comparison required")),
+        (Value::Int(left), Value::Float(right))
+            if left.unsigned_abs() <= 1u64 << 53 && right.is_finite() =>
+        {
+            (*left as f64)
+                .partial_cmp(right)
+                .ok_or_else(|| EngineError::new("finite numeric comparison required"))
+        }
         (Value::Int(left), Value::Bool(right)) => Ok(left.cmp(&i64::from(*right))),
         (Value::Int(left), Value::String(right)) => integral_text(right)?
             .map(|right| left.cmp(&right))
@@ -4216,7 +4315,7 @@ mod tests {
             panic!("expected Measure object")
         };
         assert_eq!(measured.kind, ObjectKind::Measure);
-        assert_eq!(measured.fields.get("Count"), Some(&Value::Int(2)));
+        assert_eq!(measured.fields.get("Count"), Some(&Value::Int32(2)));
         let args = BoundArgs {
             positional: vec![Value::Array(vec![
                 Value::String("Count".into()),
@@ -4235,13 +4334,13 @@ mod tests {
             evaluator
                 .property(&Value::Object(selected.clone()), "Count")
                 .unwrap(),
-            Value::Int(2)
+            Value::Int32(2)
         );
         assert_eq!(
             evaluator
                 .property(&Value::Object(selected.clone()), "Length")
                 .unwrap(),
-            Value::Int(1)
+            Value::Int32(1)
         );
     }
 
@@ -4707,11 +4806,11 @@ mod tests {
         let directory = filesystem_item("directory", None);
         assert_eq!(
             evaluator.property(&directory, "Length").unwrap(),
-            Value::Int(1)
+            Value::Int32(1)
         );
         assert_eq!(
             evaluator.property(&directory, "Count").unwrap(),
-            Value::Int(1)
+            Value::Int32(1)
         );
         let args = BoundArgs {
             positional: vec![Value::Array(vec![
@@ -4742,16 +4841,16 @@ mod tests {
         let mut evaluator = evaluator(&mut context, &mut output);
         for (value, length, count) in [
             (Value::Int(7), None, None),
-            (Value::String("abc".into()), Some(Value::Int(3)), None),
+            (Value::String("abc".into()), Some(Value::Int32(3)), None),
             (
                 Value::Array(vec![Value::Int(1), Value::Int(2)]),
-                Some(Value::Int(2)),
-                Some(Value::Int(2)),
+                Some(Value::Int32(2)),
+                Some(Value::Int32(2)),
             ),
             (
                 Value::Record(BTreeMap::from([("a".into(), Value::Int(1))])),
                 None,
-                Some(Value::Int(1)),
+                Some(Value::Int32(1)),
             ),
             (
                 Value::Record(BTreeMap::from([
@@ -4835,7 +4934,7 @@ mod tests {
         let [Value::Object(measured)] = measured.values.as_slice() else {
             panic!("expected Measure object")
         };
-        assert_eq!(measured.fields.get("Count"), Some(&Value::Int(2)));
+        assert_eq!(measured.fields.get("Count"), Some(&Value::Int32(2)));
         assert_eq!(measured.fields.get("Sum"), Some(&Value::Float(2.0)));
     }
 
