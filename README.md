@@ -21,10 +21,14 @@ The common evaluator owns operators, scope, cardinality, error/status and
 current-pipeline-object behavior: cmdlets must not invent separate semantics
 for an operator merely because it appears inside `Where-Object`.
 
-The published initial baseline passed 180 tests and 184 paired synthetic
-workloads (160 required native-only, 24 explicit fallback). Those counts
-describe that baseline, not complete cmdlet parameter coverage, an observed
-percentage of agent work, or results for changes still under development.
+The current integrated checkpoint passed **199 tests** and **302 paired
+synthetic workloads** (243 required native-only, 59 explicit fallback), including
+composed JSON/regex/type cases and Windows cancellation/descendant cleanup.
+The private-console test explicitly launches its intentionally ignored helper.
+The initial published baseline had 180 tests and 184 workloads; its recorded
+benchmark is a different build and harness, not a timing result for this one.
+Neither count establishes complete cmdlet parameter coverage or an observed
+percentage of agent work.
 The [case-linked support matrix](test-support/coverage.json) gives exact forms,
 restrictions and reference case IDs. A native row declares a required route;
 only an actual successful test run is evidence it passes.
@@ -33,9 +37,9 @@ only an actual successful test run is evidence it passes.
 
 | Track | Current gap / next deliverable | State |
 |---|---|---|
-| Filesystem | Bounded GCI recursion, extension globs/Filter, hidden handling, literal brackets and Get-Item/Test-Path wildcard queries implemented; general globs and more link/order/parameter domains remain. | Integrated; final qualification pending |
-| JSON | Bounded ordered-object conversion/display, nesting/property roundtrips, proven pipelines, pretty output and depth/enumeration behavior implemented; broader key/date/number and AsHashtable semantics remain. | Integrated; final qualification pending |
-| Operators and binding | Shared printable-ASCII regex/captures and closed-model type tests implemented across evaluator/Where forms; broader regex/culture/CLR domains and binding combinations remain. | Integrated; final qualification pending |
+| Filesystem | Bounded GCI recursion, extension globs/Filter, hidden handling, literal brackets and Get-Item/Test-Path wildcard queries implemented; general globs and more link/order/parameter domains remain. | Qualified bounded increment; expansion pending |
+| JSON | Bounded ordered-object conversion/display, nesting/property roundtrips, proven pipelines, pretty output and depth/enumeration behavior implemented; broader key/date/number and AsHashtable semantics remain. | Qualified bounded increment; expansion pending |
+| Operators and binding | Shared printable-ASCII regex/captures and closed-model type tests implemented across evaluator/Where forms; broader regex/culture/CLR domains and binding combinations remain. | Qualified bounded increment; expansion pending |
 | Other cmdlet parameters | `Sort-Object`, `Measure-Object -Sum`, calculated Select properties, Select-String modes, common parameters and binding combinations. | Pending |
 | Language | Statically bound functions, additional loops/control flow, scopes, indexing/mutation and wider proven coercion domains. | Pending |
 | Streams and lifecycle | Streaming/backpressure, more stream/redirection forms and wider native process composition, without late fallback or lost cancellation. | Pending |
