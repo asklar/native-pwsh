@@ -187,7 +187,60 @@ pub fn cases() -> &'static [Case] {
         native!("json-to-boolean", "ConvertTo-Json", "ConvertTo-Json -InputObject $true -Compress"),
         native!("json-from-array", "ConvertFrom-Json", "ConvertFrom-Json -InputObject '[null,true,7]'"),
         native!("json-from-null", "ConvertFrom-Json", "ConvertFrom-Json -InputObject 'null'"),
-        fallback!("json-object-known-limitation", "ConvertFrom-Json", r#"ConvertFrom-Json -InputObject '{"Name":"value"}'"#),
+        native!("json-object-ordered-display", "ConvertFrom-Json", r#"ConvertFrom-Json -InputObject '{"z":7,"a":"value"}'"#),
+        native!("json-object-array-display", "ConvertFrom-Json", r#"'[{"z":7,"a":"first"},{"z":8,"a":"second"}]' | ConvertFrom-Json"#),
+        native!("json-object-array-different-fields", "ConvertFrom-Json", r#"'[{"z":7,"a":"first"},{"b":8,"z":2}]' | ConvertFrom-Json"#),
+        native!("json-object-mixed-array", "ConvertFrom-Json", r#"'[{"a":1},2,"three",null]' | ConvertFrom-Json"#),
+        native!("json-object-display-across-statements", "ConvertFrom-Json", r#"$a = '{"z":7,"a":"first"}' | ConvertFrom-Json; $b = '{"b":8,"z":2}' | ConvertFrom-Json; $a; $b"#),
+        native!("json-object-property", "ConvertFrom-Json", r#"$j = '{"outer":{"Name":"value"}}' | ConvertFrom-Json; $j.outer.Name"#),
+        native!("json-object-expand", "ConvertFrom-Json", r#"'{"Name":"value"}' | ConvertFrom-Json | Select-Object -ExpandProperty Name"#),
+        native!("json-from-depth", "ConvertFrom-Json", r#"'{"outer":{"n":7}}' | ConvertFrom-Json -Depth 2 | ConvertTo-Json -Compress"#),
+        native!("json-from-noenumerate", "ConvertFrom-Json", r#"'[1,2]' | ConvertFrom-Json -NoEnumerate | ConvertTo-Json -Compress"#),
+        native!("json-from-single-enumerate", "ConvertFrom-Json", r#"'[7]' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-from-single-noenumerate", "ConvertFrom-Json", r#"'[7]' | ConvertFrom-Json -NoEnumerate | ConvertTo-Json -Compress"#),
+        native!("json-from-empty-enumerate", "ConvertFrom-Json", r#"'[]' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-from-empty-noenumerate", "ConvertFrom-Json", r#"'[]' | ConvertFrom-Json -NoEnumerate | ConvertTo-Json -Compress"#),
+        native!("json-from-null-pipeline", "ConvertFrom-Json", r#"'null' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-from-integer-bounds", "ConvertFrom-Json", r#"'[-9223372036854775808,9223372036854775807]' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-from-variable-source", "ConvertFrom-Json", r#"$source = '{"z":7,"a":"value"}'; $j = ConvertFrom-Json -InputObject $source; $j | ConvertTo-Json -Compress"#),
+        native!("json-from-noenumerate-false", "ConvertFrom-Json", r#"'[7]' | ConvertFrom-Json -NoEnumerate:$false | ConvertTo-Json -Compress"#),
+        native!("json-from-noenumerate-count", "ConvertFrom-Json", r#"'[1,2]' | ConvertFrom-Json -NoEnumerate | Measure-Object"#),
+        native!("json-from-default-enumeration-count", "ConvertFrom-Json", r#"'[1,2]' | ConvertFrom-Json | Measure-Object"#),
+        native!("json-roundtrip-order-nesting", "ConvertTo-Json", r#"'{"z":{"b":2,"a":1},"a":[null,true,"snow 雪"]}' | ConvertFrom-Json | ConvertTo-Json -Depth 4 -Compress"#),
+        native!("json-pretty-object", "ConvertTo-Json", r#"'{"z":7,"a":"value"}' | ConvertFrom-Json | ConvertTo-Json"#),
+        native!("json-pretty-nesting", "ConvertTo-Json", r#"'{"z":{"b":2,"a":1},"a":[null,true,"snow 雪"]}' | ConvertFrom-Json | ConvertTo-Json -Depth 4"#),
+        native!("json-pretty-empty-object", "ConvertTo-Json", r#"'{}' | ConvertFrom-Json | ConvertTo-Json"#),
+        native!("json-pretty-empty-array", "ConvertTo-Json", r#"ConvertTo-Json -InputObject @()"#),
+        native!("json-to-array-pipeline", "ConvertTo-Json", r#"1,2,3 | ConvertTo-Json"#),
+        native!("json-to-null-pretty", "ConvertTo-Json", r#"ConvertTo-Json -InputObject $null"#),
+        native!("json-to-singleton-hashtable", "ConvertTo-Json", r#"@{outer=@{value=7}} | ConvertTo-Json"#),
+        native!("json-to-depth-zero-flat", "ConvertTo-Json", r#"@{value=7} | ConvertTo-Json -Depth 0"#),
+        native!("json-to-escaping", "ConvertTo-Json", r#"'{"s":"a\\b\n\t\"<>&\u0085\u2028\u2029"}' | ConvertFrom-Json | ConvertTo-Json -Compress"#),
+        native!("json-to-compress-false", "ConvertTo-Json", r#"@{value=7} | ConvertTo-Json -Compress:$false -Depth 2"#),
+        native!("json-to-subexpression", "ConvertTo-Json", r#"ConvertTo-Json -InputObject (ConvertFrom-Json '{"z":7,"a":"value"}') -Compress"#),
+        native!("json-object-numeric-expand", "ConvertFrom-Json", r#"'{"z":7,"a":"value"}' | ConvertFrom-Json | Select-Object -ExpandProperty z"#),
+        native!("json-object-callback", "ConvertFrom-Json", r#"'[{"n":1},{"n":2}]' | ConvertFrom-Json | ForEach-Object { $_.n }"#),
+        native!("json-object-projection", "ConvertFrom-Json", r#"'{"z":7,"a":"value"}' | ConvertFrom-Json | Select-Object a,z"#),
+        native!("json-object-filter", "ConvertFrom-Json", r#"'[{"Name":"alpha","Enabled":true},{"Name":"beta","Enabled":false}]' | ConvertFrom-Json | Where-Object { $_.Enabled } | Select-Object -ExpandProperty Name"#),
+        native!("json-from-empty-pipeline", "ConvertFrom-Json", r#"@() | ConvertFrom-Json"#),
+        fallback!("json-fallback-duplicate-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":1,"a":2}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-case-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":1,"A":2}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-empty-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"":1}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-unicode-key", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"雪":1}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-float", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"n":1.5}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-bigint", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '9223372036854775808' | ConvertFrom-Json"#),
+        fallback!("json-fallback-date", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"d":"2026-01-01T00:00:00Z"}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-microsoft-date", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '"/Date(0)/"' | ConvertFrom-Json"#),
+        fallback!("json-fallback-as-hashtable", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"z":1,"a":2}' | ConvertFrom-Json -AsHashtable"#),
+        fallback!("json-fallback-depth-parse", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":{"b":1}}' | ConvertFrom-Json -Depth 1"#),
+        fallback!("json-fallback-malformed", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"a":' | ConvertFrom-Json"#),
+        fallback!("json-fallback-depth-warning", "ConvertTo-Json", r#"'once' >> 'trace.txt'; @{outer=@{inner=7}} | ConvertTo-Json -Depth 0"#),
+        fallback!("json-fallback-hashtable-order", "ConvertTo-Json", r#"'once' >> 'trace.txt'; @{z=1;a=2} | ConvertTo-Json -Compress > $null"#),
+        fallback!("json-fallback-nested-display", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{"outer":{"z":1,"a":2}}' | ConvertFrom-Json"#),
+        fallback!("json-fallback-nested-write-output", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; $j = '{"outer":{"z":1,"a":2}}' | ConvertFrom-Json; Write-Output $j"#),
+        fallback!("json-fallback-depth-zero", "ConvertFrom-Json", r#"'once' >> 'trace.txt'; '{}' | ConvertFrom-Json -Depth 0"#),
+        fallback!("json-fallback-explicit-pipeline", "ConvertTo-Json", r#"'once' >> 'trace.txt'; 1,2 | ConvertTo-Json -InputObject 7"#),
+        fallback!("json-fallback-filtered-proof", "ConvertTo-Json", r#"'once' >> 'trace.txt'; '[1,2]' | ConvertFrom-Json | Where-Object { $_ -eq 1 } | ConvertTo-Json | ConvertFrom-Json"#),
         native!("variables-case-insensitive", "language:variables", "$Word='ready'; $wORD; $count=7; $COUNT + 2"),
         native!("environment-child-only", "language:environment", "$env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE='changed'; $env:NATIVE_PWSH_CASE_STATE; $env:NATIVE_PWSH_CASE_STATE=$null; $null -eq $env:NATIVE_PWSH_CASE_STATE"),
         native!("environment-empty-unicode", "language:environment", "$env:NATIVE_PWSH_CASE_STATE=''; $env:NATIVE_PWSH_CASE_STATE -eq ''; $env:NATIVE_PWSH_CASE_STATE='雪-café'; $env:NATIVE_PWSH_CASE_STATE"),
@@ -326,6 +379,33 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    fn reject_native_before_effects(&mut self, executable: &Path, case: &Case) -> io::Result<()> {
+        if case.route != ExpectedRoute::Fallback
+            || !cases()
+                .iter()
+                .any(|known| known.id == case.id && known.source == case.source)
+        {
+            return Err(io::Error::other(
+                "expected a declared fallback catalog case",
+            ));
+        }
+        self.reset()?;
+        let before = snapshot(&self.root.join("slot"))?;
+        let mut command = self.command(executable);
+        command.args(["--mode", "native-only", "--command", case.source]);
+        let output = bounded_output(command, None)?;
+        if output.exit_code != Some(65)
+            || !output.stdout.is_empty()
+            || snapshot(&self.root.join("slot"))? != before
+        {
+            return Err(io::Error::other(format!(
+                "{}: native-only must reject before effects",
+                case.id
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new() -> io::Result<Self> {
         let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
         environment.insert("NATIVE_PWSH_CASE_STATE".into(), "inherited".into());
@@ -459,6 +539,9 @@ impl Sandbox {
         if matches!(backend, Backend::Native) && case.route == ExpectedRoute::Fallback {
             let key = (executable.to_path_buf(), case.id);
             if !self.checked_fallbacks.contains(&key) {
+                if case.id.starts_with("json-") {
+                    self.reject_native_before_effects(executable, case)?;
+                }
                 let mut explain = self.command(executable);
                 explain
                     .args(["--mode", "auto", "--explain", "--fallback-pwsh"])

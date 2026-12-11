@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 184, "native": 160, "fallback": 24 },
+  "counts": { "total": 237, "native": 196, "fallback": 41 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -184,8 +184,8 @@
       { "command": "Write-Output", "referenceParameterSets": 1, "missing": [], "restriction": "InputObject/NoEnumerate names present does not imply arbitrary object conversion or every pipeline/cardinality form is admitted/tested." },
       { "command": "Write-Error", "referenceParameterSets": 3, "missing": ["Category", "CategoryActivity", "CategoryReason", "CategoryTargetName", "CategoryTargetType", "ErrorId", "ErrorRecord", "Exception", "RecommendedAction", "TargetObject"], "restriction": "Message plus qualified ErrorAction/errors/status/redirection, not exception/error-record construction or all three sets." },
       { "command": "Out-File", "referenceParameterSets": 2, "missing": ["Force", "NoClobber", "Width"], "restriction": "Qualified content/formatting/append/encoding forms; not width/overwrite policy parity." },
-      { "command": "ConvertFrom-Json", "referenceParameterSets": 1, "missing": ["AsHashtable", "DateKind", "Depth"], "restriction": "Constant qualified scalar/array JSON only; NoEnumerate is spec-present, not full object/date/number parity." },
-      { "command": "ConvertTo-Json", "referenceParameterSets": 1, "missing": ["AsArray", "EnumsAsStrings", "EscapeHandling"], "restriction": "Constant scalar/array input, Compress required, qualified depth; rich adaptation/nested depth semantics are not claimed." },
+      { "command": "ConvertFrom-Json", "referenceParameterSets": 1, "missing": ["AsHashtable", "DateKind"], "restriction": "One statically proven JSON string, explicit or pipeline; ordered PSCustomObjects, nesting, signed i64/scalar/array/null and NoEnumerate. Depth 1..1024 is checked within the bounded proof domain. Empty/duplicate/case-colliding/non-ASCII keys, dates, non-i64 numbers and unsupported rendering delegate." },
+      { "command": "ConvertTo-Json", "referenceParameterSets": 1, "missing": ["AsArray", "EnumsAsStrings", "EscapeHandling"], "restriction": "Proven primitive/array/JSON-object values and empty/single-key hashtables, explicit or pipeline; original JSON field order, pretty/Compress output, Depth 0..100 only without truncation/warnings. Unordered multi-key hashtables, rich/dynamic adaptation and explicit InputObject plus pipeline binding delegate." },
       { "command": "New-Item", "referenceParameterSets": 2, "missing": ["Credential", "Name", "Value"], "restriction": "Qualified local File/Directory creation, not general provider/item-type/value binding." },
       { "command": "Copy-Item", "referenceParameterSets": 2, "missing": ["Container", "Credential", "Exclude", "Filter", "FromSession", "Include", "PassThru", "Recurse", "ToSession"], "restriction": "Qualified local leaf copies; directory copying and remote sessions are not enabled." },
       { "command": "Move-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "PassThru"], "restriction": "Qualified local move forms only." },
@@ -196,8 +196,8 @@
   "features": [
     { "feature": "invocation:pwsh-options", "nativeCases": ["cli-command-full", "cli-command-short", "cli-command-case", "cli-command-tail", "cli-command-option-tail", "cli-command-repeated-switches", "cli-command-exit"], "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"] },
     { "feature": "Add-Content", "nativeCases": ["add-content"], "fallbackCases": [] },
-    { "feature": "ConvertFrom-Json", "nativeCases": ["json-from-array", "json-from-null"], "fallbackCases": ["json-object-known-limitation"] },
-    { "feature": "ConvertTo-Json", "nativeCases": ["json-to-integer", "json-to-string", "json-to-boolean"], "fallbackCases": [] },
+    { "feature": "ConvertFrom-Json", "nativeCases": ["json-from-array", "json-from-null", "json-object-ordered-display", "json-object-array-display", "json-object-array-different-fields", "json-object-mixed-array", "json-object-display-across-statements", "json-object-property", "json-object-expand", "json-from-depth", "json-from-noenumerate", "json-from-single-enumerate", "json-from-single-noenumerate", "json-from-empty-enumerate", "json-from-empty-noenumerate", "json-from-null-pipeline", "json-from-integer-bounds", "json-from-variable-source", "json-from-noenumerate-false", "json-from-noenumerate-count", "json-from-default-enumeration-count", "json-object-numeric-expand", "json-object-callback", "json-object-projection", "json-object-filter", "json-from-empty-pipeline"], "fallbackCases": ["json-fallback-duplicate-key", "json-fallback-case-key", "json-fallback-empty-key", "json-fallback-unicode-key", "json-fallback-float", "json-fallback-bigint", "json-fallback-date", "json-fallback-microsoft-date", "json-fallback-as-hashtable", "json-fallback-depth-parse", "json-fallback-malformed", "json-fallback-nested-display", "json-fallback-nested-write-output", "json-fallback-depth-zero"] },
+    { "feature": "ConvertTo-Json", "nativeCases": ["json-to-integer", "json-to-string", "json-to-boolean", "json-roundtrip-order-nesting", "json-pretty-object", "json-pretty-nesting", "json-pretty-empty-object", "json-pretty-empty-array", "json-to-array-pipeline", "json-to-null-pretty", "json-to-singleton-hashtable", "json-to-depth-zero-flat", "json-to-escaping", "json-to-compress-false", "json-to-subexpression"], "fallbackCases": ["json-fallback-depth-warning", "json-fallback-hashtable-order", "json-fallback-explicit-pipeline", "json-fallback-filtered-proof"] },
     { "feature": "Copy-Item", "nativeCases": ["copy-item"], "fallbackCases": [] },
     { "feature": "fallback:dotnet", "nativeCases": [], "fallbackCases": ["fallback-dotnet-once"] },
     { "feature": "fallback:stdin", "nativeCases": [], "fallbackCases": ["fallback-stdin"] },
@@ -307,10 +307,10 @@
       "fallbackCases": ["fallback-like-invalid-bracket", "fallback-like-invalid-range"]
     },
     {
-      "feature": "JSON object adaptation",
-      "reason": "JSON admission is limited to qualified constant scalar/array forms, not general PowerShell object/date/number adaptation.",
+      "feature": "JSON qualified adaptation boundaries",
+      "reason": "Ordered PSCustomObject data uses explicit Json display metadata, not Hashtable substitution or BTreeMap iteration. AsHashtable/ordered dictionaries, duplicate/case-colliding/empty/non-ASCII keys, date-shaped and Microsoft-date strings, non-i64 numbers, parse errors and insufficient depth delegate before effects. Nested or empty object default rendering and unproven dynamic/multi-string/filtered pipeline sources into JSON also delegate; nested data remains native for property access and JSON roundtrip. JSON conversion is bounded to 256 KiB text, 4096 nodes and 32 nesting levels, further restricted by the frontend 16 KiB per-value / 1 MiB aggregate proof budgets. Cancellation is checked before/after parse and during serialization. These limits and focused cases are not full PowerShell JSON parity.",
       "specification": ["src\\frontend.rs", "src\\intrinsics\\json.rs"],
-      "fallbackCases": ["json-object-known-limitation"]
+      "fallbackCases": ["json-fallback-duplicate-key", "json-fallback-case-key", "json-fallback-empty-key", "json-fallback-unicode-key", "json-fallback-float", "json-fallback-bigint", "json-fallback-date", "json-fallback-microsoft-date", "json-fallback-as-hashtable", "json-fallback-depth-parse", "json-fallback-malformed", "json-fallback-depth-warning", "json-fallback-hashtable-order", "json-fallback-nested-display", "json-fallback-nested-write-output", "json-fallback-depth-zero", "json-fallback-explicit-pipeline", "json-fallback-filtered-proof"]
     },
     {
       "feature": "filesystem enumeration",

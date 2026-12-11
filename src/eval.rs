@@ -1955,7 +1955,11 @@ fn ps_string(value: &Value) -> Result<String, EngineError> {
             .map(|values| values.join(" ")),
         Value::Object(object) => match object.kind {
             ObjectKind::Selected => {
-                let Some(ObjectDisplay::Selected { property_order }) = &object.display else {
+                let Some(
+                    ObjectDisplay::Selected { property_order }
+                    | ObjectDisplay::Json { property_order },
+                ) = &object.display
+                else {
                     return Err(EngineError::new(
                         "Selected string conversion requires original property order",
                     ));

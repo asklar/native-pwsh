@@ -86,6 +86,9 @@ pub enum ObjectDisplay {
     Selected {
         property_order: Vec<String>,
     },
+    Json {
+        property_order: Vec<String>,
+    },
     Match {
         pattern: String,
         is_file: bool,
@@ -96,12 +99,14 @@ impl ObjectDisplay {
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::FileSystem { .. } => 0,
-            Self::Selected { property_order } => property_order.iter().fold(
-                property_order
-                    .len()
-                    .saturating_mul(std::mem::size_of::<String>()),
-                |bytes, value| bytes.saturating_add(value.len()),
-            ),
+            Self::Selected { property_order } | Self::Json { property_order } => {
+                property_order.iter().fold(
+                    property_order
+                        .len()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                    |bytes, value| bytes.saturating_add(value.len()),
+                )
+            }
             Self::Match { pattern, .. } => pattern.len(),
         }
     }

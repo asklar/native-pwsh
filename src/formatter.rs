@@ -156,6 +156,11 @@ pub fn supports_value(value: &Value) -> bool {
                     }
                     ObjectKind::Selected => {
                         matches!(object.display, Some(ObjectDisplay::Selected { .. }))
+                            || matches!(&object.display, Some(ObjectDisplay::Json { property_order })
+                                if !property_order.is_empty()
+                                && property_order.iter().all(|name| name.bytes().all(|byte| (0x20..=0x7e).contains(&byte)))
+                                && object.fields.values().all(|value|
+                                    matches!(value, Value::Null | Value::Bool(_) | Value::Int(_) | Value::String(_))))
                     }
                     ObjectKind::Match => {
                         matches!(object.display, Some(ObjectDisplay::Match { .. }))
@@ -380,10 +385,18 @@ impl OutputSession {
                     list(text, &values, self.profile.ansi, self.columns)?;
                 }
                 ObjectKind::Selected => {
-                    let Some(ObjectDisplay::Selected { property_order }) = &object.display else {
+                    let Some(
+                        ObjectDisplay::Selected { property_order }
+                        | ObjectDisplay::Json { property_order },
+                    ) = &object.display
+                    else {
                         return Err(EngineError::new("Missing selected-property display order"));
                     };
-                    self.change(View::Selected(property_order.clone()), text)?;
+                    if !matches!(object.display, Some(ObjectDisplay::Json { .. }))
+                        || !matches!(self.view, Some(View::Selected(_)))
+                    {
+                        self.change(View::Selected(property_order.clone()), text)?;
+                    }
                     self.pending_bytes = value_size(value);
                     if self.pending_bytes > self.limit {
                         return Err(EngineError::new("Formatted output buffer limit exceeded"));

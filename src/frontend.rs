@@ -2326,6 +2326,7 @@ impl Validator<'_> {
         let mut object_rows = false;
         let mut shape = Shape::Scalar;
         let mut proven_input = None;
+        let mut exact_input = true;
         for (index, stage) in pipeline.stages.iter().enumerate() {
             shape = match stage {
                 Stage::Expression(expr) => {
@@ -2344,6 +2345,16 @@ impl Validator<'_> {
                     shape
                 }
                 Stage::Command(command) => {
+                    if !exact_input
+                        && matches!(
+                            crate::intrinsics::canonical(&command.name).as_str(),
+                            "convertto-json" | "convertfrom-json"
+                        )
+                    {
+                        return Err(Unsupported::new(
+                            "JSON input after a filter needs an exact value proof",
+                        ));
+                    }
                     self.incoming_object_rows = object_rows;
                     self.command(
                         command,
@@ -2357,12 +2368,32 @@ impl Validator<'_> {
                     )?
                 }
             };
+            if matches!(stage, Stage::Command(command) if crate::intrinsics::canonical(&command.name) == "where-object")
+            {
+                exact_input = false;
+            }
             proven_input = match stage {
                 Stage::Expression(expr) => constant_expr(expr, &self.constants),
                 Stage::Command(command)
                     if crate::intrinsics::canonical(&command.name) == "where-object" =>
                 {
                     proven_input
+                }
+                Stage::Command(command)
+                    if matches!(
+                        crate::intrinsics::canonical(&command.name).as_str(),
+                        "convertto-json" | "convertfrom-json"
+                    ) =>
+                {
+                    let command = validation_command(
+                        command,
+                        &crate::intrinsics::canonical(&command.name),
+                        &self.constants,
+                    )?;
+                    Some(Value::Array(crate::intrinsics::json::prove(
+                        &command,
+                        proven_input.as_ref(),
+                    )?))
                 }
                 _ => None,
             };
@@ -2717,10 +2748,26 @@ impl Validator<'_> {
             self.filesystem_changed = true;
         }
         if matches!(name.as_str(), "convertto-json" | "convertfrom-json") {
-            if piped {
-                return Err(Unsupported::new("JSON pipeline input is not implemented"));
+            if piped && proven_input.is_none() {
+                return Err(Unsupported::new(
+                    "JSON pipeline input must be statically proven",
+                ));
             }
-            crate::intrinsics::json::validate(command)?;
+            let values = crate::intrinsics::json::prove(
+                &validation_command,
+                if piped { proven_input } else { None },
+            )?;
+            let value = Value::Array(values);
+            self.proof_copy_bytes = self
+                .proof_copy_bytes
+                .checked_add(
+                    proof_value_cost(&value, MAX_PROOF_VALUE, 0)
+                        .and_then(|bytes| bytes.checked_mul(2))
+                        .ok_or_else(|| Unsupported::new("JSON output proof budget exceeded"))?,
+                )
+                .filter(|bytes| *bytes <= MAX_PROOF_POOL)
+                .ok_or_else(|| Unsupported::new("JSON aggregate proof budget exceeded"))?;
+            return Ok(value_shape(&value));
         }
         if name == "out-file" {
             if piped {
@@ -2969,6 +3016,12 @@ impl Validator<'_> {
 fn value_shape(value: &Value) -> Shape {
     match value {
         Value::ErrorRecord(_) => Shape::ErrorRecord,
+        Value::Object(object)
+            if matches!(object.display, Some(ObjectDisplay::Json { .. }))
+                && !crate::formatter::supports_value(value) =>
+        {
+            Shape::Unknown
+        }
         Value::Object(object) => match object.kind {
             ObjectKind::FileSystem => Shape::FileRecord,
             ObjectKind::PathInfo => Shape::PathRecord,
@@ -3063,7 +3116,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
 fn proven_property(shape: Shape, input: Option<&Value>, name: &str) -> bool {
     fn constant_property(value: &Value, name: &str) -> bool {
         match value {
-            Value::Record(_) => value
+            Value::Record(_) | Value::Object(_) => value
                 .property(name)
                 .is_some_and(|value| value_shape(value) == Shape::Scalar),
             Value::Array(values) => {
@@ -3562,14 +3615,26 @@ fn proof_script_cost(
         let Statement::Pipeline(pipeline) = statement else {
             return None;
         };
-        let [Stage::Expression(expr)] = pipeline.stages.as_slice() else {
-            return None;
-        };
         if !pipeline.redirections.is_empty() {
             return None;
         }
-        let cost = proof_expr_cost(expr, constants, limit.saturating_sub(used), depth + 1)?;
-        used = used.checked_add(cost).filter(|used| *used <= limit)?;
+        for stage in &pipeline.stages {
+            let cost = match stage {
+                Stage::Expression(expr) => {
+                    proof_expr_cost(expr, constants, limit.saturating_sub(used), depth + 1)?
+                }
+                Stage::Command(command)
+                    if matches!(
+                        crate::intrinsics::canonical(&command.name).as_str(),
+                        "convertto-json" | "convertfrom-json"
+                    ) =>
+                {
+                    command_proof_cost(command, constants)?
+                }
+                _ => return None,
+            };
+            used = used.checked_add(cost).filter(|used| *used <= limit)?;
+        }
     }
     Some(used)
 }
@@ -3650,20 +3715,55 @@ fn proof_expr_cost(
 fn constant_script(script: &Script, constants: &BTreeMap<String, Value>) -> Option<Value> {
     proof_script_cost(script, constants, MAX_PROOF_VALUE, 0)?;
     let mut values = Vec::new();
+    let mut retained = PROOF_NODE_BYTES;
     for statement in &script.statements {
         let Statement::Pipeline(pipeline) = statement else {
-            return None;
-        };
-        let [Stage::Expression(expr)] = pipeline.stages.as_slice() else {
             return None;
         };
         if !pipeline.redirections.is_empty() {
             return None;
         }
-        match constant_expr(expr, constants)? {
-            Value::NoOutput => {}
-            Value::Array(items) => values.extend(items),
-            value => values.push(value),
+        let mut rows = None;
+        for stage in &pipeline.stages {
+            let next = match stage {
+                Stage::Expression(expr) if rows.is_none() => {
+                    match constant_expr(expr, constants)? {
+                        Value::NoOutput => Vec::new(),
+                        Value::Array(items) => items,
+                        value => vec![value],
+                    }
+                }
+                Stage::Command(command)
+                    if matches!(
+                        crate::intrinsics::canonical(&command.name).as_str(),
+                        "convertto-json" | "convertfrom-json"
+                    ) =>
+                {
+                    let name = crate::intrinsics::canonical(&command.name);
+                    let command = validation_command(command, &name, constants).ok()?;
+                    crate::intrinsics::json::prove(&command, rows.as_ref()).ok()?
+                }
+                _ => return None,
+            };
+            let mut used = PROOF_NODE_BYTES;
+            for value in &next {
+                used = used.checked_add(proof_value_cost(
+                    value,
+                    MAX_PROOF_VALUE.checked_sub(used)?,
+                    0,
+                )?)?;
+            }
+            rows = Some(Value::Array(next));
+        }
+        if let Some(Value::Array(items)) = rows {
+            for value in &items {
+                retained = retained.checked_add(proof_value_cost(
+                    value,
+                    MAX_PROOF_VALUE.checked_sub(retained)?,
+                    0,
+                )?)?;
+            }
+            values.extend(items);
         }
         if values.len() > 100_000 {
             return None;
