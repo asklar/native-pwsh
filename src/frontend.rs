@@ -965,7 +965,18 @@ impl Parser {
         while !self.end_statement()
             && !matches!(self.kind(), TokenKind::Pipe | TokenKind::Redirect(..))
         {
+            if crate::intrinsics::canonical(&name) == "select-string"
+                && matches!(self.kind(), TokenKind::Operator(BinaryOp::NotMatch))
+            {
+                self.next();
+                arguments.push(Argument::Named("notmatch".into(), None));
+                continue;
+            }
             if crate::intrinsics::canonical(&name) == "where-object" {
+                if self.eat(&TokenKind::Not) {
+                    arguments.push(Argument::Named("not".into(), None));
+                    continue;
+                }
                 if let TokenKind::Operator(operator) = self.kind() {
                     if let Some(parameter) = predicate_parameter(*operator) {
                         self.next();
@@ -1728,6 +1739,21 @@ impl Validator<'_> {
         }
         let (property, operator, value) =
             crate::eval::where_filter(&bound).map_err(|error| Unsupported::new(error.message))?;
+        if crate::eval::where_presence(&bound) {
+            return if record_property(input, &property)
+                || proven.is_some_and(|input| match input {
+                    Value::Array(values) => values
+                        .iter()
+                        .all(|value| adapted_property_is_proven(value, &property)),
+                    value => adapted_property_is_proven(value, &property),
+                }) {
+                Ok(())
+            } else {
+                Err(Unsupported::new(
+                    "Where-Object presence requires a closed-model property",
+                ))
+            };
+        }
         if crate::operators::is_regex(operator) {
             self.prove_regex(&Value::Array(Vec::new()), operator, &value)?;
         } else if matches!(operator, BinaryOp::Is | BinaryOp::IsNot) {
@@ -2524,7 +2550,52 @@ impl Validator<'_> {
                 Stage::Command(command)
                     if crate::intrinsics::canonical(&command.name) == "where-object" =>
                 {
-                    proven_input
+                    proof_arguments(command, &self.constants)
+                        .ok()
+                        .and_then(|args| args.get("inputobject").cloned())
+                        .map(|value| Value::Array(vec![value]))
+                        .or(proven_input)
+                }
+                Stage::Command(command)
+                    if matches!(
+                        crate::intrinsics::canonical(&command.name).as_str(),
+                        "sort-object" | "select-object" | "measure-object"
+                    ) =>
+                {
+                    let empty = Value::Array(Vec::new());
+                    prove_transform_command(
+                        command,
+                        proven_input
+                            .as_ref()
+                            .or_else(|| (index == 0).then_some(&empty)),
+                        self.context,
+                        &self.constants,
+                    )
+                    .ok()
+                }
+                Stage::Command(command)
+                    if crate::intrinsics::canonical(&command.name) == "write-output" =>
+                {
+                    let empty = Value::Array(Vec::new());
+                    prove_transform_command(
+                        command,
+                        proven_input
+                            .as_ref()
+                            .or_else(|| (index == 0).then_some(&empty)),
+                        self.context,
+                        &self.constants,
+                    )
+                    .ok()
+                }
+                Stage::Command(command)
+                    if !self.filesystem_changed
+                        && !self.lookup_changed
+                        && matches!(
+                            crate::intrinsics::canonical(&command.name).as_str(),
+                            "get-content" | "get-childitem" | "get-item"
+                        ) =>
+                {
+                    prove_read_command(command, self.context, &self.constants).ok()
                 }
                 Stage::Command(command)
                     if matches!(
@@ -2544,6 +2615,15 @@ impl Validator<'_> {
                 }
                 _ => None,
             };
+            if let Some(value) = &proven_input {
+                self.proof_copy_bytes =
+                    self.proof_copy_bytes
+                        .checked_add(proof_value_cost(value, MAX_PROOF_VALUE, 0).ok_or_else(
+                            || Unsupported::new("pipeline proof value budget exceeded"),
+                        )?)
+                        .filter(|bytes| *bytes <= MAX_PROOF_POOL)
+                        .ok_or_else(|| Unsupported::new("pipeline proof pool budget exceeded"))?;
+            }
             object_rows = match stage {
                 Stage::Command(command)
                     if crate::intrinsics::canonical(&command.name) == "where-object" =>
@@ -2743,11 +2823,37 @@ impl Validator<'_> {
         };
         let args = bind(command, spec)?;
         validate_binding(&name, &args)?;
-        if name == "sort-object" || (name == "measure-object" && args.literal_flag("sum")) {
-            return Err(Unsupported::new(
-                "sorting and sums require a future statically proven input-domain plan",
-            ));
-        }
+        let explicit_input = if matches!(
+            name.as_str(),
+            "where-object" | "select-object" | "sort-object" | "measure-object"
+        ) {
+            args.named
+                .get("inputobject")
+                .map(|expr| {
+                    if piped {
+                        return Err(Unsupported::new(
+                            "explicit InputObject cannot be combined with pipeline input",
+                        ));
+                    }
+                    constant_expr(expr, &self.constants)
+                        .map(|value| Value::Array(vec![value]))
+                        .ok_or_else(|| {
+                            Unsupported::new("InputObject requires a bounded value proof")
+                        })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let proven_input = explicit_input.as_ref().or(proven_input);
+        let input = explicit_input.as_ref().map(value_shape).unwrap_or(input);
+        let calculated = name == "select-object"
+            && args
+                .named
+                .get("property")
+                .copied()
+                .or_else(|| args.positional.first().copied())
+                .is_some_and(has_calculation);
         if args.positional.len() + args.named.len() > 1
             && args
                 .positional
@@ -2760,6 +2866,14 @@ impl Validator<'_> {
             ));
         }
         for expr in args.positional.iter().chain(args.named.values()) {
+            if calculated && has_calculation(expr) {
+                let mut blocks = Vec::new();
+                calculation_blocks(expr, &mut blocks)?;
+                for block in blocks {
+                    self.validate_callback(block, input, proven_input)?;
+                }
+                continue;
+            }
             if !matches!(expr, Expr::Block(_)) && expr_mutates_bindings(expr) {
                 return Err(Unsupported::new(
                     "argument expressions that mutate bindings require an evaluation-order plan",
@@ -2830,14 +2944,15 @@ impl Validator<'_> {
         }
         for key in ["property", "expandproperty"] {
             if let Some(value) = validation_args.named.get(key) {
-                if !literal_properties(value) {
+                if !(literal_properties(value) || calculated && key == "property") {
                     return Err(Unsupported::new(
                         "projection properties must be static literal names",
                     ));
                 }
             }
         }
-        if matches!(name.as_str(), "select-object" | "measure-object")
+        if !calculated
+            && matches!(name.as_str(), "select-object" | "measure-object")
             && validation_args
                 .positional
                 .first()
@@ -2976,21 +3091,6 @@ impl Validator<'_> {
                 }
             }
         }
-        if name == "select-string" && !args.literal_flag("simplematch") {
-            return Err(Unsupported::new(
-                "Select-String requires literal -SimpleMatch",
-            ));
-        }
-        if name == "select-string"
-            && (validation_args.named.contains_key("path")
-                || validation_args.named.contains_key("literalpath")
-                || validation_args.positional.len() > 1
-                || !proven_input.is_some_and(printable_match_input))
-        {
-            return Err(Unsupported::new(
-                "Select-String currently requires statically proven printable ASCII pipeline input",
-            ));
-        }
         if name == "select-string" {
             let pattern = validation_args
                 .named
@@ -3005,6 +3105,37 @@ impl Validator<'_> {
                     "Select-String patterns must be statically proven printable ASCII",
                 ));
             }
+            let bound = proof_arguments(command, &self.constants)?;
+            let file_input = bound.get("path").is_some()
+                || bound.get("literalpath").is_some()
+                || bound.positional.len() > usize::from(bound.get("pattern").is_none());
+            if file_input && (self.filesystem_changed || self.lookup_changed) {
+                return Err(Unsupported::new(
+                    "Select-String file proof cannot follow filesystem or lookup mutations",
+                ));
+            }
+            let input = match proven_input {
+                Some(Value::Array(values)) => values.as_slice(),
+                Some(value) => std::slice::from_ref(value),
+                None if file_input => &[],
+                None => {
+                    return Err(Unsupported::new(
+                        "Select-String requires a bounded pipeline or file input proof",
+                    ))
+                }
+            };
+            let result = crate::intrinsics::execute(
+                "select-string",
+                &bound,
+                input,
+                &mut self.context.clone(),
+            )
+            .map_err(|error| Unsupported::new(error.message))?;
+            if !result.errors.is_empty() || !result.error_records.is_empty() {
+                return Err(Unsupported::new(
+                    "Select-String source requires diagnostic-free input",
+                ));
+            }
         }
         if let Some(encoding) = args.named.get("encoding") {
             let encoding = static_string(encoding)
@@ -3017,6 +3148,30 @@ impl Validator<'_> {
             }
         }
         match name.as_str() {
+            "sort-object" | "measure-object"
+                if name == "sort-object"
+                    || ["sum", "minimum", "maximum", "average"]
+                        .iter()
+                        .any(|key| args.literal_flag(key)) =>
+            {
+                let empty = Value::Array(Vec::new());
+                let values = prove_transform_command(
+                    command,
+                    proven_input.or_else(|| (!piped).then_some(&empty)),
+                    self.context,
+                    &self.constants,
+                )?;
+                Ok(if name == "sort-object" {
+                    input
+                } else {
+                    value_shape(&values)
+                })
+            }
+            "select-object" if calculated => {
+                let values =
+                    prove_transform_command(command, proven_input, self.context, &self.constants)?;
+                Ok(value_shape(&values))
+            }
             "where-object" | "foreach-object" => {
                 let block = args
                     .named
@@ -3029,7 +3184,10 @@ impl Validator<'_> {
                     .or_else(|| args.positional.first().copied());
                 let result = if let Some(Expr::Block(script)) = block {
                     if name == "where-object"
-                        && (args.named.keys().any(|name| name != "filterscript")
+                        && (args
+                            .named
+                            .keys()
+                            .any(|name| name != "filterscript" && name != "inputobject")
                             || !args.switches.is_empty()
                             || args.positional.len()
                                 > usize::from(!args.named.contains_key("filterscript")))
@@ -3122,7 +3280,7 @@ impl Validator<'_> {
             } else {
                 Shape::PathRecord
             }),
-            "select-string" => Ok(if args.literal_flag("quiet") {
+            "select-string" => Ok(if args.literal_flag("quiet") || args.literal_flag("raw") {
                 Shape::Scalar
             } else {
                 Shape::MatchRecord
@@ -3481,6 +3639,186 @@ fn child_scope_constants(
             .map(|(key, value)| (key.clone(), value.clone())),
     );
     before
+}
+
+fn has_calculation(expr: &Expr) -> bool {
+    match expr {
+        Expr::Hashtable(_) => true,
+        Expr::Array(values) => values.iter().any(has_calculation),
+        _ => false,
+    }
+}
+
+fn calculation_blocks<'a>(expr: &'a Expr, blocks: &mut Vec<&'a Script>) -> Result<(), Unsupported> {
+    fn pure(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal(_) | Expr::Variable(Variable::Local(_)) => true,
+            Expr::Member(value, _) | Expr::Unary(_, value) => pure(value),
+            Expr::Index(left, right) | Expr::Binary(left, _, right) => {
+                !expr_has_regex(expr) && pure(left) && pure(right)
+            }
+            Expr::Array(values) => values.iter().all(pure),
+            Expr::Interpolated(parts) => parts.iter().all(|part| match part {
+                StringPart::Text(_) => true,
+                StringPart::Expression(expr) => pure(expr),
+            }),
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::Array(values) => {
+            for value in values {
+                calculation_blocks(value, blocks)?;
+            }
+        }
+        Expr::Hashtable(fields) => {
+            for (key, value) in fields {
+                if matches!(key.to_ascii_lowercase().as_str(), "e" | "expression") {
+                    let Expr::Block(script) = value else {
+                        return Err(Unsupported::new(
+                            "calculated Expression must be a literal block",
+                        ));
+                    };
+                    if !matches!(script.statements.as_slice(), [Statement::Pipeline(pipeline)]
+                        if pipeline.redirections.is_empty()
+                            && matches!(pipeline.stages.as_slice(), [Stage::Expression(expr)] if pure(expr)))
+                    {
+                        return Err(Unsupported::new(
+                            "calculated properties require one pure expression",
+                        ));
+                    }
+                    blocks.push(script);
+                }
+            }
+        }
+        Expr::Literal(Value::String(_)) => {}
+        _ => {
+            return Err(Unsupported::new(
+                "calculated projections require literal property specifications",
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn proof_argument(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Value> {
+    match expr {
+        Expr::Block(script) => Some(Value::Block(script.clone())),
+        Expr::Array(values) => values
+            .iter()
+            .map(|expr| proof_argument(expr, constants))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Expr::Hashtable(fields) => fields
+            .iter()
+            .map(|(key, value)| Some((key.clone(), proof_argument(value, constants)?)))
+            .collect::<Option<BTreeMap<_, _>>>()
+            .map(Value::Record),
+        expr => constant_expr(expr, constants),
+    }
+}
+
+fn proof_arguments(
+    command: &Command,
+    constants: &BTreeMap<String, Value>,
+) -> Result<BoundArgs, Unsupported> {
+    let name = crate::intrinsics::canonical(&command.name);
+    let spec = crate::eval::spec(&name)
+        .or_else(|| crate::intrinsics::spec(&name))
+        .ok_or_else(|| Unsupported::new("unknown proof command"))?;
+    let args = bind(command, spec)?;
+    let mut bound = BoundArgs::default();
+    for expr in args.positional {
+        bound.positional.push(
+            proof_argument(expr, constants).ok_or_else(|| {
+                Unsupported::new("command arguments require a bounded value proof")
+            })?,
+        );
+    }
+    for (name, expr) in args.named {
+        bound.named.insert(
+            name,
+            proof_argument(expr, constants).ok_or_else(|| {
+                Unsupported::new("command arguments require a bounded value proof")
+            })?,
+        );
+    }
+    for name in args.switches {
+        bound.named.insert(name, Value::Bool(true));
+    }
+    Ok(bound)
+}
+
+fn prove_transform_command(
+    command: &Command,
+    input: Option<&Value>,
+    context: &Context,
+    constants: &BTreeMap<String, Value>,
+) -> Result<Value, Unsupported> {
+    let args = proof_arguments(command, constants)?;
+    let explicit_input = args
+        .get("inputobject")
+        .map(|value| Value::Array(vec![value.clone()]));
+    let input = explicit_input.as_ref().or(input);
+    let input =
+        input.ok_or_else(|| Unsupported::new("transform requires a bounded input-domain proof"))?;
+    proof_value_cost(input, MAX_PROOF_VALUE, 0)
+        .ok_or_else(|| Unsupported::new("transform proof value budget exceeded"))?;
+    let values = match input {
+        Value::Array(values) => values.as_slice(),
+        Value::NoOutput => &[],
+        value => std::slice::from_ref(value),
+    };
+    let name = crate::intrinsics::canonical(&command.name);
+    if matches!(name.as_str(), "sort-object" | "measure-object") {
+        if let Some(properties) = args.get("property").or_else(|| args.positional.first()) {
+            let properties = match properties {
+                Value::Array(values) => values.as_slice(),
+                value => std::slice::from_ref(value),
+            };
+            for property in properties {
+                let Value::String(property) = property else {
+                    return Err(Unsupported::new(
+                        "ordering/measurement properties require literal names",
+                    ));
+                };
+                if values
+                    .iter()
+                    .any(|value| !adapted_property_is_proven(value, property))
+                {
+                    return Err(Unsupported::new(
+                        "ordering/measurement property is outside the closed data model",
+                    ));
+                }
+            }
+        }
+    }
+    crate::eval::prove_transform(&name, &args, values, context, constants)
+        .map(Value::Array)
+        .map_err(|error| Unsupported::new(error.message))
+}
+
+fn prove_read_command(
+    command: &Command,
+    context: &Context,
+    constants: &BTreeMap<String, Value>,
+) -> Result<Value, Unsupported> {
+    let name = crate::intrinsics::canonical(&command.name);
+    if !matches!(name.as_str(), "get-content" | "get-childitem" | "get-item") {
+        return Err(Unsupported::new("proof command is not read-only"));
+    }
+    let args = proof_arguments(command, constants)?;
+    let result = crate::intrinsics::execute(&name, &args, &[], &mut context.clone())
+        .map_err(|error| Unsupported::new(error.message))?;
+    if !result.errors.is_empty() || !result.error_records.is_empty() {
+        return Err(Unsupported::new(
+            "content domain proof requires diagnostic-free input",
+        ));
+    }
+    let value = Value::Array(result.values);
+    proof_value_cost(&value, MAX_PROOF_VALUE, 0)
+        .ok_or_else(|| Unsupported::new("read proof value budget exceeded"))?;
+    Ok(value)
 }
 
 fn printable_match_input(value: &Value) -> bool {
@@ -5132,8 +5470,8 @@ mod tests {
             "$x=$env:UNKNOWN_NUMBER; $x + 1",
             "'café' -eq 'cafe'",
             "$env:UNKNOWN_STRING -gt 'x'",
-            "1,2 | Sort-Object",
-            "1,2 | Measure-Object -Sum | Select-Object -ExpandProperty Sum",
+            "1,'two' | Sort-Object",
+            "1,2 | Measure-Object -Average",
             "1,2 | ForEach-Object { Write-Output $_; 'effect' >> 'trace.txt' } | Select-Object -First 1",
             "$x=0; 1,2 | ForEach-Object { $x+=1 }; $x",
             "Get-Content 'not-read' | Select-String -SimpleMatch -Quiet -Pattern 'x'",

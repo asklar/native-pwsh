@@ -40,6 +40,9 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("simplematch", Switch),
                     ("casesensitive", Switch),
                     ("quiet", Switch),
+                    ("list", Switch),
+                    ("notmatch", Switch),
+                    ("raw", Switch),
                     ("encoding", Value),
                 ],
                 2,
@@ -142,11 +145,6 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
     }
     if name == "select-string" {
         matching_profile(context).map_err(unsupported)?;
-        if !flag(&args, "simplematch") {
-            return Err(Unsupported::new(
-                "Select-String requires literal -SimpleMatch",
-            ));
-        }
         if let Some(value) = arg(&args, "pattern")
             .or_else(|| args.positional.first())
             .filter(|value| !matches!(value, Value::NoOutput))
@@ -157,6 +155,19 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
                 return Err(Unsupported::new(
                     "Select-String supports printable ASCII and whitespace patterns only",
                 ));
+            }
+            if !flag(&args, "simplematch") {
+                for pattern in patterns {
+                    crate::operators::compile(
+                        &pattern,
+                        if flag(&args, "casesensitive") {
+                            BinaryOp::CMatch
+                        } else {
+                            BinaryOp::Match
+                        },
+                    )
+                    .map_err(unsupported)?;
+                }
             }
         }
     }
@@ -655,8 +666,13 @@ fn write_content(
 
 struct Matcher {
     patterns: Vec<String>,
+    regexes: Vec<regex::bytes::Regex>,
     case_sensitive: bool,
     quiet: bool,
+    list: bool,
+    not_match: bool,
+    raw: bool,
+    regex_work: usize,
     used: usize,
 }
 
@@ -666,45 +682,7 @@ fn match_text_profile(text: &str) -> bool {
 }
 
 fn matching_profile(context: &Context) -> Result<(), EngineError> {
-    for name in [
-        "DOTNET_SYSTEM_GLOBALIZATION_USENLS",
-        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT",
-    ] {
-        if context
-            .env(name)
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        {
-            return Err(EngineError::new(
-                "Select-String currently requires the en-US ICU globalization profile",
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetUserDefaultLocaleName(name: *mut u16, count: i32) -> i32;
-        }
-        let mut name = [0u16; 85];
-        // SAFETY: name points to a writable buffer of the supplied length.
-        let count = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
-        if count == 0
-            || String::from_utf16(&name[..count as usize - 1])
-                .map_or(true, |name| !name.eq_ignore_ascii_case("en-US"))
-        {
-            return Err(EngineError::new(
-                "Select-String currently requires the en-US user locale",
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err(EngineError::new(
-            "Select-String linguistic matching is currently Windows/en-US ICU only",
-        ))
-    }
+    crate::eval::validate_wildcard_profile(context)
 }
 
 impl Matcher {
@@ -730,18 +708,58 @@ impl Matcher {
             } else {
                 std::borrow::Cow::Owned(line.to_ascii_lowercase())
             };
-            let Some((start, matched)) = self
-                .patterns
-                .iter()
-                .find_map(|pattern| comparable.find(pattern).map(|start| (start, pattern.len())))
-            else {
-                continue;
+            if !self.regexes.is_empty() && (line.len() > 16 * 1024 || line.contains(['\r', '\n'])) {
+                return Err(EngineError::new(
+                    "regex line is outside the qualified bounded ASCII domain",
+                ));
+            }
+            if !self.regexes.is_empty() {
+                self.regex_work = self
+                    .regex_work
+                    .checked_add(
+                        self.patterns
+                            .iter()
+                            .map(|pattern| pattern.len().max(1))
+                            .sum::<usize>()
+                            .saturating_mul(line.len().max(1)),
+                    )
+                    .filter(|work| *work <= context.limits.max_steps)
+                    .ok_or_else(|| EngineError::new("Select-String regex step limit exceeded"))?;
+            }
+            let found = if self.regexes.is_empty() {
+                self.patterns.iter().find_map(|pattern| {
+                    comparable.find(pattern).map(|start| (start, pattern.len()))
+                })
+            } else {
+                self.regexes.iter().find_map(|pattern| {
+                    pattern
+                        .find(line.as_bytes())
+                        .map(|matched| (matched.start(), matched.len()))
+                })
             };
+            if found.is_some() == self.not_match {
+                continue;
+            }
             if self.quiet {
                 push_value(output, Value::Bool(true), 4, &mut self.used, context)?;
                 return Ok(true);
             }
-            let pattern = line[start..start + matched].to_owned();
+            if self.raw {
+                push_value(
+                    output,
+                    Value::String(line.into()),
+                    line.len(),
+                    &mut self.used,
+                    context,
+                )?;
+                if self.list && path != "InputStream" {
+                    break;
+                }
+                continue;
+            }
+            let pattern = found.map_or_else(String::new, |(start, length)| {
+                line[start..start + length].to_owned()
+            });
             let size = line.len() + path.len() + 24 + pattern.len();
             let fields = BTreeMap::from([
                 ("Line".into(), Value::String(line.into())),
@@ -760,6 +778,9 @@ impl Matcher {
                 &mut self.used,
                 context,
             )?;
+            if self.list && path != "InputStream" {
+                break;
+            }
         }
         Ok(false)
     }
@@ -770,11 +791,6 @@ fn select_string(
     input: &[Value],
     context: &Context,
 ) -> Result<CommandOutput, EngineError> {
-    if !flag(args, "simplematch") {
-        return Err(EngineError::new(
-            "Select-String requires -SimpleMatch; regular expressions are unsupported",
-        ));
-    }
     matching_profile(context)?;
     let encoding = encoding(args)?;
     let pattern = arg(args, "pattern")
@@ -795,15 +811,37 @@ fn select_string(
             "Select-String supports printable ASCII and whitespace only; other linguistic matching is unsupported",
         ));
     }
-    if !case_sensitive {
+    let regexes = if flag(args, "simplematch") {
+        Vec::new()
+    } else {
+        patterns
+            .iter()
+            .map(|pattern| {
+                crate::operators::compile(
+                    pattern,
+                    if case_sensitive {
+                        BinaryOp::CMatch
+                    } else {
+                        BinaryOp::Match
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if !case_sensitive && regexes.is_empty() {
         for pattern in &mut patterns {
             pattern.make_ascii_lowercase();
         }
     }
     let mut matcher = Matcher {
         patterns,
+        regexes,
         case_sensitive,
         quiet: flag(args, "quiet"),
+        list: flag(args, "list"),
+        not_match: flag(args, "notmatch"),
+        raw: flag(args, "raw"),
+        regex_work: 0,
         used: 0,
     };
     let mut output = CommandOutput::default();

@@ -1405,6 +1405,18 @@ struct ListingCollator {
     native: windows_icu::Collator,
 }
 
+pub(crate) fn ordering_keys(
+    values: &[String],
+    context: &Context,
+) -> Result<Vec<Vec<u8>>, EngineError> {
+    let collator = listing_profile(context)?;
+    let mut budget = ListingBudget::new(context);
+    values
+        .iter()
+        .map(|value| collator.sort_key(value, &mut budget))
+        .collect()
+}
+
 impl ListingCollator {
     fn sort_key(&self, name: &str, budget: &mut ListingBudget) -> Result<Vec<u8>, EngineError> {
         #[cfg(windows)]

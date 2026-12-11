@@ -59,6 +59,33 @@ fn compositional_streams_match_pinned_oracle_exactly() {
 }
 
 #[test]
+fn v1_cmdlet_cases_match_pinned_oracle() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    let mut failures = Vec::new();
+    for case in cases().iter().filter(|case| {
+        case.id.starts_with("v1-")
+            || matches!(
+                case.id,
+                "sort-object-known-limitation"
+                    | "measure-sum-known-limitation"
+                    | "fallback-select-calculated-property"
+                    | "fallback-where-presence-set"
+            )
+    }) {
+        let actual = sandbox.run(executable, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        if let Err(error) = compare(case, &actual, &expected) {
+            failures.push(error);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
 fn integrated_parity_cases_match_pwsh_without_fallback_masking() {
     let native = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").unwrap_or_else(|| "pwsh".into());

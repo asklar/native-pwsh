@@ -26,7 +26,7 @@ fn excluded() -> EngineError {
     EngineError::new("regex requires the qualified ASCII pattern/input domain")
 }
 
-fn compile(pattern: &str, operator: BinaryOp) -> Result<Regex, EngineError> {
+pub(crate) fn compile(pattern: &str, operator: BinaryOp) -> Result<Regex, EngineError> {
     if pattern.len() > 1024 || !pattern.is_ascii() {
         return Err(excluded());
     }

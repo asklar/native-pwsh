@@ -24,6 +24,8 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
             "where-object" => (
                 &[
                     ("filterscript", Value),
+                    ("inputobject", Value),
+                    ("not", Switch),
                     ("match", Switch),
                     ("notmatch", Switch),
                     ("cmatch", Switch),
@@ -65,6 +67,7 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("property", Value),
                     ("expandproperty", Value),
                     ("first", Value),
+                    ("inputobject", Value),
                 ],
                 1,
             ),
@@ -73,10 +76,22 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("property", Value),
                     ("stable", Switch),
                     ("descending", Switch),
+                    ("unique", Switch),
+                    ("inputobject", Value),
                 ],
                 1,
             ),
-            "measure-object" => (&[("property", Value), ("sum", Switch)], 1),
+            "measure-object" => (
+                &[
+                    ("property", Value),
+                    ("sum", Switch),
+                    ("minimum", Switch),
+                    ("maximum", Switch),
+                    ("average", Switch),
+                    ("inputobject", Value),
+                ],
+                1,
+            ),
             "write-error" => (&[("message", Value), ("erroraction", Value)], 1),
             _ => return None,
         };
@@ -468,7 +483,9 @@ impl Evaluator<'_> {
             let value = self
                 .adapted_property(item, &property)?
                 .unwrap_or(Value::Null);
-            let matches = if crate::operators::is_regex(operator) {
+            let matches = if where_presence(args) {
+                truth(&value) != args.flag("not")
+            } else if crate::operators::is_regex(operator) {
                 truth(&self.test_regex(&value, operator, &needle)?)
             } else if matches!(operator, BinaryOp::Is | BinaryOp::IsNot) {
                 truth(&crate::operators::type_test(&value, operator, &needle)?)
@@ -1360,6 +1377,16 @@ impl Evaluator<'_> {
     ) -> Result<(CommandOutput, Flow), EngineError> {
         let mut result = CommandOutput::default();
         let mut flow = Flow::Next;
+        let input = if matches!(
+            name,
+            "where-object" | "select-object" | "sort-object" | "measure-object"
+        ) {
+            args.get("inputobject")
+                .map(std::slice::from_ref)
+                .unwrap_or(input)
+        } else {
+            input
+        };
         match name {
             "write-output" => {
                 let values = if let Some(value) = args.get("inputobject") {
@@ -1398,7 +1425,12 @@ impl Evaluator<'_> {
                         "FilterScript accepts one positional block",
                     ));
                 }
-                if name == "where-object" && args.named.keys().any(|name| name != "filterscript") {
+                if name == "where-object"
+                    && args
+                        .named
+                        .keys()
+                        .any(|name| name != "filterscript" && name != "inputobject")
+                {
                     return Err(EngineError::new(
                         "FilterScript cannot be combined with property operators",
                     ));
@@ -1448,7 +1480,7 @@ impl Evaluator<'_> {
                 if first < 0 {
                     return Err(EngineError::new("First must be nonnegative"));
                 }
-                let properties = self.properties(args)?;
+                let properties = selection_properties(args)?;
                 if args.get("expandproperty").is_some() && !properties.is_empty() {
                     return Err(EngineError::new(
                         "combined Property and ExpandProperty is unsupported",
@@ -1481,18 +1513,34 @@ impl Evaluator<'_> {
                     } else {
                         let mut fields = BTreeMap::new();
                         let mut property_order = Vec::new();
-                        for name in &properties {
+                        for (name, calculation) in &properties {
                             self.reserve(
                                 0,
                                 name.len()
                                     .checked_mul(2)
                                     .ok_or_else(|| EngineError::new("display size overflow"))?,
                             )?;
-                            let resolved = projection_property_name(item, name);
-                            fields.insert(
-                                resolved.clone(),
-                                self.adapted_property(item, name)?.unwrap_or(Value::Null),
-                            );
+                            let resolved = if calculation.is_some() {
+                                name.clone()
+                            } else {
+                                projection_property_name(item, name)
+                            };
+                            let value = if let Some(script) = calculation {
+                                let item = self.clone_value(item)?;
+                                let run = self.callback(script, item)?;
+                                if !run.errors.is_empty() || !matches!(run.flow, Flow::Next) {
+                                    return Err(EngineError::new(
+                                        "calculated property failed its pure expression contract",
+                                    ));
+                                }
+                                match collapse(run.values) {
+                                    Value::NoOutput => Value::Null,
+                                    value => value,
+                                }
+                            } else {
+                                self.adapted_property(item, name)?.unwrap_or(Value::Null)
+                            };
+                            fields.insert(resolved.clone(), value);
                             property_order.push(resolved);
                         }
                         let order_bytes = property_order.iter().try_fold(
@@ -1515,55 +1563,24 @@ impl Evaluator<'_> {
                 }
             }
             "sort-object" => {
-                let properties = self.properties(args)?;
-                if properties.len() > 1 {
-                    return Err(EngineError::new("only one sort property is supported"));
-                }
-                let mut keyed = Vec::new();
-                for item in input
-                    .iter()
-                    .filter(|value| !matches!(value, Value::Null | Value::NoOutput))
-                {
-                    self.step()?;
-                    let key = if let Some(property) = properties.first() {
-                        self.adapted_property(item, property)?
-                            .unwrap_or(Value::Null)
-                    } else {
-                        self.clone_value(item)?
-                    };
-                    sort_key(&key)?;
-                    keyed.push((key, self.clone_value(item)?));
-                }
-                if let Some((first, _)) = keyed
-                    .iter()
-                    .find(|(key, _)| !matches!(key, Value::Null | Value::NoOutput))
-                {
-                    for (key, _) in &keyed {
-                        compare(first, key)?;
-                    }
-                }
-                let comparison_budget = keyed
+                let columns = property_names(args)?.len().max(1);
+                let comparison_budget = input
                     .len()
                     .checked_mul(
-                        usize::try_from(usize::BITS - keyed.len().leading_zeros())
+                        usize::try_from(usize::BITS - input.len().leading_zeros())
                             .unwrap_or(usize::MAX),
                     )
+                    .and_then(|work| work.checked_mul(columns))
                     .ok_or_else(|| EngineError::new("sort step limit exceeded"))?;
                 self.steps = self
                     .steps
                     .checked_add(comparison_budget)
                     .filter(|steps| *steps <= self.context.limits.max_steps)
                     .ok_or_else(|| EngineError::new("sort step limit exceeded"))?;
-                // Stable sorting is intentional even when the caller does not require stability.
-                keyed.sort_by(|(left, _), (right, _)| {
-                    let order = compare(left, right).unwrap_or(Ordering::Equal);
-                    if args.flag("descending") {
-                        order.reverse()
-                    } else {
-                        order
-                    }
-                });
-                result.values = keyed.into_iter().map(|(_, item)| item).collect();
+                for item in input {
+                    self.account(item)?;
+                }
+                result.values = ordered_values(args, input, self.context)?;
             }
             "measure-object" => {
                 let properties = self.properties(args)?;
@@ -1572,6 +1589,8 @@ impl Evaluator<'_> {
                 }
                 let mut count = 0i64;
                 let mut sum = 0i64;
+                let mut minimum = None;
+                let mut maximum = None;
                 for item in input {
                     self.step()?;
                     let value = if let Some(property) = properties.first() {
@@ -1588,23 +1607,42 @@ impl Evaluator<'_> {
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| EngineError::new("count overflow"))?;
-                    if args.flag("sum") {
+                    if args.flag("sum")
+                        || args.flag("minimum")
+                        || args.flag("maximum")
+                        || args.flag("average")
+                    {
                         if matches!(value, Value::Null | Value::NoOutput) {
                             continue;
                         }
                         // Keep this profile integer-only rather than silently round a Double.
-                        let number = integer(&value)?;
-                        if number.unsigned_abs() > (1u64 << 53) {
+                        let number = match &value {
+                            Value::Int(number) => *number,
+                            Value::Bool(value) => i64::from(*value),
+                            Value::String(text) => integral_text(text)?.ok_or_else(|| {
+                                EngineError::new("measure input requires integral decimal text")
+                            })?,
+                            _ => {
+                                return Err(EngineError::new(
+                                    "measure input requires primitive integral numbers",
+                                ))
+                            }
+                        };
+                        if i32::try_from(number).is_err() {
                             return Err(EngineError::new(
-                                "Sum input exceeds exact Double integer range",
+                                "measure input exceeds the qualified Int32-exact Double domain",
                             ));
                         }
                         sum = sum
                             .checked_add(number)
                             .ok_or_else(|| EngineError::new("sum overflow"))?;
-                        if sum.unsigned_abs() > (1u64 << 53) {
-                            return Err(EngineError::new("Sum exceeds exact Double integer range"));
+                        if i32::try_from(sum).is_err() {
+                            return Err(EngineError::new(
+                                "measure sum exceeds the qualified Int32-exact Double domain",
+                            ));
                         }
+                        minimum = Some(minimum.map_or(number, |old: i64| old.min(number)));
+                        maximum = Some(maximum.map_or(number, |old: i64| old.max(number)));
                     }
                 }
                 if !properties.is_empty() && count == 0 {
@@ -1623,9 +1661,33 @@ impl Evaluator<'_> {
                         Value::Null
                     },
                 );
-                fields.insert("Average".into(), Value::Null);
-                fields.insert("Maximum".into(), Value::Null);
-                fields.insert("Minimum".into(), Value::Null);
+                if args.flag("average") && count != 0 && sum % count != 0 {
+                    return Err(EngineError::new(
+                        "fractional averages require a floating-point value model",
+                    ));
+                }
+                fields.insert(
+                    "Average".into(),
+                    if args.flag("average") && count != 0 {
+                        Value::Int(sum / count)
+                    } else {
+                        Value::Null
+                    },
+                );
+                fields.insert(
+                    "Maximum".into(),
+                    maximum
+                        .filter(|_| args.flag("maximum"))
+                        .map(Value::Int)
+                        .unwrap_or(Value::Null),
+                );
+                fields.insert(
+                    "Minimum".into(),
+                    minimum
+                        .filter(|_| args.flag("minimum"))
+                        .map(Value::Int)
+                        .unwrap_or(Value::Null),
+                );
                 fields.insert("StandardDeviation".into(), Value::Null);
                 fields.insert(
                     "Property".into(),
@@ -1693,6 +1755,56 @@ impl Output for NativeOutput<'_> {
     }
 }
 
+fn selection_properties(args: &BoundArgs) -> Result<Vec<(String, Option<Script>)>, EngineError> {
+    let Some(value) = args.get("property").or_else(|| args.positional.first()) else {
+        return Ok(Vec::new());
+    };
+    let values = match value {
+        Value::Array(values) => values.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    let mut result = Vec::new();
+    for value in values {
+        let property = match value {
+            Value::String(name) if !name.is_empty() && !name.contains(['*', '?', '[']) => {
+                (name.clone(), None)
+            }
+            Value::Record(fields) => {
+                let mut name = None;
+                let mut expression = None;
+                for (key, value) in fields {
+                    match key.to_ascii_lowercase().as_str() {
+                        "n" | "name" | "l" | "label" if name.is_none() => name = Some(value),
+                        "e" | "expression" if expression.is_none() => expression = Some(value),
+                        _ => return Err(EngineError::new("unsupported calculated property key")),
+                    }
+                }
+                let (Some(Value::String(name)), Some(Value::Block(script))) = (name, expression)
+                else {
+                    return Err(EngineError::new(
+                        "calculated properties require Name and a literal Expression block",
+                    ));
+                };
+                if name.is_empty() || !name.is_ascii() {
+                    return Err(EngineError::new(
+                        "calculated property names must be nonempty ASCII",
+                    ));
+                }
+                (name.clone(), Some(script.clone()))
+            }
+            _ => return Err(EngineError::new("unsupported projection property")),
+        };
+        if result
+            .iter()
+            .any(|(name, _): &(String, Option<Script>)| name.eq_ignore_ascii_case(&property.0))
+        {
+            return Err(EngineError::new("duplicate projection property names"));
+        }
+        result.push(property);
+    }
+    Ok(result)
+}
+
 pub(crate) fn where_filter(args: &BoundArgs) -> Result<(String, BinaryOp, Value), EngineError> {
     if args.get("filterscript").is_some() {
         return Err(EngineError::new(
@@ -1704,6 +1816,17 @@ pub(crate) fn where_filter(args: &BoundArgs) -> Result<(String, BinaryOp, Value)
         .get("property")
         .or_else(|| positional.next())
         .ok_or_else(|| EngineError::new("Where-Object requires Property"))?;
+    if where_presence(args) {
+        let Value::String(property) = property else {
+            return Err(EngineError::new("Property must be a string"));
+        };
+        if property.is_empty() || property.contains(['*', '?', '[']) {
+            return Err(EngineError::new(
+                "wildcard or empty Property is unsupported",
+            ));
+        }
+        return Ok((property.clone(), BinaryOp::Eq, Value::Bool(true)));
+    }
     let value = args
         .get("value")
         .or_else(|| positional.next())
@@ -1767,6 +1890,16 @@ pub(crate) fn where_filter(args: &BoundArgs) -> Result<(String, BinaryOp, Value)
         selected.ok_or_else(|| EngineError::new("Where-Object requires an operator"))?,
         value.clone(),
     ))
+}
+
+pub(crate) fn where_presence(args: &BoundArgs) -> bool {
+    args.named
+        .keys()
+        .all(|key| key == "property" || key == "not" || key == "inputobject")
+        && args
+            .get("not")
+            .is_none_or(|value| matches!(value, Value::Bool(true)))
+        && args.positional.len() == usize::from(args.get("property").is_none())
 }
 
 pub(crate) fn where_membership_filter(
@@ -2440,30 +2573,151 @@ fn property_names(args: &BoundArgs) -> Result<Vec<String>, EngineError> {
         .collect()
 }
 
-fn sort_key(value: &Value) -> Result<(), EngineError> {
-    match value {
-        Value::Null | Value::NoOutput | Value::Int(_) | Value::Bool(_) => Ok(()),
-        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_alphanumeric()) => Ok(()),
-        _ => Err(EngineError::new(
-            "sorting requires homogeneous integers, Booleans or ASCII alphanumeric strings",
-        )),
+fn ordered_values(
+    args: &BoundArgs,
+    input: &[Value],
+    context: &Context,
+) -> Result<Vec<Value>, EngineError> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key {
+        Null,
+        Integer(i64),
+        Boolean(bool),
+        Text(Vec<u8>),
     }
+    let properties = property_names(args)?;
+    let rows = input
+        .iter()
+        .filter(|value| !matches!(value, Value::Null | Value::NoOutput))
+        .collect::<Vec<_>>();
+    let key_count = rows.len().saturating_mul(properties.len().max(1));
+    if key_count > context.limits.max_values {
+        return Err(EngineError::new("sort key count limit exceeded"));
+    }
+    let mut retained = key_count
+        .saturating_mul(std::mem::size_of::<Key>())
+        .saturating_add(
+            rows.len()
+                .saturating_mul(std::mem::size_of::<Vec<Key>>() + std::mem::size_of::<usize>()),
+        );
+    if retained > context.limits.max_output_bytes {
+        return Err(EngineError::new("sort key byte limit exceeded"));
+    }
+    let mut keys: Vec<Vec<Key>> = (0..rows.len()).map(|_| Vec::new()).collect();
+    for column in 0..properties.len().max(1) {
+        let values = rows
+            .iter()
+            .map(|row| match properties.get(column) {
+                Some(property) => adapted_membership_property(row, property),
+                None => Ok((*row).clone()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut kind = None;
+        let mut texts = Vec::new();
+        for value in &values {
+            context.check_cancelled()?;
+            let next = match value {
+                Value::Null | Value::NoOutput => continue,
+                Value::Int(_) => 0,
+                Value::Bool(_) => 1,
+                Value::String(text) => {
+                    texts.push(text.clone());
+                    2
+                }
+                _ => return Err(EngineError::new("sort keys must be primitive scalars")),
+            };
+            if kind.replace(next).is_some_and(|kind| kind != next) {
+                return Err(EngineError::new(
+                    "sort keys must have homogeneous types per property",
+                ));
+            }
+        }
+        let text_keys = if texts.is_empty() {
+            Vec::new()
+        } else {
+            crate::intrinsics::filesystem::ordering_keys(&texts, context)?
+        };
+        retained = text_keys.iter().try_fold(retained, |used, key| {
+            used.checked_add(key.len())
+                .filter(|used| *used <= context.limits.max_output_bytes)
+                .ok_or_else(|| EngineError::new("sort key byte limit exceeded"))
+        })?;
+        let mut text_keys = text_keys.into_iter();
+        for (row, value) in values.into_iter().enumerate() {
+            keys[row].push(match value {
+                Value::Null | Value::NoOutput => Key::Null,
+                Value::Int(value) => Key::Integer(value),
+                Value::Bool(value) => Key::Boolean(value),
+                Value::String(_) => Key::Text(text_keys.next().expect("one key per text")),
+                _ => unreachable!(),
+            });
+        }
+    }
+    let mut indices = (0..rows.len()).collect::<Vec<_>>();
+    indices.sort_by(|left, right| {
+        let order = keys[*left].cmp(&keys[*right]);
+        if args.flag("descending") {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+    if !properties.is_empty()
+        && !args.flag("stable")
+        && !args.flag("unique")
+        && indices
+            .windows(2)
+            .any(|pair| keys[pair[0]] == keys[pair[1]] && rows[pair[0]] != rows[pair[1]])
+    {
+        return Err(EngineError::new(
+            "observable equal property keys require -Stable or -Unique",
+        ));
+    }
+    if args.flag("unique") {
+        indices.dedup_by(|right, left| keys[*right] == keys[*left]);
+    }
+    context.check_cancelled()?;
+    Ok(indices
+        .into_iter()
+        .map(|index| rows[index].clone())
+        .collect())
 }
 
-fn compare(left: &Value, right: &Value) -> Result<Ordering, EngineError> {
-    match (left, right) {
-        (Value::Null | Value::NoOutput, Value::Null | Value::NoOutput) => Ok(Ordering::Equal),
-        (Value::Null | Value::NoOutput, _) => Ok(Ordering::Less),
-        (_, Value::Null | Value::NoOutput) => Ok(Ordering::Greater),
-        (Value::Int(left), Value::Int(right)) => Ok(left.cmp(right)),
-        (Value::Bool(left), Value::Bool(right)) => Ok(left.cmp(right)),
-        (Value::String(left), Value::String(right)) if left.is_ascii() && right.is_ascii() => {
-            Ok(left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()))
-        }
-        _ => Err(EngineError::new(
-            "unsupported comparison operand types or culture-sensitive strings",
-        )),
+pub(crate) fn prove_transform(
+    name: &str,
+    args: &BoundArgs,
+    input: &[Value],
+    context: &Context,
+    locals: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, EngineError> {
+    let mut context = context.clone();
+    let mut output = CapturedOutput::default();
+    let output_session = crate::formatter::OutputSession::new(&context);
+    let mut evaluator = Evaluator {
+        context: &mut context,
+        output: &mut output,
+        output_session,
+        locals: locals.clone(),
+        success: true,
+        last_exit: None,
+        steps: 0,
+        depth: 0,
+        block_depth: 0,
+        values: 0,
+        value_bytes: 0,
+    };
+    let (result, flow) = evaluator.transform(name, args, input)?;
+    if !result.errors.is_empty()
+        || !result.error_records.is_empty()
+        || !matches!(flow, Flow::Next)
+        || !output.stdout.is_empty()
+        || !output.stderr.is_empty()
+    {
+        return Err(EngineError::new(
+            "transform proof requires diagnostic-free pure output",
+        ));
     }
+    Ok(result.values)
 }
 
 fn scalar_order(left: &Value, right: &Value, sensitive: bool) -> Result<Ordering, EngineError> {
