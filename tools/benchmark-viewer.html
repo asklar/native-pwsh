@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native PowerShell benchmarks</title>
+<script>
+  (() => {
+    const param = new URLSearchParams(window.location.search).get("clawpilotTheme");
+    const theme =
+      param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --cp-bg: #f7f4ef;
+  --cp-bg-elevated: #fcfbf8;
+  --cp-surface: #ffffff;
+  --cp-surface-soft: #f5f5f5;
+  --cp-border: #dedede;
+  --cp-border-strong: #919191;
+  --cp-text: #242424;
+  --cp-text-muted: #5c5c5c;
+  --cp-text-soft: #6f6f6f;
+  --cp-accent: #b11f4b;
+  --cp-accent-hover: #9a1a41;
+  --cp-accent-soft: rgba(177, 31, 75, 0.08);
+  --cp-accent-fg: #ffffff;
+  --cp-success: #16a34a;
+  --cp-danger: #dc2626;
+  --cp-warning: #f59e0b;
+  --cp-link: #0078d4;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
+  --cp-overlay: rgba(255, 255, 255, 0.8);
+  --cp-panel: rgba(255, 255, 255, 0.86);
+  --cp-panel-strong: rgba(255, 255, 255, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.55);
+  --cp-highlight: rgba(177, 31, 75, 0.12);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --cp-bg: #3d3b3a;
+  --cp-bg-elevated: #343231;
+  --cp-surface: #292929;
+  --cp-surface-soft: #2e2e2e;
+  --cp-border: #474747;
+  --cp-border-strong: #5f5f5f;
+  --cp-text: #dedede;
+  --cp-text-muted: #919191;
+  --cp-text-soft: #b0b0b0;
+  --cp-accent: #fd8ea1;
+  --cp-accent-hover: #fb7b91;
+  --cp-accent-soft: rgba(253, 142, 161, 0.14);
+  --cp-accent-fg: #1a1a1a;
+  --cp-success: #4ade80;
+  --cp-danger: #f87171;
+  --cp-warning: #fbbf24;
+  --cp-link: #4da6ff;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  --cp-overlay: rgba(41, 41, 41, 0.88);
+  --cp-panel: rgba(41, 41, 41, 0.72);
+  --cp-panel-strong: rgba(41, 41, 41, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.04);
+  --cp-highlight: rgba(253, 142, 161, 0.12);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--cp-bg); color: var(--cp-text); font: 15px/1.5 "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, sans-serif; }
+main { max-width: 1500px; margin: auto; padding: 32px; }
+h1 { margin: 0 0 8px; font-size: 28px; } h2 { font-size: 18px; margin: 0 0 12px; }
+p { margin: 8px 0 16px; } .muted { color: var(--cp-text-muted); }
+.panel { background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 16px; padding: 20px; margin: 16px 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; }
+label { display: grid; gap: 4px; font-weight: 600; }
+input, select, button { font: inherit; color: var(--cp-text); background: var(--cp-bg-elevated); border: 1px solid var(--cp-border-strong); border-radius: 0.625rem; padding: 8px 12px; max-width: 100%; }
+button { cursor: pointer; } button:hover { border-color: var(--cp-accent); }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--cp-accent); outline-offset: 2px; }
+#drop { border: 2px dashed var(--cp-border-strong); } #drop.over { border-color: var(--cp-accent); background: var(--cp-accent-soft); }
+.cards { display: flex; gap: 16px; flex-wrap: wrap; }
+.card { flex: 1; min-width: 220px; background: var(--cp-surface-soft); border: 1px solid var(--cp-border); border-radius: 16px; padding: 16px; }
+.number { font-size: 24px; font-weight: 600; margin: 8px 0; }
+.scroll { overflow: auto; max-height: 65vh; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 10px 12px; border-bottom: 1px solid var(--cp-border); text-align: left; vertical-align: top; }
+th { position: sticky; top: 0; background: var(--cp-surface-soft); white-space: nowrap; }
+td:not(:first-child) { white-space: nowrap; } td:first-child { overflow-wrap: anywhere; min-width: 180px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 Consolas, "Courier New", Courier, monospace; }
+.error { color: var(--cp-danger); white-space: pre-wrap; } .badge { color: var(--cp-accent); font-weight: 600; }
+details { margin-top: 12px; } summary { cursor: pointer; font-weight: 600; }
+@media (max-width: 600px) { main { padding: 16px; } .panel { padding: 12px; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Native PowerShell benchmarks</h1>
+<p class="muted">Local, offline report viewer. Files stay in this browser; nothing is uploaded. Runs and execution routes are never silently pooled.</p>
+<section class="panel" id="drop">
+  <label>Open benchmark JSON or incremental JSONL files <input id="files" type="file" accept=".json,.jsonl" multiple></label>
+  <p class="muted">Or drop files here. Reopen an updated JSONL file to refresh a running benchmark. The final unterminated line is ignored only if it is incomplete.</p>
+  <p id="errors" class="error" role="alert"></p>
+</section>
+<section class="panel controls">
+  <label>Run <select id="run"><option value="">No reports loaded</option></select></label>
+  <label>Timing component <select id="metric">
+    <option value="total">Launch through completion (harness included)</option>
+    <option value="processCreatePlusRunExcludingExplicitSuspension">Creation + run, excluding measured suspension</option>
+    <option value="processCreation">Process creation</option>
+    <option value="suspendedContainmentBookkeeping">Suspended containment</option>
+    <option value="postResumeToCompletion">After resume through completion</option>
+  </select></label>
+  <label>Execution route <select id="route"><option value="">Both, shown separately</option><option value="native">Native</option><option value="fallback">Fallback</option></select></label>
+  <label>Find case / feature <input id="search" type="search" placeholder="Get-ChildItem, json, ..."></label>
+  <label>Sort <select id="sort"><option value="id">Case</option><option value="delta">Largest engine overhead</option><option value="engine">Slowest engine</option><option value="ratio">Largest pwsh / engine ratio</option></select></label>
+</section>
+<p id="state" class="badge" aria-live="polite"></p>
+<section id="summary" class="cards"></section>
+<section class="panel">
+  <h2>Interpretation</h2>
+  <p>Each aggregate is the arithmetic mean of the displayed, paired per-case medians, with one vote per case—not pooled samples, a workload-weighted speedup, or an overall p95. Failed or missing paired measurements are excluded, never converted to zero. Sample counts and exclusions are shown explicitly. A timing subtraction is not pure engine startup.</p>
+  <p class="muted">Per-case p95 requires at least 20 recorded samples. Twenty samples still give a coarse tail estimate. Native-only test counts measure synthetic forms, not real agent coverage. Consult the run metadata for cache, fixture, build and host-contention conditions.</p>
+  <details><summary>Run metadata</summary><pre id="metadata"></pre></details>
+</section>
+<section class="panel scroll">
+<table><thead><tr><th>Case / feature</th><th>Route / correctness</th><th>Engine median ms</th><th>pwsh median ms</th><th>Engine − pwsh ms</th><th>pwsh / engine</th><th>Samples engine / pwsh</th><th>p95 ms engine / pwsh</th></tr></thead><tbody id="rows"></tbody></table>
+</section>
+</main>
+<script id="benchmark-core">
+(() => {
+  "use strict";
+  const finite = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  function validate(report) {
+    if (!report || report.schema !== "native-pwsh-command-benchmark-v1" || !Array.isArray(report.cases))
+      throw new Error("Not a native-pwsh command benchmark report.");
+    const ids = new Set();
+    for (const row of report.cases) {
+      if (!row || typeof row.id !== "string" || ids.has(row.id))
+        throw new Error("Missing or duplicate benchmark case ID.");
+      ids.add(row.id);
+      if (!["native", "fallback"].includes(row.expectedEngineRoute) || !["passed", "failed"].includes(row.status))
+        throw new Error(`Unknown route or correctness state in ${row.id}.`);
+    }
+    return report;
+  }
+  function parse(text) {
+    const clean = text.replace(/^\uFEFF/, "");
+    try { return { report: validate(JSON.parse(clean)), partial: false }; }
+    catch (error) {
+      if (!clean.trim().startsWith("{")) throw error;
+      try { JSON.parse(clean); } catch { /* A JSONL stream may contain multiple objects. */ }
+    }
+    const lines = clean.split("\n");
+    const records = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
+      try { records.push(JSON.parse(lines[i])); }
+      catch {
+        if (i === lines.length - 1 && !clean.endsWith("\n")) break;
+        throw new Error(`Invalid JSONL record on line ${i + 1}.`);
+      }
+    }
+    if (!records.length || records[0].schema !== "native-pwsh-benchmark-progress-v1" || records[0].event !== "runStarted")
+      throw new Error("Expected a complete benchmark report or a JSONL runStarted record.");
+    const start = records[0];
+    const cases = [];
+    let completed = null;
+    for (const record of records.slice(1)) {
+      if (record.schema !== start.schema || completed) throw new Error("Mixed or trailing benchmark runs.");
+      if (record.event === "caseCompleted") cases.push(record.case);
+      else if (record.event === "runCompleted" && record.report) completed = record.report;
+      else throw new Error("Unexpected progress record.");
+    }
+    const partial = { ...start, schema: "native-pwsh-command-benchmark-v1", cases };
+    validate(partial);
+    if (completed) {
+      validate(completed);
+      if (JSON.stringify(completed.cases) !== JSON.stringify(cases)) throw new Error("Final report differs from completed-case progress.");
+    }
+    return { report: completed || partial, partial: !completed };
+  }
+  function measurement(row, backend, metric) {
+    const root = row[backend];
+    const point = metric === "total" ? root : root?.components?.[metric];
+    if (row.status !== "passed" || !point || !Number.isInteger(point.samples) || point.samples < 1 ||
+        !finite(point.medianLaunchToCompletionMs)) return null;
+    return { median: point.medianLaunchToCompletionMs, samples: point.samples,
+      p95: point.samples >= 20 && finite(point.p95LaunchToCompletionMs) ? point.p95LaunchToCompletionMs : null };
+  }
+  function aggregate(rows, metric) {
+    const result = [];
+    for (const route of ["native", "fallback"]) {
+      const selected = rows.filter(row => row.expectedEngineRoute === route);
+      if (!selected.length) continue;
+      const pairs = selected.map(row => [measurement(row, "engine", metric), measurement(row, "pwsh", metric)])
+        .filter(pair => pair.every(Boolean));
+      const mean = index => pairs.length ? pairs.reduce((sum, pair) => sum + pair[index].median, 0) / pairs.length : null;
+      const engine = mean(0), pwsh = mean(1);
+      const samples = index => [...new Set(pairs.map(pair => pair[index].samples))].sort((a,b) => a-b);
+      result.push({ route, cases: selected.length, pairedCases: pairs.length, excluded: selected.length - pairs.length,
+        engine, pwsh, ratio: engine !== null && engine > 0 ? pwsh / engine : null,
+        delta: engine !== null ? engine - pwsh : null, engineSamples: samples(0), pwshSamples: samples(1) });
+    }
+    return result;
+  }
+  const api = { parse, validate, measurement, aggregate };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  if (typeof document === "undefined") return;
+  const $ = id => document.getElementById(id);
+  const runs = new Map();
+  const number = value => value === null || !Number.isFinite(value) ? "—" : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const element = (tag, text, className) => {
+    const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node;
+  };
+  function render() {
+    const loaded = runs.get($("run").value);
+    $("rows").replaceChildren(); $("summary").replaceChildren(); $("metadata").textContent = ""; $("state").textContent = "";
+    if (!loaded) return;
+    const { report, partial } = loaded;
+    const query = $("search").value.toLocaleLowerCase();
+    const metric = $("metric").value;
+    const rows = report.cases.filter(row => (!$("route").value || row.expectedEngineRoute === $("route").value) &&
+      `${row.id} ${row.feature || ""}`.toLocaleLowerCase().includes(query));
+    $("state").textContent = `${partial ? "INCOMPLETE RUN: only completed cases are available" : "Completed report"} · ${rows.length} displayed / ${report.cases.length} recorded cases`;
+    const { cases, ...metadata } = report;
+    $("metadata").textContent = JSON.stringify(metadata, null, 2);
+    for (const group of aggregate(rows, metric)) {
+      const card = element("section", "", "card");
+      card.append(element("h2", group.route === "native" ? "Native execution" : "Fallback through pwsh"),
+        element("div", `${number(group.engine)} ms / ${number(group.pwsh)} ms`, "number"),
+        element("p", "Engine / pwsh · mean of case medians"),
+        element("p", `${group.pairedCases} paired cases; ${group.excluded} excluded`),
+        element("p", `Samples per case: engine ${group.engineSamples.join(", ") || "unavailable"}; pwsh ${group.pwshSamples.join(", ") || "unavailable"}`),
+        element("p", `pwsh / engine: ${number(group.ratio)}× · engine − pwsh: ${number(group.delta)} ms`));
+      $("summary").append(card);
+    }
+    function sortValue(row) {
+      const a = measurement(row, "engine", metric), b = measurement(row, "pwsh", metric);
+      if (!a || !b) return -Infinity;
+      return $("sort").value === "ratio" ? (a.median > 0 ? b.median / a.median : -Infinity) :
+        $("sort").value === "engine" ? a.median : a.median - b.median;
+    }
+    rows.sort((a,b) => $("sort").value === "id" ? a.id.localeCompare(b.id) : sortValue(b)-sortValue(a) || a.id.localeCompare(b.id));
+    for (const row of rows) {
+      const a = measurement(row, "engine", metric), b = measurement(row, "pwsh", metric);
+      const tr = document.createElement("tr"), name = document.createElement("td");
+      name.append(element("strong", row.id), element("div", row.feature || "", "muted"));
+      if (row.source || row.error) {
+        const detail = document.createElement("details"); detail.append(element("summary", "Source / error"),
+          element("pre", [row.source, row.error].filter(Boolean).join("\n\n"))); name.append(detail);
+      }
+      tr.append(name);
+      const cells = [`${row.expectedEngineRoute} / ${row.status}`, number(a?.median ?? null), number(b?.median ?? null),
+        number(a && b ? a.median-b.median : null), number(a && b && a.median > 0 ? b.median/a.median : null),
+        `${a?.samples ?? "—"} / ${b?.samples ?? "—"}`, `${number(a?.p95 ?? null)} / ${number(b?.p95 ?? null)}`];
+      for (const text of cells) tr.append(element("td", text));
+      $("rows").append(tr);
+    }
+  }
+  async function load(files) {
+    $("errors").textContent = "";
+    for (const file of files) {
+      try {
+        if (file.size > 64 * 1024 * 1024) throw new Error("Report exceeds the 64 MiB viewer limit.");
+        const loaded = parse(await file.text());
+        runs.set(file.name, loaded);
+        let option = [...$("run").options].find(option => option.value === file.name);
+        if (!option) { option = element("option", file.name); option.value = file.name; $("run").append(option); }
+        $("run").value = file.name;
+      } catch(error) { $("errors").append(element("div", `${file.name}: ${error.message}`)); }
+    }
+    render();
+  }
+  $("files").addEventListener("change", event => load(event.target.files));
+  for (const id of ["run", "metric", "route", "sort"]) $(id).addEventListener("change", render);
+  $("search").addEventListener("input", render);
+  $("drop").addEventListener("dragover", event => { event.preventDefault(); $("drop").classList.add("over"); });
+  $("drop").addEventListener("dragleave", () => $("drop").classList.remove("over"));
+  $("drop").addEventListener("drop", event => { event.preventDefault(); $("drop").classList.remove("over"); load(event.dataTransfer.files); });
+})();
+</script>
+</body>
+</html>

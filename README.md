@@ -5,6 +5,53 @@ with whole-invocation delegation to real PowerShell for unsupported source.
 It is not a replacement for `pwsh`, a security sandbox, or a claim of measured
 workload coverage. Development is Windows-first.
 
+## Why use it? Measured performance
+
+The native path avoids loading .NET for supported invocations. Unsupported
+invocations still start real pwsh, so both native benefit and fallback cost
+matter. Measurements must identify the exact engine revision, oracle, harness,
+case counts and samples; correctness success alone is not a speed result.
+
+The latest complete 20-sample run measured the **initial published baseline**
+`5ac4c51998f3dcda8af718fba019eb6694d56f88`, not the current implementation:
+
+| Execution route | Synthetic cases | Samples per case/backend | native-pwsh | Direct pwsh |
+|---|---:|---:|---:|---:|
+| Native execution | 160 | 20 | 173.7 ms | 1,256.6 ms |
+| Delegated to pwsh | 24 | 20 | 1,890.9 ms | 1,681.4 ms |
+
+Values are equally weighted arithmetic means of per-case median process
+launch-through-completion times, not an observed agent-workload distribution.
+All 184 cases passed exact output/status/fixture comparisons; 3,680 timed
+measurements were recorded per backend. Native cases were 7.23 times faster
+by this aggregate; delegation cost approximately 210 ms more than direct pwsh.
+
+**Historical harness limitation:** that run included an expensive system-wide
+thread lookup before resuming each contained child. The current engine and
+harness use Rust 1.100's direct initial-thread handle instead. A separate
+20-sample encoded-command experiment with the same updated harness reduced
+that case's wrapper-minus-direct-pwsh median from 217 ms to 129 ms; it is not
+a replacement full-suite aggregate. Parallel development also shared the
+machine during part of the full baseline run. Neither result is an idle-host,
+cold-cache, pure-startup or real-agent-coverage claim.
+
+The current 302-case benchmark run was a one-sample-per-case correctness smoke,
+not new latency-distribution evidence. The next complete measurement will
+replace the headline table only after the integrated v1 implementation passes
+qualification and all concurrent builds/tests finish. Results must never be
+silently relabelled as belonging to a newer build.
+
+The oracle was pwsh 7.7.1, .NET 11.0.1, Windows x64, en-US. Fixtures were freshly
+seeded under TEMP for each launch; OS caches were not flushed and persistent
+PowerShell module-analysis-cache reuse was disabled. Setup, snapshots and
+cleanup were outside timing. Both total and explicit timing components are
+recorded by the benchmark. See the commands below to reproduce the experiment.
+Generate an evidence-linked Markdown summary from a completed report with
+`node tools\benchmark-summary.cjs report.json identity.json`. The command
+refuses failed, partial or missing-pair evidence and does not invent an engine
+revision if one was not recorded. Keep the summary, full raw report and
+build/host identity together when updating this section.
+
 ## Project contract and implementation plan
 
 The goal is useful PowerShell-compatible agent scripting without starting .NET
@@ -256,6 +303,17 @@ completed lines while the benchmark is still running. Incomplete runs contain
 only the cases reached so far, not a representative full-catalog aggregate.
 The final record includes the complete report. Without this option, stdout
 still receives the final JSON report only.
+
+Open `tools\benchmark-viewer.html` directly in a browser to inspect full JSON
+or incremental JSONL files offline. Import multiple runs without pooling them,
+filter case/feature/route, inspect timing components and compare paired
+per-case medians, p95 and sample counts. No server, upload or dependencies are
+required. The viewer keeps native and fallback summaries separate and marks
+incomplete progress as a partial run. Its aggregation/parser tests run with
+`node --test tools\benchmark-viewer.test.cjs`.
+`node --test tools\benchmark-viewer.browser.test.cjs` exercises offline import,
+route filtering and untrusted-text rendering in headless Edge when installed;
+set `BENCHMARK_VIEWER_BROWSER` to another Chromium executable if needed.
 
 The JSON report goes to stdout; progress goes to stderr. It records per-case
 fresh-process launch-through-completion samples for both backends, alternates
