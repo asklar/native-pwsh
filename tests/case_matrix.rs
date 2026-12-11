@@ -91,6 +91,8 @@ fn shared_case_matrix_matches_pwsh_without_fallback_masking_native_gaps() {
                 if case.id.starts_with("fallback-regex-")
                     || case.id.starts_with("fallback-type-")
                     || case.id == "regex-native-error-no-replay"
+                    || case.id.starts_with("fallback-filesystem-")
+                    || case.id == "fallback-test-path-wildcard-type"
                     || matches!(
                         case.id,
                         "fallback-throw-once"
@@ -192,7 +194,61 @@ fn shared_regex_and_type_operator_cases_match_the_pinned_oracle() {
                     case.id
                 );
             }
-            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn filesystem_increment_has_native_required_expected_output_and_paired_oracle() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").unwrap_or_else(|| "pwsh".into());
+    let mut sandbox = Sandbox::new().unwrap();
+    for (id, expected) in [
+        ("fallback-recursion-known-limitation", "deep\r\nnested.txt\r\nlast.txt\r\n"),
+        ("fallback-wildcard-known-limitation", "alpha.txt\r\nbeta.txt\r\ncopy-source.txt\r\nempty.txt\r\nmove-source.txt\r\nremove-source.txt\r\nrename-source.txt\r\n"),
+        ("gci-recursive-name", "deep\r\nnested.txt\r\ndeep\\last.txt\r\n"),
+        ("gci-recursive-file", "nested.txt\r\nlast.txt\r\n"),
+        ("gci-recursive-directory", "deep\r\n"),
+        ("gci-filter-explicit-file", "alpha.txt\r\n"),
+        ("gci-wildcard-hidden-name", "hidden.txt\r\n"),
+        ("gci-recursive-wildcard-name", "nested.txt\r\ndeep\\last.txt\r\n"),
+        ("gci-wildcard-empty", ""),
+        ("gci-literal-brackets", "literal[1].txt\r\n"),
+        ("gci-unicode-wildcard", "lines.txt\r\nliteral[1].txt\r\n雪.txt\r\n"),
+        ("gci-recursive-unicode-name", "lines.txt\r\nliteral[1].txt\r\n雪.txt\r\n"),
+        ("get-item-wildcard-empty", ""),
+        ("get-item-literal-brackets", "literal[1].txt\r\n"),
+        ("test-path-wildcard", "True\r\n"),
+        ("test-path-wildcard-missing", "False\r\n"),
+        ("test-path-literal-brackets", "True\r\n"),
+    ] {
+        let case = cases().iter().find(|case| case.id == id).unwrap();
+        assert_eq!(case.route, ExpectedRoute::Native, "{id}");
+        let native = sandbox.run(executable, case, Backend::Native).unwrap();
+        let reference = sandbox.run(Path::new(&oracle), case, Backend::Pwsh).unwrap();
+        compare(case, &native, &reference).unwrap();
+        for observation in [&native, &reference] {
+            assert_eq!(observation.exit_code, Some(0), "{id}");
+            assert!(observation.stderr.is_empty(), "{id}");
+            assert_eq!(observation.stdout, expected.as_bytes(), "{id}");
+        }
+    }
+    for id in [
+        "gci-recursive-default",
+        "gci-recursive-filter",
+        "gci-wildcard-objects",
+    ] {
+        let case = cases().iter().find(|case| case.id == id).unwrap();
+        let native = sandbox.run(executable, case, Backend::Native).unwrap();
+        let reference = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &native, &reference).unwrap();
+        for observation in [&native, &reference] {
+            assert_eq!(observation.exit_code, Some(0), "{id}");
+            assert!(observation.stderr.is_empty(), "{id}");
+            assert!(!observation.stdout.is_empty(), "{id}");
         }
     }
 }

@@ -212,6 +212,7 @@ pub struct OutputSession {
     limit: usize,
     bytes: usize,
     view: Option<View>,
+    file_length_custom: Option<bool>,
     pending: Vec<Value>,
     pending_bytes: usize,
 }
@@ -234,6 +235,7 @@ impl OutputSession {
             limit,
             bytes: 0,
             view: None,
+            file_length_custom: None,
             pending: Vec::new(),
             pending_bytes: 0,
         }
@@ -295,6 +297,7 @@ impl OutputSession {
             text.push_str(NL);
         }
         self.view = None;
+        self.file_length_custom = None;
         self.account(text)
     }
 
@@ -448,6 +451,9 @@ impl OutputSession {
             return Ok(());
         }
         self.flush_selected(text)?;
+        if !matches!(&view, View::FileSystem(_)) {
+            self.file_length_custom = None;
+        }
         if self.view.is_some() {
             text.push_str(NL);
         }
@@ -469,8 +475,11 @@ impl OutputSession {
             .and_then(Path::to_str)
             .ok_or_else(|| EngineError::new("Invalid displayed filesystem path"))?;
         if self.view != Some(View::FileSystem(parent.into())) {
+            let first_group = !matches!(self.view, Some(View::FileSystem(_)));
             self.change(View::FileSystem(parent.into()), text)?;
-            text.push_str(NL);
+            if first_group {
+                text.push_str(NL);
+            }
             let group = format!("    Directory: {parent}");
             let lines = if self.wrap_group {
                 wrap_words(&group, self.columns)
@@ -487,7 +496,14 @@ impl OutputSession {
                 &[
                     ("Mode", 7, false, false),
                     ("LastWriteTime", 26, true, false),
-                    ("Length", 14, true, attributes & 0x10 != 0),
+                    (
+                        "Length",
+                        14,
+                        true,
+                        *self
+                            .file_length_custom
+                            .get_or_insert(attributes & 0x10 != 0),
+                    ),
                     ("Name", self.columns - 50, false, false),
                 ],
                 self.profile.ansi,

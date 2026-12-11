@@ -483,6 +483,293 @@ fn directory_names_filter_foreach_and_projection_match_real_pwsh() {
 }
 
 #[test]
+fn filesystem_recursive_and_extension_queries_require_native_exact_output() {
+    let mut fixture = Fixture::new("filesystem-recursion");
+    for directory in [
+        "listing\\a-dir\\deep",
+        "listing\\case-ext",
+        "listing\\資料",
+        "listing\\z.txt",
+        "listing\\a_b",
+        "listing\\a-b",
+    ] {
+        fs::create_dir_all(fixture.root.join(directory)).unwrap();
+    }
+    for name in [
+        "listing\\a-dir\\child.txt",
+        "listing\\a-dir\\deep\\last.txt",
+        "listing\\a-dir\\skip.log",
+        "listing\\a_b\\underscore.txt",
+        "listing\\a-b\\hyphen.txt",
+        "listing\\資料\\雪.txt",
+        "listing\\z.txt\\inside.txt",
+        "listing\\é.txt",
+        "listing\\🦀.TXT",
+        "listing\\literal[1].txt",
+        "listing\\wide.ＴＸＴ",
+        "listing\\hidden.txt",
+        "listing\\case-ext\\ascii.i",
+        "listing\\case-ext\\dotless.ı",
+        "listing\\case-ext\\dotted.İ",
+        "listing\\case-ext\\ascii.s",
+        "listing\\case-ext\\long.ſ",
+        "listing\\case-ext\\ascii.k",
+        "listing\\case-ext\\kelvin.K",
+    ] {
+        fs::write(fixture.root.join(name), b"payload").unwrap();
+    }
+    fixture.hidden_files.insert("listing\\hidden.txt".into());
+    fixture.fixed_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_164_640));
+    fixture.initial = snapshot(&fixture.root);
+    for (source, expected) in [
+        (
+            r"Get-ChildItem 'listing\a-dir' -Recurse -Name",
+            "deep\r\nchild.txt\r\nskip.log\r\ndeep\\last.txt\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir' -Recurse -File -Name",
+            "child.txt\r\nskip.log\r\ndeep\\last.txt\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir' -Recurse -Directory -Name",
+            "deep\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir' -Recurse -Filter '*.txt' -Name",
+            "child.txt\r\ndeep\\last.txt\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir\*.txt' -Recurse -Name",
+            "child.txt\r\ndeep\\last.txt\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir\*.txt' -Name",
+            "child.txt\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\a-dir\child.txt' -Filter '*.log' -Name",
+            "child.txt\r\n",
+        ),
+        (
+            r"Get-Item 'listing\a-dir\*.txt' | Select-Object -ExpandProperty Name",
+            "child.txt\r\n",
+        ),
+        (r"Get-ChildItem 'listing\資料\*.txt' -Name", "雪.txt\r\n"),
+        (
+            r"Get-ChildItem 'listing\a-dir\*' -Name",
+            "deep\r\nchild.txt\r\nskip.log\r\n",
+        ),
+        (
+            r"Get-ChildItem -LiteralPath 'listing\a-dir' -Filter '*' -Name",
+            "deep\r\nchild.txt\r\nskip.log\r\n",
+        ),
+        (
+            r"Get-Item 'listing\a-dir\*' | Select-Object -ExpandProperty Name",
+            "deep\r\nchild.txt\r\nskip.log\r\n",
+        ),
+        (
+            r"Test-Path 'listing\missing\*.txt'; Test-Path 'listing\alpha.txt\*.txt'",
+            "False\r\nFalse\r\n",
+        ),
+        (r"Get-ChildItem 'listing\case-ext\*.i' -Name", "ascii.i\r\n"),
+        (
+            r"Get-ChildItem 'listing\case-ext' -Filter '*.i' -Name",
+            "ascii.i\r\n",
+        ),
+        (r"Get-ChildItem 'listing\case-ext\*.s' -Name", "ascii.s\r\n"),
+        (
+            r"Get-ChildItem 'listing\case-ext' -Filter '*.s' -Name",
+            "ascii.s\r\n",
+        ),
+        (r"Get-ChildItem 'listing\case-ext\*.k' -Name", "ascii.k\r\n"),
+        (
+            r"Get-ChildItem 'listing\case-ext' -Filter '*.k' -Name",
+            "ascii.k\r\n",
+        ),
+        (r"Get-ChildItem 'listing\*.absent' -Name", ""),
+        (
+            r"Get-Item 'listing\*.absent' | Select-Object -ExpandProperty Name",
+            "",
+        ),
+        (
+            r"Test-Path 'listing\*.txt'; Test-Path 'listing\*.absent'",
+            "True\r\nFalse\r\n",
+        ),
+        (
+            r"Get-ChildItem -LiteralPath 'listing\literal[1].txt' -Name; Get-Item -LiteralPath 'listing\literal[1].txt' | Select-Object -ExpandProperty Name; Test-Path -LiteralPath 'listing\literal[1].txt'",
+            "literal[1].txt\r\nliteral[1].txt\r\nTrue\r\n",
+        ),
+        (
+            r"Get-ChildItem 'listing\*.txt' -Hidden -Name",
+            "hidden.txt\r\n",
+        ),
+    ] {
+        fixture.reset();
+        let reference = fixture.reference(source).output().unwrap();
+        assert_eq!(reference.status.code(), Some(0), "{source}");
+        assert!(
+            reference.stderr.is_empty(),
+            "{source}: {:?}",
+            reference.stderr
+        );
+        assert_eq!(reference.stdout, expected.as_bytes(), "oracle: {source}");
+        fixture.reset();
+        let actual = fixture.cli("native-only", source).output().unwrap();
+        assert_output(source, &actual, &reference);
+        assert_eq!(actual.stdout, expected.as_bytes(), "native: {source}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial);
+    }
+    for source in [
+        "Get-ChildItem 'listing' -Recurse",
+        "Get-ChildItem 'listing' -Recurse -File",
+        "Get-ChildItem 'listing' -Recurse -Filter '*.txt'",
+        "Get-ChildItem 'listing' -Recurse -Force -Name",
+        r"Get-ChildItem 'listing\*.txt'",
+        r"Get-ChildItem 'listing\*.txt' -Recurse -Name",
+        r"Get-ChildItem 'listing\*.txt' -Force -Name",
+        r"Get-Item 'listing\*.txt' | Select-Object Name,Length",
+        r"Get-ChildItem 'listing' -Filter '*.txt' | Select-Object Name,Length",
+    ] {
+        fixture.paired_cli("native-only", source);
+    }
+}
+
+#[test]
+fn filesystem_unproven_forms_delegate_in_dead_branches_before_effects() {
+    let fixture = Fixture::new("filesystem-upfront");
+    for command in [
+        "Get-ChildItem 'listing' -Depth 1",
+        "Get-ChildItem 'listing' -FollowSymlink -Recurse",
+        "Get-ChildItem 'listing' -Include '*.txt'",
+        r"Get-ChildItem 'listing\*.txt' -Recurse",
+        r"Get-ChildItem '*\*.txt' -Name",
+        r"Test-Path 'listing\*.txt' -PathType Container",
+        "Get-ChildItem 'listing' -Filter 'a?.txt'",
+        r"Get-Item 'listing\[ab]*.txt'",
+        r"Get-Item 'listing\missing\*.txt'",
+    ] {
+        let source = format!("'once' >> 'trace.txt'; if ($false) {{ {command} }}; 'done'");
+        fixture.reset();
+        assert_eq!(explain(&fixture, "auto", &source)["mode"], "fallback");
+        let rejected = fixture.cli("native-only", &source).output().unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial);
+        fixture.paired_cli("auto", &source);
+        assert_eq!(
+            fs::read(fixture.root.join("trace.txt")).unwrap(),
+            b"once\r\n"
+        );
+    }
+    for source in [
+        "'once' >> 'trace.txt'; Set-Content 'listing\\added.txt' 'new'; Get-Item 'listing\\*.txt' | Select-Object -ExpandProperty Name",
+        "'once' >> 'trace.txt'; Set-Location 'listing'; Test-Path '*.txt'",
+    ] {
+        fixture.reset();
+        assert_eq!(explain(&fixture, "auto", source)["mode"], "fallback");
+        let rejected = fixture.cli("native-only", source).output().unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial);
+        fixture.paired_cli("auto", source);
+        assert_eq!(fs::read(fixture.root.join("trace.txt")).unwrap(), b"once\r\n");
+    }
+}
+
+#[test]
+fn filesystem_hidden_directories_and_link_cycles_have_paired_native_semantics() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+    let mut fixture = Fixture::new("filesystem-links-hidden");
+    for directory in ["listing\\hidden-dir", "listing\\visible-dir"] {
+        fs::create_dir(fixture.root.join(directory)).unwrap();
+        for name in ["child.txt", "secret.txt"] {
+            fs::write(fixture.root.join(directory).join(name), b"payload").unwrap();
+        }
+        fixture
+            .hidden_files
+            .insert(PathBuf::from(directory).join("secret.txt"));
+    }
+    fixture.initial = snapshot(&fixture.root);
+    let seed = || {
+        fixture.reset();
+        let hidden: Vec<_> = fixture
+            .root
+            .join("listing\\hidden-dir")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: hidden is a live NUL-terminated owned fixture path.
+        assert_ne!(unsafe { SetFileAttributesW(hidden.as_ptr(), 0x12) }, 0);
+    };
+    for (source, expected) in [
+        ("Get-ChildItem 'listing' -Recurse -Name", "visible-dir\r\nalpha.txt\r\nbeta.log\r\ngamma.txt\r\nvisible-dir\\child.txt\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Hidden -Name", "hidden-dir\r\nhidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Hidden -File -Name", "hidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Hidden -Force -Name", "hidden-dir\r\nhidden-dir\\secret.txt\r\nvisible-dir\\secret.txt\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Force -Name", "hidden-dir\r\nvisible-dir\r\nalpha.txt\r\nbeta.log\r\ngamma.txt\r\nhidden-dir\\child.txt\r\nhidden-dir\\secret.txt\r\nvisible-dir\\child.txt\r\nvisible-dir\\secret.txt\r\n"),
+    ] {
+        seed();
+        let reference = fixture.reference(source).output().unwrap();
+        assert_eq!(reference.stdout, expected.as_bytes(), "oracle: {source}");
+        assert_eq!(reference.status.code(), Some(0), "{source}");
+        assert!(reference.stderr.is_empty(), "{source}");
+        seed();
+        let actual = fixture.cli("native-only", source).output().unwrap();
+        assert_output(source, &actual, &reference);
+    }
+    let seed_links = || -> std::io::Result<()> {
+        fixture.reset();
+        std::os::windows::fs::symlink_dir(
+            fixture.root.join("listing"),
+            fixture.root.join("listing\\visible-dir\\cycle"),
+        )?;
+        std::os::windows::fs::symlink_dir(
+            fixture.root.join("listing\\visible-dir"),
+            fixture.root.join("listing\\directory-link"),
+        )
+    };
+    if let Err(error) = seed_links() {
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("link fixture unavailable without Developer Mode/privilege: {error}");
+            return;
+        }
+        panic!("cannot create exclusively owned link fixture: {error}");
+    }
+    for (source, expected) in [
+        ("Get-ChildItem 'listing' -Directory -Name", "directory-link\r\nhidden-dir\r\nvisible-dir\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -Directory | Select-Object -ExpandProperty Name", "directory-link\r\nhidden-dir\r\nvisible-dir\r\ncycle\r\n"),
+        ("Get-ChildItem 'listing' -Recurse -File | Select-Object -ExpandProperty Name", "alpha.txt\r\nbeta.log\r\ngamma.txt\r\nchild.txt\r\nchild.txt\r\n"),
+        ("Test-Path -LiteralPath 'listing\\directory-link' -PathType Container; Get-Item -LiteralPath 'listing\\directory-link' | Select-Object -ExpandProperty Name", "True\r\ndirectory-link\r\n"),
+    ] {
+        seed_links().unwrap();
+        let reference = fixture.reference(source).output().unwrap();
+        assert_eq!(reference.status.code(), Some(0), "{source}");
+        assert_eq!(reference.stdout, expected.as_bytes(), "oracle: {source}");
+        assert!(reference.stderr.is_empty(), "{source}");
+        seed_links().unwrap();
+        let actual = fixture.cli("native-only", source).output().unwrap();
+        assert_output(source, &actual, &reference);
+        assert_eq!(fs::read(fixture.root.join("listing\\visible-dir\\child.txt")).unwrap(), b"payload");
+    }
+    for command in [
+        "Get-ChildItem 'listing' -Recurse",
+        "Get-ChildItem 'listing' -Recurse -Name",
+        "Get-ChildItem -LiteralPath 'listing\\directory-link' -Name",
+    ] {
+        seed_links().unwrap();
+        let source = format!("'once' >> 'trace.txt'; {command}");
+        let rejected = fixture.cli("native-only", &source).output().unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert!(!fixture.root.join("trace.txt").exists());
+    }
+}
+
+#[test]
 fn bare_directory_objects_render_natively_with_captured_host_style() {
     let mut fixture = Fixture::new("bare-directory");
     let listing = fixture.root.join("listing");

@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 275, "native": 220, "fallback": 55 },
+  "counts": { "total": 302, "native": 243, "fallback": 59 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -174,9 +174,9 @@
     "qualification": "Reference parameter names absent from the current bounded command specs, excluding common parameters listed separately. A parameter being present in a spec is code inventory, not native admission or a tested parameter-form claim. Existing features/nativeCases supply the actual executable examples.",
     "commonParameters": "Outside Write-Error's qualified ErrorAction handling, general Verbose/Debug/ErrorAction/WarningAction/InformationAction/ProgressAction and variable/buffering common-parameter semantics are not implemented. WhatIf/Confirm are not claimed. General alias/abbreviation parity is incomplete.",
     "families": [
-      { "command": "Get-ChildItem", "referenceParameterSets": 2, "missing": ["Attributes", "Depth", "Exclude", "Filter", "FollowSymlink", "Include", "ReadOnly", "Recurse", "System"], "restriction": "Qualified static local filesystem paths and ASCII-name ordering; the existing Recurse fallback case is not native support." },
-      { "command": "Get-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "Stream"], "restriction": "Qualified local literal filesystem items, not general provider/array/pipeline parameter binding." },
-      { "command": "Test-Path", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "IsValid", "NewerThan", "OlderThan"], "restriction": "Qualified literal path and PathType forms, not date/provider/type-conversion parity." },
+      { "command": "Get-ChildItem", "referenceParameterSets": 2, "missing": ["Attributes", "Depth", "Exclude", "FollowSymlink", "Include", "ReadOnly", "System"], "restriction": "Static local paths; bounded object Recurse without following directory symlinks, and Name recursion in link-free trees; terminal * and *.alphanumeric-extension Path globs and Filter; recursive wildcard Path requires Name (object ordering delegates). Existing Windows en-US native ICU Unicode collation/rendering remains admitted without an ASCII filename restriction." },
+      { "command": "Get-Item", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "Stream"], "restriction": "Qualified local literal items and terminal * / *.alphanumeric-extension Path globs; LiteralPath treats brackets literally. No general provider/pipeline parameter binding or link-target display." },
+      { "command": "Test-Path", "referenceParameterSets": 2, "missing": ["Credential", "Exclude", "Filter", "Include", "IsValid", "NewerThan", "OlderThan"], "restriction": "Qualified literal PathType forms and terminal * / *.alphanumeric-extension existence queries. Wildcard Path with explicit PathType delegates; no date/provider/type-conversion parity." },
       { "command": "Resolve-Path", "referenceParameterSets": 2, "missing": ["Credential", "Force", "RelativeBasePath"], "restriction": "Declared Relative is not evidence that every real-pwsh binding combination is tested." },
       { "command": "Join-Path", "referenceParameterSets": 1, "missing": ["AdditionalChildPath", "Credential", "Extension", "Resolve"], "restriction": "Two bounded scalar positional/named components, not remaining-argument or general String[] binding." },
       { "command": "Split-Path", "referenceParameterSets": 8, "missing": ["Credential", "Extension", "IsAbsolute", "LeafBase", "NoQualifier", "Qualifier", "Resolve"], "restriction": "Parent/Leaf examples only; not all eight real parameter sets." },
@@ -216,11 +216,11 @@
     { "feature": "ForEach-Object", "nativeCases": ["foreach-object", "foreach-percent", "foreach-numeric-callback-known-limitation", "comparison-foreach-object-context"], "fallbackCases": [] },
     {
       "feature": "Get-ChildItem",
-      "nativeCases": ["gci-alias-noargs", "gci-full-noargs", "gci-dot", "gci-full-dot", "gci-path-dot", "gci-literal-dot", "gci-quoted-dot", "gci-relative-dot", "gci-relative-child", "gci-parent", "gci-quoted-parent", "gci-name", "gci-file", "gci-directory", "gci-force"],
-      "fallbackCases": ["fallback-recursion-known-limitation", "fallback-wildcard-known-limitation"]
+      "nativeCases": ["gci-alias-noargs", "gci-full-noargs", "gci-dot", "gci-full-dot", "gci-path-dot", "gci-literal-dot", "gci-quoted-dot", "gci-relative-dot", "gci-relative-child", "gci-parent", "gci-quoted-parent", "gci-name", "gci-file", "gci-directory", "gci-force", "fallback-recursion-known-limitation", "fallback-wildcard-known-limitation", "gci-recursive-name", "gci-recursive-file", "gci-recursive-directory", "gci-recursive-filter", "gci-filter-name", "gci-filter-explicit-file", "gci-wildcard-objects", "gci-wildcard-force-name", "gci-wildcard-hidden-name", "gci-recursive-wildcard-name", "gci-wildcard-empty", "gci-recursive-default", "gci-literal-brackets", "gci-unicode-wildcard", "gci-recursive-unicode-name"],
+      "fallbackCases": ["fallback-filesystem-depth", "fallback-filesystem-intermediate-glob", "fallback-filesystem-recursive-glob-objects", "fallback-filesystem-filter-question", "fallback-filesystem-follow-symlink"]
     },
     { "feature": "Get-Content", "nativeCases": ["get-content-lines", "get-content-raw", "get-content-empty"], "fallbackCases": [] },
-    { "feature": "Get-Item", "nativeCases": ["get-item-default", "get-item-properties", "get-item-directory"], "fallbackCases": [] },
+    { "feature": "Get-Item", "nativeCases": ["get-item-default", "get-item-properties", "get-item-directory", "get-item-wildcard", "get-item-wildcard-empty", "get-item-literal-brackets"], "fallbackCases": [] },
     { "feature": "Get-Location", "nativeCases": ["get-location-default", "get-location-property"], "fallbackCases": [] },
     { "feature": "Join-Path", "nativeCases": ["join-path"], "fallbackCases": [] },
     { "feature": "language:arrays", "nativeCases": ["arrays-index-count"], "fallbackCases": [] },
@@ -274,7 +274,7 @@
     { "feature": "Set-Location", "nativeCases": ["set-location"], "fallbackCases": [] },
     { "feature": "Sort-Object", "nativeCases": [], "fallbackCases": ["sort-object-known-limitation"] },
     { "feature": "Split-Path", "nativeCases": ["split-path-leaf", "split-path-parent"], "fallbackCases": [] },
-    { "feature": "Test-Path", "nativeCases": ["test-path-leaf", "test-path-container", "test-path-missing"], "fallbackCases": [] },
+    { "feature": "Test-Path", "nativeCases": ["test-path-leaf", "test-path-container", "test-path-missing", "test-path-wildcard", "test-path-wildcard-missing", "test-path-literal-brackets"], "fallbackCases": ["fallback-test-path-wildcard-type"] },
     {
       "feature": "Where-Object",
       "nativeCases": ["where-object", "where-alias", "where-question-alias", "where-named-filter-script", "where-numeric-callback-known-limitation", "comparison-where-block-default", "comparison-where-block-insensitive", "comparison-where-block-sensitive", "comparison-where-property-default", "comparison-where-property-insensitive", "comparison-where-property-sensitive", "fallback-where-comparison-set", "membership-where-block-tags", "membership-where-simplified-tags", "membership-where-block-inverse", "membership-where-simplified-negated", "membership-where-block-conjunction", "membership-where-simplified-sensitive", "membership-where-named-tags", "membership-where-missing-null", "membership-where-length-data", "membership-where-property-operator-family", "like-where-scalar-block", "like-selected-object-block", "like-selected-property-named", "like-selected-property-positional", "like-where-property-operator-family", "fallback-where-regex-set", "fallback-where-type-set", "operator-where-regex-family", "operator-where-regex-block-state", "operator-where-regex-collection", "operator-where-type-family"],
@@ -352,9 +352,9 @@
     },
     {
       "feature": "filesystem enumeration",
-      "reason": "Wildcards and recursive GCI are not admitted. Native directory enumeration is limited to the qualified Windows en-US ASCII-name ordering/rendering profile; root-drive grammar has separate read-only/parser coverage.",
+      "reason": "Native enumeration uses the qualified Windows en-US system ICU Unicode collation/rendering profile, not an ASCII filename guard. Literal-root GCI Recurse, Hidden/Force, terminal * / *.alphanumeric-extension Path globs, and those same Filter forms are admitted with count/byte/depth/cancellation bounds. Object recursion skips directory symlinks, with projected names preserving link identity; nonrecursive Name also supports links. Recursive Name with directory links delegates upfront because pwsh engine recursion may follow them. Ordinary link display, link enumeration roots, and unqualified reparse-tag traversal also delegate. Intermediate/general/escaped/class/question-mark globs, Include/Exclude/Depth/FollowSymlink, recursive wildcard Path object ordering, and wildcard Test-Path with explicit PathType remain upfront gaps. The two historical fallback-*-known-limitation IDs now require Native; their sources are unchanged. Link-cycle/hidden-directory and richer Unicode cases have additional native-only differential evidence in tests/conformance.rs.",
       "specification": ["src\\frontend.rs", "src\\intrinsics\\filesystem.rs"],
-      "fallbackCases": ["fallback-recursion-known-limitation", "fallback-wildcard-known-limitation"]
+      "fallbackCases": ["fallback-filesystem-depth", "fallback-filesystem-intermediate-glob", "fallback-filesystem-recursive-glob-objects", "fallback-filesystem-filter-question", "fallback-filesystem-follow-symlink", "fallback-test-path-wildcard-type"]
     },
     {
       "feature": "exception language and arbitrary .NET",

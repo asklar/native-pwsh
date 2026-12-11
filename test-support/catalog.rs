@@ -134,12 +134,35 @@ pub fn cases() -> &'static [Case] {
         native!("gci-file", "Get-ChildItem", "Get-ChildItem -File | Select-Object -ExpandProperty Name"),
         native!("gci-directory", "Get-ChildItem", "Get-ChildItem -Directory | Select-Object -ExpandProperty Name"),
         native!("gci-force", "Get-ChildItem", "Get-ChildItem -Force"),
+        native!("fallback-recursion-known-limitation", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse | Select-Object -ExpandProperty Name"),
+        native!("fallback-wildcard-known-limitation", "Get-ChildItem", "Get-ChildItem '*.txt' -Name"),
+        native!("gci-recursive-name", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Name"),
+        native!("gci-recursive-file", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -File | Select-Object -ExpandProperty Name"),
+        native!("gci-recursive-directory", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Directory -Name"),
+        native!("gci-recursive-filter", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Filter '*.txt'"),
+        native!("gci-filter-name", "Get-ChildItem", "Get-ChildItem -Filter '*.txt' -Name"),
+        native!("gci-filter-explicit-file", "Get-ChildItem", "Get-ChildItem 'alpha.txt' -Filter '*.log' -Name"),
+        native!("gci-wildcard-objects", "Get-ChildItem", "Get-ChildItem '*.txt'"),
+        native!("gci-wildcard-force-name", "Get-ChildItem", "Get-ChildItem '*.txt' -Force -Name"),
+        native!("gci-wildcard-hidden-name", "Get-ChildItem", "Get-ChildItem '*.txt' -Hidden -Name"),
+        native!("gci-recursive-wildcard-name", "Get-ChildItem", r"Get-ChildItem 'subdir\*.txt' -Recurse -Name"),
+        native!("gci-wildcard-empty", "Get-ChildItem", "Get-ChildItem '*.absent' -Name"),
+        native!("gci-recursive-default", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse"),
+        native!("gci-literal-brackets", "Get-ChildItem", r"Get-ChildItem -LiteralPath 'data\literal[1].txt' -Name"),
+        native!("gci-unicode-wildcard", "Get-ChildItem", r"Get-ChildItem 'data\*.txt' -Name"),
+        native!("gci-recursive-unicode-name", "Get-ChildItem", "Get-ChildItem 'data' -Recurse -Name"),
         native!("get-item-default", "Get-Item", "Get-Item -LiteralPath 'alpha.txt'"),
         native!("get-item-properties", "Get-Item", "Get-Item 'alpha.txt' | Select-Object Name,Length"),
         native!("get-item-directory", "Get-Item", "Get-Item 'subdir' | Select-Object Name,Length,Count"),
+        native!("get-item-wildcard", "Get-Item", "Get-Item '*.txt' | Select-Object -ExpandProperty Name"),
+        native!("get-item-wildcard-empty", "Get-Item", "Get-Item '*.absent' | Select-Object -ExpandProperty Name"),
+        native!("get-item-literal-brackets", "Get-Item", r"Get-Item -LiteralPath 'data\literal[1].txt' | Select-Object -ExpandProperty Name"),
         native!("test-path-leaf", "Test-Path", "Test-Path -LiteralPath 'alpha.txt' -PathType Leaf"),
         native!("test-path-container", "Test-Path", "Test-Path 'subdir' -PathType Container"),
         native!("test-path-missing", "Test-Path", "Test-Path 'missing.txt'"),
+        native!("test-path-wildcard", "Test-Path", "Test-Path '*.txt'"),
+        native!("test-path-wildcard-missing", "Test-Path", "Test-Path '*.absent'"),
+        native!("test-path-literal-brackets", "Test-Path", r"Test-Path -LiteralPath 'data\literal[1].txt'"),
         native!("resolve-path-default", "Resolve-Path", "Resolve-Path -LiteralPath 'alpha.txt'"),
         native!("resolve-path-property", "Resolve-Path", "Resolve-Path '.' | Select-Object -ExpandProperty Path"),
         native!("join-path", "Join-Path", "Join-Path -Path 'subdir' -ChildPath 'nested.txt'"),
@@ -380,8 +403,12 @@ pub fn cases() -> &'static [Case] {
             stdin: Some(b"alpha\nbeta\n"),
             invocation: None,
         },
-        fallback!("fallback-recursion-known-limitation", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse | Select-Object -ExpandProperty Name"),
-        fallback!("fallback-wildcard-known-limitation", "Get-ChildItem", "Get-ChildItem '*.txt' -Name"),
+        fallback!("fallback-filesystem-depth", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Depth 1 }; 'done'"),
+        fallback!("fallback-filesystem-intermediate-glob", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem '*\*.txt' -Name }; 'done'"),
+        fallback!("fallback-filesystem-recursive-glob-objects", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\*.txt' -Recurse }; 'done'"),
+        fallback!("fallback-filesystem-filter-question", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Filter '?.txt' }; 'done'"),
+        fallback!("fallback-filesystem-follow-symlink", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Recurse -FollowSymlink }; 'done'"),
+        fallback!("fallback-test-path-wildcard-type", "Test-Path", "'once' >> 'trace.txt'; if ($false) { Test-Path '*.txt' -PathType Container }; 'done'"),
     ]
 }
 
@@ -516,7 +543,7 @@ impl Sandbox {
         fs::create_dir(&slot)?;
         let work = slot.join("work");
         fs::create_dir(&work)?;
-        for directory in ["subdir", "data", "remove-tree", "src"] {
+        for directory in ["subdir", "subdir\\deep", "data", "remove-tree", "src"] {
             fs::create_dir(work.join(directory))?;
         }
         fs::write(slot.join("parent.txt"), b"owned parent\r\n")?;
@@ -529,6 +556,9 @@ impl Sandbox {
             ("rename-source.txt", b"rename payload\r\n".as_slice()),
             ("remove-source.txt", b"remove payload\r\n".as_slice()),
             ("subdir\\nested.txt", b"nested\r\n".as_slice()),
+            ("subdir\\deep\\last.txt", b"last\r\n".as_slice()),
+            ("data\\literal[1].txt", b"literal brackets\r\n".as_slice()),
+            ("data\\雪.txt", b"unicode filename\r\n".as_slice()),
             (
                 "data\\lines.txt",
                 b"alpha\r\nbeta\r\nalphabet\r\n".as_slice(),

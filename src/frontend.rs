@@ -2863,7 +2863,16 @@ impl Validator<'_> {
                     "filesystem pipeline source binding is not implemented",
                 ));
             }
-            if name == "get-childitem" && (self.lookup_changed || self.filesystem_changed) {
+            let wildcard_read = matches!(name.as_str(), "get-item" | "test-path")
+                && !validation_args.named.contains_key("literalpath")
+                && validation_args
+                    .named
+                    .get("path")
+                    .or_else(|| validation_args.positional.first())
+                    .is_some_and(|path| static_string(path).is_none_or(|path| path.contains('*')));
+            if (name == "get-childitem" || wildcard_read)
+                && (self.lookup_changed || self.filesystem_changed)
+            {
                 return Err(Unsupported::new(
                     "listing after filesystem or lookup mutations requires pwsh preflight",
                 ));
@@ -3131,6 +3140,11 @@ impl Validator<'_> {
     }
 
     fn filesystem(&self, name: &str, args: &Arguments<'_>) -> Result<(), Unsupported> {
+        // Read-only filesystem commands prove literal/leaf-pattern forms and
+        // bounded recursive enumeration in the shared filesystem preflight.
+        if matches!(name, "get-childitem" | "get-item" | "test-path") {
+            return Ok(());
+        }
         for (parameter, value) in &args.named {
             if matches!(
                 parameter.as_str(),
@@ -3154,16 +3168,6 @@ impl Validator<'_> {
         };
         for value in args.positional.iter().take(paths) {
             validate_paths(value, name == "remove-item")?;
-        }
-        if name == "get-childitem" {
-            // Listing order is only admitted for the documented culture profile. The
-            // filesystem lane also checks the actual directory entries before listing.
-            if args.named.contains_key("filter")
-                || args.named.contains_key("include")
-                || args.named.contains_key("exclude")
-            {
-                return Err(Unsupported::new("filesystem filters are not implemented"));
-            }
         }
         Ok(())
     }

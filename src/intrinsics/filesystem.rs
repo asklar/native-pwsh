@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Literal, local filesystem operations. Listing uses native Windows en-US ICU
+//! Bounded local filesystem operations. Listing uses native Windows en-US ICU
 //! collation with .NET IgnoreCase width/kana tailoring. No operation changes the
 //! host process's current directory.
 
@@ -24,6 +24,8 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("file", S),
                     ("directory", S),
                     ("hidden", S),
+                    ("recurse", S),
+                    ("filter", V),
                 ],
                 1,
             ),
@@ -72,7 +74,7 @@ fn static_arguments(
 ) -> Result<BoundArgs, Unsupported> {
     let metadata =
         spec(&command.name).ok_or_else(|| Unsupported::new("unknown filesystem command"))?;
-    if command.name == "get-childitem" {
+    if read_command(&command.name) {
         for argument in &command.arguments {
             if let Argument::Positional(expr) | Argument::Named(_, Some(expr)) = argument {
                 reserve_listing_argument(expr, 0, context, listing_budget)
@@ -114,74 +116,25 @@ fn static_arguments(
 pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported> {
     let mut listing_budget = ListingBudget::new(context);
     let args = static_arguments(command, context, &mut listing_budget)?;
-    let default = matches!(command.name.as_str(), "get-childitem" | "get-location");
-    let paths = if command.name == "get-childitem" {
-        listing_paths(&args, &[], context, &mut listing_budget)
-    } else {
-        path_values(&args, &[], default)
-    }
-    .map_err(|error| Unsupported::new(error.message))?;
-    let collator = if command.name == "get-childitem" {
-        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
-    } else {
-        None
-    };
-    let mut count = 0;
-    for path in paths {
-        let path = local_path(&path, context).map_err(|error| Unsupported::new(error.message))?;
-        if command.name == "get-childitem" {
-            let collator = collator.as_ref().ok_or_else(|| {
-                Unsupported::new("native ICU listing capability was not established")
-            })?;
-            match fs::symlink_metadata(&path) {
-                Err(error) => {
-                    listing_error(
-                        &mut CommandOutput::default(),
-                        &path,
-                        error,
-                        context,
-                        &mut listing_budget,
-                    )
-                    .map_err(|error| Unsupported::new(error.message))?;
-                }
-                Ok(metadata) => {
-                    if is_directory(&metadata) && !is_link(&metadata) {
-                        let mut output = CommandOutput::default();
-                        directory_entries(
-                            &path,
-                            &args,
-                            context,
-                            &mut count,
-                            &mut output,
-                            &mut listing_budget,
-                            collator,
-                        )
-                        .map_err(|error| Unsupported::new(error.message))?;
-                        if !output.errors.is_empty() {
-                            return Err(Unsupported::new(
-                                "cannot inspect the directory's collation profile",
-                            ));
-                        }
-                    } else if is_link(&metadata) && is_directory(&metadata) {
-                        return Err(Unsupported::new(
-                            "Get-ChildItem on a reparse-point root is outside the native profile",
-                        ));
-                    } else {
-                        if selected(&metadata, &args, &path) {
-                            collator
-                                .sort_key(
-                                    file_name(&path)
-                                        .map_err(|error| Unsupported::new(error.message))?,
-                                    &mut listing_budget,
-                                )
-                                .map_err(|error| Unsupported::new(error.message))?;
-                            reserve_listing_result(&path, &args, &mut listing_budget)
-                                .map_err(|error| Unsupported::new(error.message))?;
-                        }
-                    }
-                }
-            }
+    if read_command(&command.name) {
+        let (_, output) = read_query(&command.name, &args, &[], context, &mut listing_budget)
+            .map_err(|error| Unsupported::new(error.message))?;
+        let wildcard = args.get("literalpath").is_none()
+            && path_values(&args, &[], command.name == "get-childitem")
+                .map_err(|error| Unsupported::new(error.message))?
+                .iter()
+                .any(|path| path.contains('*'));
+        if !output.errors.is_empty() && (command.name == "get-childitem" || wildcard) {
+            return Err(Unsupported::new(
+                "cannot inspect filesystem enumeration metadata",
+            ));
         }
+        return Ok(());
+    }
+    for path in path_values(&args, &[], command.name == "get-location")
+        .map_err(|error| Unsupported::new(error.message))?
+    {
+        local_path(&path, context).map_err(|error| Unsupported::new(error.message))?;
     }
     for key in ["destination", "childpath", "newname"] {
         if let Some(value) = args.get(key) {
@@ -198,7 +151,7 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
 }
 
 /// Called only when filesystem objects reach an ordinary display sink.
-/// Projections and -Name must not lose native eligibility because of links.
+/// Projections and nonrecursive -Name do not require link-target display.
 pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsupported> {
     if !cfg!(windows) {
         return Err(Unsupported::new(
@@ -210,19 +163,15 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
     if command.name == "get-childitem" && args.flag("name") {
         return Ok(());
     }
-    let paths = if command.name == "get-childitem" {
-        listing_paths(&args, &[], context, &mut budget)
-    } else {
-        path_values(&args, &[], false)
+    if read_command(&command.name) {
+        let (entries, _) = read_query(&command.name, &args, &[], context, &mut budget)
+            .map_err(|error| Unsupported::new(error.message))?;
+        for entry in entries {
+            validate_display_metadata(&entry.metadata)?;
+        }
+        return Ok(());
     }
-    .map_err(|error| Unsupported::new(error.message))?;
-    let collator = if command.name == "get-childitem" {
-        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
-    } else {
-        None
-    };
-    let mut visited = 0;
-    for path in paths {
+    for path in path_values(&args, &[], false).map_err(|error| Unsupported::new(error.message))? {
         context
             .check_cancelled()
             .map_err(|error| Unsupported::new(error.message))?;
@@ -232,32 +181,7 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
             // file/directory. Neither introduces an unknown link display.
             continue;
         };
-        if command.name == "get-childitem" && is_directory(&metadata) && !is_link(&metadata) {
-            let collator = collator.as_ref().ok_or_else(|| {
-                Unsupported::new("native ICU listing capability was not established")
-            })?;
-            let mut output = CommandOutput::default();
-            let entries = directory_entries(
-                &path,
-                &args,
-                context,
-                &mut visited,
-                &mut output,
-                &mut budget,
-                collator,
-            )
-            .map_err(|error| Unsupported::new(error.message))?;
-            if !output.errors.is_empty() {
-                return Err(Unsupported::new(
-                    "cannot inspect filesystem display metadata",
-                ));
-            }
-            for entry in entries {
-                if selected(&entry.metadata, &args, &entry.path) {
-                    validate_display_metadata(&entry.metadata)?;
-                }
-            }
-        } else if selected(&metadata, &args, &path) {
+        if selected(&metadata, &args, &path) {
             validate_display_metadata(&metadata)?;
         }
     }
@@ -281,19 +205,14 @@ fn validate_display_metadata(metadata: &Metadata) -> Result<(), Unsupported> {
 pub fn names_are_ascii(command: &Command, context: &Context) -> Result<bool, Unsupported> {
     let mut budget = ListingBudget::new(context);
     let args = static_arguments(command, context, &mut budget)?;
-    let paths = if command.name == "get-childitem" {
-        listing_paths(&args, &[], context, &mut budget)
-    } else {
-        path_values(&args, &[], false)
+    if read_command(&command.name) {
+        let (entries, _) = read_query(&command.name, &args, &[], context, &mut budget)
+            .map_err(|error| Unsupported::new(error.message))?;
+        return Ok(entries
+            .iter()
+            .all(|entry| name_is_printable_ascii(&entry.name)));
     }
-    .map_err(|error| Unsupported::new(error.message))?;
-    let collator = if command.name == "get-childitem" {
-        Some(listing_profile(context).map_err(|error| Unsupported::new(error.message))?)
-    } else {
-        None
-    };
-    let mut visited = 0;
-    for path in paths {
+    for path in path_values(&args, &[], false).map_err(|error| Unsupported::new(error.message))? {
         context
             .check_cancelled()
             .map_err(|error| Unsupported::new(error.message))?;
@@ -310,31 +229,7 @@ pub fn names_are_ascii(command: &Command, context: &Context) -> Result<bool, Uns
             }
             Err(_) => continue,
         };
-        if command.name == "get-childitem" && is_directory(&metadata) && !is_link(&metadata) {
-            let mut output = CommandOutput::default();
-            let entries = directory_entries(
-                &path,
-                &args,
-                context,
-                &mut visited,
-                &mut output,
-                &mut budget,
-                collator.as_ref().ok_or_else(|| {
-                    Unsupported::new("native ICU listing capability was not established")
-                })?,
-            )
-            .map_err(|error| Unsupported::new(error.message))?;
-            if !output.errors.is_empty() {
-                return Err(Unsupported::new("cannot inspect filesystem name proof"));
-            }
-            for entry in entries {
-                if !name_is_printable_ascii(
-                    file_name(&entry.path).map_err(|error| Unsupported::new(error.message))?,
-                ) {
-                    return Ok(false);
-                }
-            }
-        } else if selected(&metadata, &args, &path)
+        if selected(&metadata, &args, &path)
             && !name_is_printable_ascii(
                 file_name(&path).map_err(|error| Unsupported::new(error.message))?,
             )
@@ -380,13 +275,21 @@ pub fn execute(
     if name == "join-path" || name == "split-path" {
         return path_command(name, args, input, context);
     }
-    let default = name == "get-childitem";
     let mut listing_budget = ListingBudget::new(context);
-    let paths = if name == "get-childitem" {
-        listing_paths(args, input, context, &mut listing_budget)?
-    } else {
-        path_values(args, input, default)?
-    };
+    if read_command(name) {
+        let (entries, mut output) = read_query(name, args, input, context, &mut listing_budget)?;
+        for entry in entries {
+            context.check_cancelled()?;
+            let value = if args.flag("name") {
+                Value::String(entry.name)
+            } else {
+                item_record(&entry.path, &entry.metadata)?
+            };
+            push_value(&mut output, value, context)?;
+        }
+        return Ok(output);
+    }
+    let paths = path_values(args, input, false)?;
     // Validate every source before any operation, rather than discovering a
     // provider-qualified second source after mutating the first one.
     let paths = paths
@@ -397,102 +300,9 @@ pub fn execute(
         return Err(EngineError::new("filesystem path count limit exceeded"));
     }
     let mut output = CommandOutput::default();
-    let mut visited = 0;
-    let collator = if name == "get-childitem" {
-        Some(listing_profile(context)?)
-    } else {
-        None
-    };
     for path in paths {
         context.check_cancelled()?;
         match name {
-            "get-childitem" => {
-                let collator = collator.as_ref().ok_or_else(|| {
-                    EngineError::new("native ICU listing capability was not established")
-                })?;
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if is_directory(&metadata) && !is_link(&metadata) => {
-                        let entries = directory_entries(
-                            &path,
-                            args,
-                            context,
-                            &mut visited,
-                            &mut output,
-                            &mut listing_budget,
-                            collator,
-                        )?;
-                        for entry in entries {
-                            context.check_cancelled()?;
-                            if selected(&entry.metadata, args, &entry.path) {
-                                let value = if args.flag("name") {
-                                    Value::String(file_name(&entry.path)?.to_owned())
-                                } else {
-                                    item_record(&entry.path, &entry.metadata)?
-                                };
-                                push_value(&mut output, value, context)?;
-                            }
-                        }
-                    }
-                    Ok(metadata) if is_link(&metadata) && is_directory(&metadata) => {
-                        listing_error(
-                            &mut output,
-                            &path,
-                            "listing a reparse-point root is outside the native profile",
-                            context,
-                            &mut listing_budget,
-                        )?;
-                    }
-                    Ok(metadata) => {
-                        if selected(&metadata, args, &path) {
-                            collator.sort_key(file_name(&path)?, &mut listing_budget)?;
-                            reserve_listing_result(&path, args, &mut listing_budget)?;
-                            let value = if args.flag("name") {
-                                Value::String(file_name(&path)?.to_owned())
-                            } else {
-                                item_record(&path, &metadata)?
-                            };
-                            push_value(&mut output, value, context)?;
-                        }
-                    }
-                    Err(error) => {
-                        listing_error(&mut output, &path, error, context, &mut listing_budget)?
-                    }
-                }
-            }
-            "get-item" => match fs::symlink_metadata(&path) {
-                Ok(metadata) if !hidden(&metadata, &path) || args.flag("force") => {
-                    push_value(&mut output, item_record(&path, &metadata)?, context)?;
-                }
-                Ok(_) => push_error(&mut output, &path, "item is hidden; use -Force", context)?,
-                Err(error) => push_error(&mut output, &path, error, context)?,
-            },
-            "test-path" => {
-                let kind = args
-                    .get("pathtype")
-                    .map(scalar_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "Any".into());
-                if !["any", "leaf", "container"].contains(&kind.to_ascii_lowercase().as_str()) {
-                    return Err(EngineError::new("PathType must be Any, Leaf, or Container"));
-                }
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) => {
-                        let exists = match kind.to_ascii_lowercase().as_str() {
-                            "leaf" => !is_directory(&metadata),
-                            "container" => is_directory(&metadata),
-                            _ => true,
-                        };
-                        push_value(&mut output, Value::Bool(exists), context)?;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        push_value(&mut output, Value::Bool(false), context)?;
-                    }
-                    Err(error) => {
-                        push_error(&mut output, &path, error, context)?;
-                        push_value(&mut output, Value::Bool(false), context)?;
-                    }
-                }
-            }
             "resolve-path" => match fs::symlink_metadata(&path) {
                 Ok(_) => {
                     // PowerShell resolves provider paths, not symbolic-link targets.
@@ -715,6 +525,10 @@ fn validate_path_text(value: &str) -> Result<(), EngineError> {
 
 fn local_path(value: &str, context: &Context) -> Result<PathBuf, EngineError> {
     validate_path_text(value)?;
+    normalize_local_path(value, context)
+}
+
+fn normalize_local_path(value: &str, context: &Context) -> Result<PathBuf, EngineError> {
     #[cfg(windows)]
     let value = value.replace('/', "\\");
     let path = Path::new(&value);
@@ -836,6 +650,248 @@ struct Entry {
     path: PathBuf,
     metadata: Metadata,
     key: Vec<u8>,
+    name: String,
+    order: usize,
+}
+
+fn read_command(name: &str) -> bool {
+    matches!(name, "get-childitem" | "get-item" | "test-path")
+}
+
+/// Only extension globs and the all-items glob have a qualified filesystem
+/// profile. Provider globs, DOS question marks, and escaped/classes/prefix
+/// patterns must delegate before any statement runs.
+struct LeafPattern(String);
+
+impl LeafPattern {
+    fn parse(pattern: &str) -> Result<Self, EngineError> {
+        if pattern == "*"
+            || pattern.strip_prefix("*.").is_some_and(|extension| {
+                !extension.is_empty()
+                    && extension.len() <= 255
+                    && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+        {
+            Ok(Self(pattern[1..].into()))
+        } else {
+            Err(EngineError::new(
+                "filesystem patterns currently require * or *.alphanumeric-extension",
+            ))
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        // The admitted suffix is ASCII, but filenames are unrestricted Unicode.
+        // CompareStringOrdinal implements Windows ordinal-ignore-case matching
+        // without applying listing collation's width/kana equivalences.
+        let start = name
+            .char_indices()
+            .rev()
+            .nth(self.0.len() - 1)
+            .map_or(0, |(index, _)| index);
+        #[cfg(windows)]
+        {
+            component_equal(
+                &Component::Normal(std::ffi::OsStr::new(&name[start..])),
+                &Component::Normal(std::ffi::OsStr::new(&self.0)),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            name[start..].eq_ignore_ascii_case(&self.0)
+        }
+    }
+}
+
+struct ReadSource {
+    path: PathBuf,
+    pattern: Option<LeafPattern>,
+}
+
+fn read_source(
+    name: &str,
+    text: &str,
+    args: &BoundArgs,
+    context: &Context,
+) -> Result<ReadSource, EngineError> {
+    let literal = args.get("literalpath").is_some();
+    if !literal && text.contains(['?', '[', ']', '`']) {
+        return Err(EngineError::new("unqualified filesystem wildcard syntax"));
+    }
+    if !literal && text.contains('*') {
+        if args.flag("recurse") && !args.flag("name") {
+            return Err(EngineError::new(
+                "recursive wildcard Path object ordering requires pwsh; use a literal root and -Filter",
+            ));
+        }
+        if name == "test-path" && args.get("pathtype").is_some() {
+            return Err(EngineError::new(
+                "wildcard Test-Path with PathType requires provider resolution parity",
+            ));
+        }
+        let (parent, leaf) = text
+            .rfind(['\\', '/'])
+            .map_or((".", text), |index| (&text[..=index], &text[index + 1..]));
+        return Ok(ReadSource {
+            path: local_path(parent, context)?,
+            pattern: Some(LeafPattern::parse(leaf)?),
+        });
+    }
+    // Brackets are ordinary filename characters with -LiteralPath.
+    if literal {
+        validate_path_text(&text.replace(['[', ']'], "_"))?;
+        return Ok(ReadSource {
+            path: normalize_local_path(text, context)?,
+            pattern: None,
+        });
+    }
+    Ok(ReadSource {
+        path: local_path(text, context)?,
+        pattern: None,
+    })
+}
+
+struct ReadQuery<'a> {
+    args: &'a BoundArgs,
+    context: &'a Context,
+    budget: &'a mut ListingBudget,
+    collator: Option<ListingCollator>,
+    filter: Option<LeafPattern>,
+    visited: usize,
+    entries: Vec<Entry>,
+    output: CommandOutput,
+}
+
+fn read_query(
+    name: &str,
+    args: &BoundArgs,
+    input: &[Value],
+    context: &Context,
+    budget: &mut ListingBudget,
+) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
+    if name != "get-childitem" {
+        path_values(args, input, false)?;
+    }
+    let sources = listing_paths(args, input, context, budget)?
+        .iter()
+        .map(|text| read_source(name, text, args, context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let filter = args
+        .get("filter")
+        .map(scalar_string)
+        .transpose()?
+        .map(|pattern| LeafPattern::parse(&pattern))
+        .transpose()?;
+    let collator =
+        if name == "get-childitem" || sources.iter().any(|source| source.pattern.is_some()) {
+            Some(listing_profile(context)?)
+        } else {
+            None
+        };
+    let mut query = ReadQuery {
+        args,
+        context,
+        budget,
+        collator,
+        filter,
+        visited: 0,
+        entries: Vec::new(),
+        output: CommandOutput::default(),
+    };
+    for source in sources {
+        context.check_cancelled()?;
+        let first = query.entries.len();
+        let metadata = fs::symlink_metadata(&source.path);
+        match metadata {
+            Ok(metadata)
+                if name == "test-path" && source.pattern.is_some() && !is_directory(&metadata) => {}
+            Ok(metadata)
+                if source.pattern.is_some()
+                    || (name == "get-childitem" && is_directory(&metadata)) =>
+            {
+                if is_link(&metadata) {
+                    return Err(EngineError::new(
+                        "enumeration of a reparse-point root requires pwsh",
+                    ));
+                }
+                query.directory(&source.path, &source.path, source.pattern.as_ref(), 0)?;
+            }
+            Ok(metadata) if name == "test-path" => {
+                let kind = args.get("pathtype").map(scalar_string).transpose()?;
+                let exists = match kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("leaf") => !is_directory(&metadata),
+                    Some("container") => is_directory(&metadata),
+                    _ => true,
+                };
+                push_value(&mut query.output, Value::Bool(exists), context)?;
+                continue;
+            }
+            Ok(metadata) if selected(&metadata, args, &source.path) => {
+                // Provider -Filter applies to enumeration, not an explicit file.
+                query.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
+            }
+            Ok(_) if name == "get-item" => {
+                push_error(
+                    &mut query.output,
+                    &source.path,
+                    "item is hidden; use -Force",
+                    context,
+                )?;
+            }
+            Ok(_) => {}
+            Err(error) if name == "test-path" && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                listing_error(
+                    &mut query.output,
+                    &source.path,
+                    error,
+                    context,
+                    query.budget,
+                )?;
+            }
+        }
+        if name == "test-path" {
+            let exists = query.entries.len() != first;
+            query.entries.truncate(first);
+            push_value(&mut query.output, Value::Bool(exists), context)?;
+        }
+    }
+    Ok((query.entries, query.output))
+}
+
+impl ReadQuery<'_> {
+    fn matches(&self, path: &Path, pattern: Option<&LeafPattern>) -> Result<bool, EngineError> {
+        let name = file_name(path)?;
+        Ok(pattern.is_none_or(|pattern| pattern.matches(name))
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|filter| filter.matches(name)))
+    }
+
+    fn retain(
+        &mut self,
+        path: &Path,
+        metadata: &Metadata,
+        name: String,
+    ) -> Result<(), EngineError> {
+        if self.entries.len() >= self.context.limits.max_values {
+            return Err(EngineError::new("filesystem result count limit exceeded"));
+        }
+        reserve_listing_result(path, self.args, self.budget)?;
+        self.budget.reserve(name.len())?;
+        self.entries.push(Entry {
+            path: path.into(),
+            metadata: metadata.clone(),
+            key: Vec::new(),
+            name,
+            order: 0,
+        });
+        Ok(())
+    }
 }
 
 struct ListingBudget {
@@ -1423,81 +1479,144 @@ fn listing_profile(context: &Context) -> Result<ListingCollator, EngineError> {
     }
 }
 
-fn directory_entries(
-    path: &Path,
-    args: &BoundArgs,
-    context: &Context,
-    visited: &mut usize,
-    output: &mut CommandOutput,
-    budget: &mut ListingBudget,
-    collator: &ListingCollator,
-) -> Result<Vec<Entry>, EngineError> {
-    let iterator = match fs::read_dir(path) {
-        Ok(iterator) => iterator,
-        Err(error) => {
-            listing_error(output, path, error, context, budget)?;
-            return Ok(Vec::new());
-        }
-    };
-    let mut entries = Vec::new();
-    for entry in iterator {
-        context.check_cancelled()?;
-        *visited += 1;
-        if *visited > context.limits.max_values || *visited > context.limits.max_steps {
+impl ReadQuery<'_> {
+    fn directory(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        pattern: Option<&LeafPattern>,
+        depth: usize,
+    ) -> Result<(), EngineError> {
+        self.context.check_cancelled()?;
+        if depth > self.context.limits.max_depth {
             return Err(EngineError::new(
-                "filesystem enumeration count limit exceeded",
+                "filesystem enumeration depth limit exceeded",
             ));
         }
-        let entry = match entry {
-            Ok(entry) => entry,
+        let iterator = match fs::read_dir(path) {
+            Ok(iterator) => iterator,
             Err(error) => {
-                listing_error(output, path, error, context, budget)?;
-                continue;
+                listing_error(&mut self.output, path, error, self.context, self.budget)?;
+                return Ok(());
             }
         };
-        let name = entry.file_name();
-        let path_bytes = path
-            .as_os_str()
-            .len()
-            .saturating_add(name.len())
-            .saturating_add(1);
-        // DirEntry::metadata does not follow symlinks. On Windows it uses the
-        // enumerated attributes, so invisible/projection-filtered entries need
-        // neither an allocated full path nor collation/display eligibility.
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                budget.reserve(path_bytes.saturating_mul(2))?;
-                listing_error(output, &entry.path(), error, context, budget)?;
+        let mut entries = Vec::new();
+        for entry in iterator {
+            self.context.check_cancelled()?;
+            self.visited += 1;
+            if self.visited > self.context.limits.max_values
+                || self.visited > self.context.limits.max_steps
+            {
+                return Err(EngineError::new(
+                    "filesystem enumeration count limit exceeded",
+                ));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    listing_error(&mut self.output, path, error, self.context, self.budget)?;
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let path_bytes = path
+                .as_os_str()
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(1);
+            // Metadata does not follow reparse points. Traversal eligibility is
+            // independent of -File/-Directory/-Filter, which only select output.
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    self.budget.reserve(path_bytes.saturating_mul(2))?;
+                    listing_error(
+                        &mut self.output,
+                        &entry.path(),
+                        error,
+                        self.context,
+                        self.budget,
+                    )?;
+                    continue;
+                }
+            };
+            let visible = self.args.flag("force")
+                || self.args.flag("hidden")
+                || !hidden(&metadata, Path::new(&name));
+            if visible && self.args.flag("recurse") && is_directory(&metadata) && is_link(&metadata)
+            {
+                // -Name uses engine-side recursion, unlike object enumeration:
+                // it can follow directory links even without -FollowSymlink.
+                // Non-symlink reparse tags also have provider-specific traversal.
+                if self.args.flag("name") || !metadata.file_type().is_symlink() {
+                    return Err(EngineError::new(
+                        "recursive Name or unqualified reparse-point traversal requires pwsh",
+                    ));
+                }
+            }
+            let traverse =
+                self.args.flag("recurse") && is_directory(&metadata) && !is_link(&metadata);
+            if !visible || (!traverse && !selected(&metadata, self.args, Path::new(&name))) {
                 continue;
             }
-        };
-        if !selected(&metadata, args, Path::new(&name)) {
-            continue;
+            // Account for full-path/name buffers, the retained result copy,
+            // Vec growth, and stable-sort scratch before allocation.
+            self.budget.reserve(
+                path_bytes
+                    .saturating_mul(6)
+                    .saturating_add(name.len().saturating_mul(3))
+                    .saturating_add(std::mem::size_of::<Entry>().saturating_mul(4)),
+            )?;
+            let path = entry.path();
+            let key = self
+                .collator
+                .as_ref()
+                .ok_or_else(|| {
+                    EngineError::new("native ICU listing capability was not established")
+                })?
+                .sort_key(file_name(&path)?, self.budget)?;
+            entries.push(Entry {
+                path,
+                metadata,
+                key,
+                name: String::new(),
+                order: self.visited,
+            });
         }
-        // Reserve before allocating the full path/key or retaining the entry.
-        // Four Entry slots cover Vec growth plus stable-sort scratch storage.
-        budget.reserve(
-            path_bytes
-                .saturating_mul(2)
-                .saturating_add(name.len().saturating_mul(3))
-                .saturating_add(std::mem::size_of::<Entry>().saturating_mul(4)),
-        )?;
-        let path = entry.path();
-        let key = collator.sort_key(file_name(&path)?, budget)?;
-        reserve_listing_result(&path, args, budget)?;
-        entries.push(Entry {
-            path,
-            metadata,
-            key,
+        entries.sort_by(|left, right| {
+            is_directory(&right.metadata)
+                .cmp(&is_directory(&left.metadata))
+                .then_with(|| left.key.cmp(&right.key))
         });
+        for entry in &entries {
+            self.context.check_cancelled()?;
+            if selected(&entry.metadata, self.args, &entry.path)
+                && self.matches(&entry.path, pattern)?
+            {
+                let name = if self.args.flag("recurse") {
+                    path_text(entry.path.strip_prefix(root).map_err(|_| {
+                        EngineError::new("filesystem result escaped its enumeration root")
+                    })?)?
+                } else {
+                    file_name(&entry.path)?
+                };
+                self.retain(&entry.path, &entry.metadata, name.into())?;
+            }
+        }
+        if self.args.flag("recurse") {
+            if !self.args.flag("name") {
+                // Provider object recursion visits directories in filesystem
+                // enumeration order; engine -Name recursion uses collated names.
+                entries.sort_by_key(|entry| entry.order);
+            }
+            for entry in entries {
+                if is_directory(&entry.metadata) && !is_link(&entry.metadata) {
+                    self.directory(root, &entry.path, pattern, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
     }
-    entries.sort_by(|left, right| {
-        is_directory(&right.metadata)
-            .cmp(&is_directory(&left.metadata))
-            .then_with(|| left.key.cmp(&right.key))
-    });
-    Ok(entries)
 }
 
 fn push_value(
@@ -2313,7 +2432,7 @@ mod tests {
             "env:PATH",
             "HKLM:\\Software",
             "C:relative",
-            "*.txt",
+            "a?.txt",
             "\\\\server\\share",
         ] {
             assert!(execute("get-item", &arguments(path, &[]), &[], &mut context).is_err());
@@ -2622,6 +2741,72 @@ mod tests {
             assert!(output.errors.is_empty());
             assert_eq!(output.values.len(), 12);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recursive_listing_bounds_traversal_even_when_no_files_match() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.0.join("child").join("deep")).unwrap();
+        fs::write(fixture.0.join("child").join("deep").join("leaf.txt"), b"x").unwrap();
+        let mut context = fixture.context();
+        let args = arguments(
+            ".",
+            &[
+                ("recurse", Value::Bool(true)),
+                ("file", Value::Bool(true)),
+                ("filter", Value::String("*.absent".into())),
+                ("name", Value::Bool(true)),
+            ],
+        );
+        let command = Command {
+            name: "get-childitem".into(),
+            arguments: vec![
+                Argument::Named("recurse".into(), None),
+                Argument::Named("file".into(), None),
+                Argument::Named("name".into(), None),
+                Argument::Named(
+                    "filter".into(),
+                    Some(Expr::Literal(Value::String("*.absent".into()))),
+                ),
+            ],
+        };
+        context.limits.max_depth = 1;
+        assert!(validate(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("depth"));
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("depth"));
+        context.limits.max_depth = 64;
+        context.limits.max_values = 1;
+        assert!(validate(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("count"));
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("count"));
+        context.limits.max_values = 100;
+        context.limits.max_output_bytes = 128;
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("get-childitem", &args, &[], &mut context).is_err());
+        context.limits.max_output_bytes = 1024 * 1024;
+        validate(&command, &context).unwrap();
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .unwrap()
+            .values
+            .is_empty());
+        context
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(validate(&command, &context).is_err());
+        assert!(execute("get-childitem", &args, &[], &mut context).is_err());
     }
 
     #[test]
