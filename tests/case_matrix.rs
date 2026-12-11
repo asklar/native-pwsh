@@ -53,6 +53,26 @@ fn integrated_parity_cases_match_pwsh_without_fallback_masking() {
 }
 
 #[test]
+fn filesystem_v1_catalog_matches_pinned_pwsh_with_native_only_positives() {
+    let native = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE")
+        .expect("filesystem v1 differential tests require PWSH_TEST_ORACLE");
+    let mut sandbox = Sandbox::new().unwrap();
+    for case in cases().iter().filter(|case| {
+        case.invocation.is_some()
+            && matches!(case.feature, "Get-ChildItem" | "Get-Item" | "Test-Path")
+    }) {
+        let actual = sandbox.run(native, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &actual, &expected).unwrap();
+        assert_eq!(actual.exit_code, Some(0), "{}", case.id);
+        assert!(actual.stderr.is_empty(), "{}", case.id);
+    }
+}
+
+#[test]
 fn shared_case_matrix_matches_pwsh_without_fallback_masking_native_gaps() {
     let native_executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").unwrap_or_else(|| "pwsh".into());

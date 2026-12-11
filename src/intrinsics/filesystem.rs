@@ -26,6 +26,9 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                     ("hidden", S),
                     ("recurse", S),
                     ("filter", V),
+                    ("depth", V),
+                    ("include", V),
+                    ("exclude", V),
                 ],
                 1,
             ),
@@ -123,8 +126,12 @@ pub fn validate(command: &Command, context: &Context) -> Result<(), Unsupported>
             && path_values(&args, &[], command.name == "get-childitem")
                 .map_err(|error| Unsupported::new(error.message))?
                 .iter()
-                .any(|path| path.contains('*'));
-        if !output.errors.is_empty() && (command.name == "get-childitem" || wildcard) {
+                .any(|path| path.contains(['*', '?', '[']));
+        let multiple = path_values(&args, &[], command.name == "get-childitem")
+            .map_err(|error| Unsupported::new(error.message))?
+            .len()
+            > 1;
+        if !output.errors.is_empty() && (command.name == "get-childitem" || wildcard || multiple) {
             return Err(Unsupported::new(
                 "cannot inspect filesystem enumeration metadata",
             ));
@@ -406,6 +413,16 @@ fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
     if name == "split-path" && args.flag("parent") && args.flag("leaf") {
         return Err(EngineError::new("Parent and Leaf are mutually exclusive"));
     }
+    if let Some(depth) = args.get("depth") {
+        if !matches!(depth, Value::Int(0..=4_294_967_295)) {
+            return Err(EngineError::new("Depth must be a constant UInt32"));
+        }
+        if matches!(args.get("recurse"), Some(Value::Bool(false))) {
+            return Err(EngineError::new(
+                "Depth with explicitly false Recurse requires ordered parameter binding",
+            ));
+        }
+    }
     for (parameter, permitted) in [
         ("pathtype", &["any", "leaf", "container"][..]),
         ("itemtype", &["file", "directory"][..]),
@@ -658,31 +675,87 @@ fn read_command(name: &str) -> bool {
     matches!(name, "get-childitem" | "get-item" | "test-path")
 }
 
-/// Only extension globs and the all-items glob have a qualified filesystem
-/// profile. Provider globs, DOS question marks, and escaped/classes/prefix
-/// patterns must delegate before any statement runs.
-struct LeafPattern(String);
+enum LeafPattern {
+    Suffix(String),
+    Ascii(regex::Regex),
+}
 
 impl LeafPattern {
-    fn parse(pattern: &str) -> Result<Self, EngineError> {
-        if pattern == "*"
+    fn suffix(pattern: &str) -> bool {
+        pattern == "*"
             || pattern.strip_prefix("*.").is_some_and(|extension| {
                 !extension.is_empty()
                     && extension.len() <= 255
                     && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
             })
-        {
-            Ok(Self(pattern[1..].into()))
+    }
+
+    fn parse(pattern: &str, budget: &mut ListingBudget) -> Result<Self, EngineError> {
+        if Self::suffix(pattern) {
+            budget.reserve(pattern.len())?;
+            Ok(Self::Suffix(pattern[1..].into()))
         } else {
-            Err(EngineError::new(
-                "filesystem patterns currently require * or *.alphanumeric-extension",
-            ))
+            if pattern.len() > 255
+                || !name_is_printable_ascii(pattern)
+                || pattern.contains(['`', '\\', '/', ':'])
+            {
+                return Err(EngineError::new("unqualified provider wildcard pattern"));
+            }
+            budget.reserve(128 * 1024)?;
+            let mut expression = String::from("(?i)\\A");
+            let mut chars = pattern.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '*' => expression.push_str(".*"),
+                    '?' => expression.push('.'),
+                    '[' => {
+                        expression.push('[');
+                        let mut count = 0;
+                        loop {
+                            let Some(ch) = chars.next() else {
+                                return Err(EngineError::new("unclosed wildcard character class"));
+                            };
+                            if ch == ']' && count > 0 {
+                                break;
+                            }
+                            if ch == '-' {
+                                expression.push('-');
+                            } else {
+                                use std::fmt::Write;
+                                write!(expression, "\\x{:02X}", ch as u32)
+                                    .expect("writing to a String cannot fail");
+                            }
+                            count += 1;
+                        }
+                        expression.push(']');
+                    }
+                    ch => expression.push_str(&regex::escape(&ch.to_string())),
+                }
+            }
+            expression.push_str("\\z");
+            regex::RegexBuilder::new(&expression)
+                .size_limit(64 * 1024)
+                .dfa_size_limit(16 * 1024)
+                .build()
+                .map(Self::Ascii)
+                .map_err(|_| EngineError::new("unqualified wildcard character class"))
         }
     }
 
-    fn matches(&self, name: &str) -> bool {
-        if self.0.is_empty() {
-            return true;
+    fn matches(&self, name: &str) -> Result<bool, EngineError> {
+        let suffix = match self {
+            Self::Suffix(suffix) => suffix,
+            Self::Ascii(pattern) => {
+                if !name_is_printable_ascii(name) {
+                    return Err(EngineError::new(
+                        "general provider patterns require ASCII candidate names",
+                    ));
+                }
+                return Ok(pattern.is_match(name));
+            }
+        };
+        if suffix.is_empty() {
+            return Ok(true);
         }
         // The admitted suffix is ASCII, but filenames are unrestricted Unicode.
         // CompareStringOrdinal implements Windows ordinal-ignore-case matching
@@ -690,19 +763,92 @@ impl LeafPattern {
         let start = name
             .char_indices()
             .rev()
-            .nth(self.0.len() - 1)
+            .nth(suffix.len() - 1)
             .map_or(0, |(index, _)| index);
         #[cfg(windows)]
         {
-            component_equal(
+            Ok(component_equal(
                 &Component::Normal(std::ffi::OsStr::new(&name[start..])),
-                &Component::Normal(std::ffi::OsStr::new(&self.0)),
-            )
+                &Component::Normal(std::ffi::OsStr::new(suffix)),
+            ))
         }
         #[cfg(not(windows))]
         {
-            name[start..].eq_ignore_ascii_case(&self.0)
+            Ok(name[start..].eq_ignore_ascii_case(suffix))
         }
+    }
+}
+
+// FileSystemProvider enumerates -Filter with MatchType.Win32, not the
+// PowerShell WildcardPattern used by Path/Include/Exclude. In particular a DOS
+// question mark can consume zero characters at a dot or at the end of a name.
+// A dot preceding a question mark may itself consume zero at the end.
+enum FilterPattern {
+    Leaf(LeafPattern),
+    Dos(Vec<u8>),
+}
+
+impl FilterPattern {
+    fn parse(pattern: &str, budget: &mut ListingBudget) -> Result<Self, EngineError> {
+        if pattern.is_empty() || pattern == "*.*" {
+            return Ok(Self::Leaf(LeafPattern::Suffix(String::new())));
+        }
+        if LeafPattern::suffix(pattern) {
+            return Ok(Self::Leaf(LeafPattern::parse(pattern, budget)?));
+        }
+        if pattern.len() > 255
+            || !name_is_printable_ascii(pattern)
+            || pattern.contains(['\\', '/', ':', '`', '<', '>', '"'])
+            || pattern.ends_with('.')
+            || pattern.contains(".*")
+        {
+            return Err(EngineError::new("unqualified Win32 Filter pattern"));
+        }
+        budget.reserve(pattern.len().saturating_mul(2).saturating_add(4096))?;
+        let mut tokens = pattern.to_ascii_uppercase().into_bytes();
+        for index in 0..tokens.len().saturating_sub(1) {
+            if tokens[index] == b'.' && tokens[index + 1] == b'?' {
+                tokens[index] = b'"';
+            }
+        }
+        Ok(Self::Dos(tokens))
+    }
+
+    fn matches(&self, name: &str) -> Result<bool, EngineError> {
+        let Self::Dos(pattern) = self else {
+            let Self::Leaf(pattern) = self else {
+                unreachable!()
+            };
+            return pattern.matches(name);
+        };
+        if !name_is_printable_ascii(name) {
+            return Err(EngineError::new(
+                "general Win32 Filter requires ASCII candidate names",
+            ));
+        }
+        let name = name.to_ascii_uppercase();
+        let mut states = vec![false; name.len() + 1];
+        states[0] = true;
+        for token in pattern {
+            let mut next = vec![false; states.len()];
+            for index in 0..states.len() {
+                match token {
+                    b'*' => next[index] = states[index] || (index > 0 && next[index - 1]),
+                    b'"' if index == name.len() => next[index] |= states[index],
+                    b'"' if name.as_bytes()[index] == b'.' => next[index + 1] |= states[index],
+                    b'?' if index == name.len() || name.as_bytes()[index] == b'.' => {
+                        next[index] |= states[index];
+                    }
+                    b'?' if states[index] => next[index + 1] = true,
+                    token if index < name.len() && *token == name.as_bytes()[index] => {
+                        next[index + 1] |= states[index];
+                    }
+                    _ => {}
+                }
+            }
+            states = next;
+        }
+        Ok(states[name.len()])
     }
 }
 
@@ -712,24 +858,20 @@ struct ReadSource {
 }
 
 fn read_source(
-    name: &str,
+    _name: &str,
     text: &str,
     args: &BoundArgs,
     context: &Context,
+    budget: &mut ListingBudget,
 ) -> Result<ReadSource, EngineError> {
     let literal = args.get("literalpath").is_some();
-    if !literal && text.contains(['?', '[', ']', '`']) {
+    if !literal && text.contains('`') {
         return Err(EngineError::new("unqualified filesystem wildcard syntax"));
     }
-    if !literal && text.contains('*') {
-        if args.flag("recurse") && !args.flag("name") {
+    if !literal && text.contains(['*', '?', '[']) {
+        if recursive(args) && !args.flag("name") {
             return Err(EngineError::new(
                 "recursive wildcard Path object ordering requires pwsh; use a literal root and -Filter",
-            ));
-        }
-        if name == "test-path" && args.get("pathtype").is_some() {
-            return Err(EngineError::new(
-                "wildcard Test-Path with PathType requires provider resolution parity",
             ));
         }
         let (parent, leaf) = text
@@ -737,7 +879,7 @@ fn read_source(
             .map_or((".", text), |index| (&text[..=index], &text[index + 1..]));
         return Ok(ReadSource {
             path: local_path(parent, context)?,
-            pattern: Some(LeafPattern::parse(leaf)?),
+            pattern: Some(LeafPattern::parse(leaf, budget)?),
         });
     }
     // Brackets are ordinary filename characters with -LiteralPath.
@@ -759,7 +901,9 @@ struct ReadQuery<'a> {
     context: &'a Context,
     budget: &'a mut ListingBudget,
     collator: Option<ListingCollator>,
-    filter: Option<LeafPattern>,
+    filter: Option<FilterPattern>,
+    include: Vec<LeafPattern>,
+    exclude: Vec<LeafPattern>,
     visited: usize,
     entries: Vec<Entry>,
     output: CommandOutput,
@@ -775,86 +919,161 @@ fn read_query(
     if name != "get-childitem" {
         path_values(args, input, false)?;
     }
-    let sources = listing_paths(args, input, context, budget)?
-        .iter()
-        .map(|text| read_source(name, text, args, context))
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = listing_paths(args, input, context, budget)?;
     let filter = args
         .get("filter")
         .map(scalar_string)
         .transpose()?
-        .map(|pattern| LeafPattern::parse(&pattern))
+        .map(|pattern| FilterPattern::parse(&pattern, budget))
         .transpose()?;
-    let collator =
-        if name == "get-childitem" || sources.iter().any(|source| source.pattern.is_some()) {
-            Some(listing_profile(context)?)
-        } else {
-            None
-        };
+    let mut patterns = |parameter| -> Result<Vec<LeafPattern>, EngineError> {
+        match args.get(parameter) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| LeafPattern::parse(&scalar_string(value)?, budget))
+                .collect(),
+            Some(value) => Ok(vec![LeafPattern::parse(&scalar_string(value)?, budget)?]),
+        }
+    };
+    let include = patterns("include")?;
+    let exclude = patterns("exclude")?;
+    if !args.flag("name")
+        && (!include.is_empty() || !exclude.is_empty())
+        && (args.flag("file") || args.flag("directory") || args.flag("hidden"))
+    {
+        return Err(EngineError::new(
+            "object Include/Exclude with attribute switches requires provider engine parity",
+        ));
+    }
+    let collator = if name == "get-childitem"
+        || (args.get("literalpath").is_none()
+            && paths.iter().any(|path| path.contains(['*', '?', '['])))
+    {
+        Some(listing_profile(context)?)
+    } else {
+        None
+    };
     let mut query = ReadQuery {
         args,
         context,
         budget,
         collator,
         filter,
+        include,
+        exclude,
         visited: 0,
         entries: Vec::new(),
         output: CommandOutput::default(),
     };
-    for source in sources {
-        context.check_cancelled()?;
-        let first = query.entries.len();
-        let metadata = fs::symlink_metadata(&source.path);
-        match metadata {
-            Ok(metadata)
-                if name == "test-path" && source.pattern.is_some() && !is_directory(&metadata) => {}
-            Ok(metadata)
-                if source.pattern.is_some()
-                    || (name == "get-childitem" && is_directory(&metadata)) =>
-            {
-                if is_link(&metadata) {
-                    return Err(EngineError::new(
-                        "enumeration of a reparse-point root requires pwsh",
-                    ));
-                }
-                query.directory(&source.path, &source.path, source.pattern.as_ref(), 0)?;
+    let mut sources = Vec::new();
+    for path in paths {
+        if args.get("literalpath").is_none() && path.contains('`') {
+            return Err(EngineError::new("unqualified filesystem wildcard escape"));
+        }
+        let mut group = Vec::new();
+        let parent_end = path.rfind(['\\', '/']);
+        if args.get("literalpath").is_none()
+            && parent_end.is_some_and(|end| path[..end].contains(['*', '?', '[']))
+        {
+            if recursive(args) {
+                return Err(EngineError::new(
+                    "recursive intermediate wildcard ordering requires pwsh",
+                ));
             }
-            Ok(metadata) if name == "test-path" => {
-                let kind = args.get("pathtype").map(scalar_string).transpose()?;
-                let exists = match kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                    Some("leaf") => !is_directory(&metadata),
-                    Some("container") => is_directory(&metadata),
-                    _ => true,
+            let end = parent_end.unwrap();
+            let leaf = &path[end + 1..];
+            if leaf.is_empty() || leaf == "." || leaf == ".." {
+                return Err(EngineError::new("unqualified intermediate wildcard suffix"));
+            }
+            for parent in query.parents(&path[..end], 0)? {
+                let mut source = read_source(name, leaf, args, context, query.budget)?;
+                source.path = if source.pattern.is_some() {
+                    parent
+                } else {
+                    parent.join(leaf)
                 };
-                push_value(&mut query.output, Value::Bool(exists), context)?;
-                continue;
+                group.push(source);
             }
-            Ok(metadata) if selected(&metadata, args, &source.path) => {
-                // Provider -Filter applies to enumeration, not an explicit file.
-                query.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
-            }
-            Ok(_) if name == "get-item" => {
-                push_error(
-                    &mut query.output,
-                    &source.path,
-                    "item is hidden; use -Force",
-                    context,
-                )?;
-            }
-            Ok(_) => {}
-            Err(error) if name == "test-path" && error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                listing_error(
-                    &mut query.output,
-                    &source.path,
-                    error,
-                    context,
-                    query.budget,
-                )?;
+        } else {
+            group.push(read_source(name, &path, args, context, query.budget)?);
+        }
+        sources.push(group);
+    }
+    for group in sources {
+        let first = query.entries.len();
+        for source in group {
+            context.check_cancelled()?;
+            let metadata = fs::symlink_metadata(&source.path);
+            match metadata {
+                Ok(metadata)
+                    if name == "test-path"
+                        && source.pattern.is_some()
+                        && !is_directory(&metadata) => {}
+                Ok(metadata)
+                    if source.pattern.is_some()
+                        || (name == "get-childitem" && is_directory(&metadata)) =>
+                {
+                    if is_link(&metadata) {
+                        return Err(EngineError::new(
+                            "enumeration of a reparse-point root requires pwsh",
+                        ));
+                    }
+                    if query.manual_objects() && !recursive(args) {
+                        if source.pattern.is_some() {
+                            return Err(EngineError::new(
+                                "nonrecursive wildcard object Include/Exclude requires pwsh",
+                            ));
+                        }
+                        if args.get("literalpath").is_none()
+                            && !query.included(&source.path, false)?
+                        {
+                            continue;
+                        }
+                    }
+                    query.directory(&source.path, &source.path, source.pattern.as_ref(), 0)?;
+                }
+                Ok(metadata) if name == "test-path" => {
+                    query.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
+                }
+                Ok(metadata) if selected(&metadata, args, &source.path) => {
+                    // Provider -Filter applies to enumeration, not an explicit file.
+                    if query.included(&source.path, false)? {
+                        query.retain(&source.path, &metadata, file_name(&source.path)?.into())?;
+                    }
+                }
+                Ok(_) if name == "get-item" => {
+                    push_error(
+                        &mut query.output,
+                        &source.path,
+                        "item is hidden; use -Force",
+                        context,
+                    )?;
+                }
+                Ok(_) => {}
+                Err(error) if name == "test-path" && error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    listing_error(
+                        &mut query.output,
+                        &source.path,
+                        error,
+                        context,
+                        query.budget,
+                    )?;
+                }
             }
         }
         if name == "test-path" {
-            let exists = query.entries.len() != first;
+            let kind = args.get("pathtype").map(scalar_string).transpose()?;
+            let matched = &query.entries[first..];
+            let all_containers =
+                !matched.is_empty() && matched.iter().all(|entry| is_directory(&entry.metadata));
+            let exists = !matched.is_empty()
+                && match kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("leaf") => !all_containers,
+                    Some("container") => all_containers,
+                    _ => true,
+                };
             query.entries.truncate(first);
             push_value(&mut query.output, Value::Bool(exists), context)?;
         }
@@ -863,13 +1082,121 @@ fn read_query(
 }
 
 impl ReadQuery<'_> {
+    fn manual_objects(&self) -> bool {
+        !self.args.flag("name") && (!self.include.is_empty() || !self.exclude.is_empty())
+    }
+
+    fn parents(&mut self, text: &str, depth: usize) -> Result<Vec<PathBuf>, EngineError> {
+        self.context.check_cancelled()?;
+        if depth > self.context.limits.max_depth {
+            return Err(EngineError::new(
+                "filesystem path expansion depth limit exceeded",
+            ));
+        }
+        if !text.contains(['*', '?', '[']) {
+            return Ok(vec![local_path(text, self.context)?]);
+        }
+        let (parent, leaf) = text
+            .rfind(['\\', '/'])
+            .map_or((".", text), |end| (&text[..=end], &text[end + 1..]));
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(EngineError::new(
+                "unqualified intermediate wildcard component",
+            ));
+        }
+        // Drop the trailing separator before recursively resolving the parent.
+        let parent = if parent.contains(['*', '?', '[']) {
+            parent.trim_end_matches(['\\', '/'])
+        } else {
+            parent
+        };
+        let pattern = LeafPattern::parse(leaf, self.budget)?;
+        let mut result = Vec::new();
+        for parent in self.parents(parent, depth + 1)? {
+            let metadata = fs::symlink_metadata(&parent)?;
+            if is_link(&metadata) {
+                return Err(EngineError::new(
+                    "intermediate reparse-point traversal requires pwsh",
+                ));
+            }
+            let mut candidates = Vec::new();
+            for entry in fs::read_dir(&parent)? {
+                self.context.check_cancelled()?;
+                self.visited += 1;
+                if self.visited > self.context.limits.max_values
+                    || self.visited > self.context.limits.max_steps
+                {
+                    return Err(EngineError::new(
+                        "filesystem path expansion count limit exceeded",
+                    ));
+                }
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                let name = entry.file_name();
+                if !is_directory(&metadata)
+                    || (!self.args.flag("force")
+                        && !self.args.flag("hidden")
+                        && hidden(&metadata, Path::new(&name)))
+                    || !pattern.matches(path_text(Path::new(&name))?)?
+                {
+                    continue;
+                }
+                self.budget.reserve(
+                    parent
+                        .as_os_str()
+                        .len()
+                        .saturating_add(name.len())
+                        .saturating_add(1)
+                        .saturating_mul(8)
+                        .saturating_add(256),
+                )?;
+                let path = entry.path();
+                let key = self
+                    .collator
+                    .as_ref()
+                    .ok_or_else(|| EngineError::new("missing path expansion collation"))?
+                    .sort_key(file_name(&path)?, self.budget)?;
+                candidates.push((path, key));
+            }
+            candidates.sort_by(|left, right| left.1.cmp(&right.1));
+            result.extend(candidates.into_iter().map(|(path, _)| path));
+        }
+        Ok(result)
+    }
+
     fn matches(&self, path: &Path, pattern: Option<&LeafPattern>) -> Result<bool, EngineError> {
         let name = file_name(path)?;
-        Ok(pattern.is_none_or(|pattern| pattern.matches(name))
+        Ok(pattern
+            .map(|pattern| pattern.matches(name))
+            .transpose()?
+            .unwrap_or(true)
             && self
                 .filter
                 .as_ref()
-                .is_none_or(|filter| filter.matches(name)))
+                .map(|filter| filter.matches(name))
+                .transpose()?
+                .unwrap_or(true)
+            && self.included(path, true)?)
+    }
+
+    fn included(&self, path: &Path, enumerated: bool) -> Result<bool, EngineError> {
+        if self.args.flag("name")
+            && self.args.get("literalpath").is_some()
+            && (!enumerated || !recursive(self.args))
+        {
+            return Ok(true);
+        }
+        let name = file_name(path)?;
+        let mut include = self.include.is_empty();
+        for pattern in &self.include {
+            include |= pattern.matches(name)?;
+        }
+        for pattern in &self.exclude {
+            if pattern.matches(name)? {
+                return Ok(false);
+            }
+        }
+        Ok(include)
     }
 
     fn retain(
@@ -892,6 +1219,17 @@ impl ReadQuery<'_> {
         });
         Ok(())
     }
+}
+
+fn recursive(args: &BoundArgs) -> bool {
+    args.flag("recurse") || args.get("depth").is_some()
+}
+
+fn descend(args: &BoundArgs, depth: usize) -> bool {
+    recursive(args)
+        && args.get("depth").is_none_or(
+            |limit| matches!(limit, Value::Int(limit) if (depth as u64) < *limit as u64),
+        )
 }
 
 struct ListingBudget {
@@ -930,8 +1268,10 @@ fn reserve_listing_argument(
     }
     budget.reserve(std::mem::size_of::<Value>().saturating_mul(4))?;
     match expr {
+        Expr::Literal(Value::Int(_) | Value::Bool(_)) => {
+            budget.reserve(std::mem::size_of::<Value>())
+        }
         Expr::Literal(Value::String(value)) => budget.reserve(value.len()),
-        Expr::Literal(Value::Bool(_)) => Ok(()),
         Expr::Array(values) => {
             for value in values {
                 reserve_listing_argument(value, depth + 1, context, budget)?;
@@ -1543,19 +1883,22 @@ impl ReadQuery<'_> {
             let visible = self.args.flag("force")
                 || self.args.flag("hidden")
                 || !hidden(&metadata, Path::new(&name));
-            if visible && self.args.flag("recurse") && is_directory(&metadata) && is_link(&metadata)
+            if visible && descend(self.args, depth) && is_directory(&metadata) && is_link(&metadata)
             {
                 // -Name uses engine-side recursion, unlike object enumeration:
                 // it can follow directory links even without -FollowSymlink.
                 // Non-symlink reparse tags also have provider-specific traversal.
-                if self.args.flag("name") || !metadata.file_type().is_symlink() {
+                if self.args.flag("name")
+                    || self.manual_objects()
+                    || !metadata.file_type().is_symlink()
+                {
                     return Err(EngineError::new(
                         "recursive Name or unqualified reparse-point traversal requires pwsh",
                     ));
                 }
             }
             let traverse =
-                self.args.flag("recurse") && is_directory(&metadata) && !is_link(&metadata);
+                descend(self.args, depth) && is_directory(&metadata) && !is_link(&metadata);
             if !visible || (!traverse && !selected(&metadata, self.args, Path::new(&name))) {
                 continue;
             }
@@ -1593,7 +1936,7 @@ impl ReadQuery<'_> {
             if selected(&entry.metadata, self.args, &entry.path)
                 && self.matches(&entry.path, pattern)?
             {
-                let name = if self.args.flag("recurse") {
+                let name = if recursive(self.args) {
                     path_text(entry.path.strip_prefix(root).map_err(|_| {
                         EngineError::new("filesystem result escaped its enumeration root")
                     })?)?
@@ -1602,8 +1945,15 @@ impl ReadQuery<'_> {
                 };
                 self.retain(&entry.path, &entry.metadata, name.into())?;
             }
+            if self.manual_objects()
+                && descend(self.args, depth)
+                && is_directory(&entry.metadata)
+                && !is_link(&entry.metadata)
+            {
+                self.directory(root, &entry.path, pattern, depth + 1)?;
+            }
         }
-        if self.args.flag("recurse") {
+        if descend(self.args, depth) && !self.manual_objects() {
             if !self.args.flag("name") {
                 // Provider object recursion visits directories in filesystem
                 // enumeration order; engine -Name recursion uses collated names.
@@ -2432,7 +2782,7 @@ mod tests {
             "env:PATH",
             "HKLM:\\Software",
             "C:relative",
-            "a?.txt",
+            "a`?.txt",
             "\\\\server\\share",
         ] {
             assert!(execute("get-item", &arguments(path, &[]), &[], &mut context).is_err());
@@ -2806,6 +3156,47 @@ mod tests {
             .cancelled
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(validate(&command, &context).is_err());
+        assert!(execute("get-childitem", &args, &[], &mut context).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pattern_expansion_is_bounded_even_when_no_results_match() {
+        let fixture = Fixture::new();
+        for directory in ["child-a", "child-b"] {
+            fs::create_dir(fixture.0.join(directory)).unwrap();
+            fs::write(fixture.0.join(directory).join("a.txt"), b"x").unwrap();
+        }
+        let mut context = fixture.context();
+        let args = arguments("child-*\\*.absent", &[("name", Value::Bool(true))]);
+        context.limits.max_steps = 1;
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("count"));
+        context.limits.max_steps = 100;
+        context.limits.max_output_bytes = 8192;
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("byte"));
+        context.limits.max_output_bytes = 1024 * 1024;
+        context.limits.max_depth = 0;
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .err()
+            .unwrap()
+            .message
+            .contains("depth"));
+        context.limits.max_depth = 64;
+        assert!(execute("get-childitem", &args, &[], &mut context)
+            .unwrap()
+            .values
+            .is_empty());
+        context
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(execute("get-childitem", &args, &[], &mut context).is_err());
     }
 

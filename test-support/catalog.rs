@@ -78,6 +78,19 @@ macro_rules! cli {
     };
 }
 
+macro_rules! filesystem_case {
+    ($route:ident, $id:literal, $feature:literal, $source:literal) => {
+        Case {
+            id: $id,
+            feature: $feature,
+            source: $source,
+            route: ExpectedRoute::$route,
+            stdin: None,
+            invocation: Some(&["-nop", "-noni", "-Command", $source]),
+        }
+    };
+}
+
 pub fn cases() -> &'static [Case] {
     &[
         native!("integration-json-types", "integration:parity", "$o=ConvertFrom-Json -InputObject '{\"Name\":\"api\"}'; $o -is [pscustomobject]; $o -is [hashtable]; $o -isnot [pscustomobject]; $null -is [pscustomobject]"),
@@ -151,6 +164,38 @@ pub fn cases() -> &'static [Case] {
         native!("gci-literal-brackets", "Get-ChildItem", r"Get-ChildItem -LiteralPath 'data\literal[1].txt' -Name"),
         native!("gci-unicode-wildcard", "Get-ChildItem", r"Get-ChildItem 'data\*.txt' -Name"),
         native!("gci-recursive-unicode-name", "Get-ChildItem", "Get-ChildItem 'data' -Recurse -Name"),
+        filesystem_case!(Native, "gci-depth-zero", "Get-ChildItem", "Get-ChildItem 'subdir' -Depth 0 -Name"),
+        filesystem_case!(Native, "gci-depth-one-name", "Get-ChildItem", "Get-ChildItem 'subdir' -Depth 1 -Name"),
+        filesystem_case!(Native, "gci-depth-object", "Get-ChildItem", "Get-ChildItem 'subdir' -Depth 1 | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-depth-filter", "Get-ChildItem", "Get-ChildItem 'subdir' -Depth 1 -Filter '*.txt' -Name"),
+        filesystem_case!(Native, "gci-depth-recurse-zero", "Get-ChildItem", "Get-ChildItem 'subdir' -Depth 0 -Recurse -Name"),
+        filesystem_case!(Native, "gci-provider-star", "Get-ChildItem", "Get-ChildItem 'a*.txt' -Name"),
+        filesystem_case!(Native, "gci-provider-question", "Get-ChildItem", "Get-ChildItem 'alph?.txt' -Name"),
+        filesystem_case!(Native, "gci-provider-class", "Get-ChildItem", "Get-ChildItem '[a-g]*.txt' -Name"),
+        filesystem_case!(Native, "gci-filter-question", "Get-ChildItem", "Get-ChildItem -Filter 'alpha?.txt' -Name"),
+        filesystem_case!(Native, "gci-filter-many-question", "Get-ChildItem", "Get-ChildItem -Filter 'alpha??.txt' -Name; Get-ChildItem -Filter 'src.???' -Name"),
+        filesystem_case!(Native, "gci-filter-prefix", "Get-ChildItem", "Get-ChildItem -Filter 'a*.txt' -Name"),
+        filesystem_case!(Native, "gci-filter-all-dots", "Get-ChildItem", "Get-ChildItem -Filter '*.*' -Name"),
+        filesystem_case!(Native, "gci-filter-empty", "Get-ChildItem", "Get-ChildItem -Filter '' -Name"),
+        filesystem_case!(Native, "gci-include-name", "Get-ChildItem", "Get-ChildItem -Include '*.txt' -Name"),
+        filesystem_case!(Native, "gci-include-exclude-name", "Get-ChildItem", "Get-ChildItem -Include '*.txt','*.log' -Exclude 'a*' -Name"),
+        filesystem_case!(Native, "gci-include-recursive-name", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Include '*.txt' -Name"),
+        filesystem_case!(Native, "gci-exclude-recursive-name", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Exclude 'deep' -Name"),
+        filesystem_case!(Native, "gci-literal-include-ignored", "Get-ChildItem", "Get-ChildItem -LiteralPath 'subdir' -Include '*.txt' -Name"),
+        filesystem_case!(Native, "gci-include-recursive-object", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Include '*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-exclude-recursive-object", "Get-ChildItem", "Get-ChildItem 'subdir' -Recurse -Exclude 'deep' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-include-nonrecursive-object", "Get-ChildItem", "Get-ChildItem 'subdir' -Include '*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "gci-path-array", "Get-ChildItem", "Get-ChildItem -Path 'alpha.txt','subdir' -Name"),
+        filesystem_case!(Native, "gci-literal-array", "Get-ChildItem", "Get-ChildItem -LiteralPath 'alpha.txt','data\\literal[1].txt' -Name"),
+        filesystem_case!(Native, "gci-intermediate-name", "Get-ChildItem", r"Get-ChildItem 'sub*\*.txt' -Name"),
+        filesystem_case!(Native, "gci-intermediate-object", "Get-ChildItem", r"Get-ChildItem 'sub*\*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "get-item-provider-class", "Get-Item", "Get-Item '[a-g]*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "get-item-array", "Get-Item", "Get-Item -Path 'alpha.txt','beta.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "get-item-intermediate", "Get-Item", r"Get-Item 'sub*\*.txt' | Select-Object -ExpandProperty Name"),
+        filesystem_case!(Native, "test-path-array", "Test-Path", "Test-Path -Path 'alpha.txt','missing.txt'"),
+        filesystem_case!(Native, "test-path-wildcard-type", "Test-Path", "Test-Path '*.txt' -PathType Leaf; Test-Path '*.txt' -PathType Container"),
+        filesystem_case!(Native, "test-path-mixed-type", "Test-Path", "Test-Path '*' -PathType Leaf; Test-Path '*' -PathType Container"),
+        filesystem_case!(Native, "test-path-intermediate", "Test-Path", r"Test-Path 'sub*\*.txt'; Test-Path 'absent*\*.txt'"),
         native!("get-item-default", "Get-Item", "Get-Item -LiteralPath 'alpha.txt'"),
         native!("get-item-properties", "Get-Item", "Get-Item 'alpha.txt' | Select-Object Name,Length"),
         native!("get-item-directory", "Get-Item", "Get-Item 'subdir' | Select-Object Name,Length,Count"),
@@ -403,12 +448,14 @@ pub fn cases() -> &'static [Case] {
             stdin: Some(b"alpha\nbeta\n"),
             invocation: None,
         },
-        fallback!("fallback-filesystem-depth", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Depth 1 }; 'done'"),
-        fallback!("fallback-filesystem-intermediate-glob", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem '*\*.txt' -Name }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-depth", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Depth -1 }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-intermediate-glob", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem '*\*.txt' -Recurse -Name }; 'done'"),
         fallback!("fallback-filesystem-recursive-glob-objects", "Get-ChildItem", r"'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\*.txt' -Recurse }; 'done'"),
-        fallback!("fallback-filesystem-filter-question", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Filter '?.txt' }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-filter-dot", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Filter 'a.*' }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-general-unicode", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'data\\a*' -Name }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-include-attributes", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Include '*.txt' -File }; 'done'"),
+        filesystem_case!(Fallback, "fallback-filesystem-include-wildcard-object", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir\\*' -Include '*.txt' }; 'done'"),
         fallback!("fallback-filesystem-follow-symlink", "Get-ChildItem", "'once' >> 'trace.txt'; if ($false) { Get-ChildItem 'subdir' -Recurse -FollowSymlink }; 'done'"),
-        fallback!("fallback-test-path-wildcard-type", "Test-Path", "'once' >> 'trace.txt'; if ($false) { Test-Path '*.txt' -PathType Container }; 'done'"),
     ]
 }
 

@@ -2869,7 +2869,9 @@ impl Validator<'_> {
                     .named
                     .get("path")
                     .or_else(|| validation_args.positional.first())
-                    .is_some_and(|path| static_string(path).is_none_or(|path| path.contains('*')));
+                    .is_some_and(|path| {
+                        static_string(path).is_none_or(|path| path.contains(['*', '?', '[']))
+                    });
             if (name == "get-childitem" || wildcard_read)
                 && (self.lookup_changed || self.filesystem_changed)
             {

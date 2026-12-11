@@ -638,14 +638,13 @@ fn filesystem_recursive_and_extension_queries_require_native_exact_output() {
 fn filesystem_unproven_forms_delegate_in_dead_branches_before_effects() {
     let fixture = Fixture::new("filesystem-upfront");
     for command in [
-        "Get-ChildItem 'listing' -Depth 1",
+        "Get-ChildItem 'listing' -Depth -1",
         "Get-ChildItem 'listing' -FollowSymlink -Recurse",
-        "Get-ChildItem 'listing' -Include '*.txt'",
+        "Get-ChildItem 'listing' -Include '*.txt' -File",
         r"Get-ChildItem 'listing\*.txt' -Recurse",
-        r"Get-ChildItem '*\*.txt' -Name",
-        r"Test-Path 'listing\*.txt' -PathType Container",
-        "Get-ChildItem 'listing' -Filter 'a?.txt'",
-        r"Get-Item 'listing\[ab]*.txt'",
+        r"Get-ChildItem '*\*.txt' -Recurse -Name",
+        "Get-ChildItem 'listing' -Filter 'a.*'",
+        r"Get-Item 'listing\[z-a]*.txt'",
         r"Get-Item 'listing\missing\*.txt'",
     ] {
         let source = format!("'once' >> 'trace.txt'; if ($false) {{ {command} }}; 'done'");
@@ -673,6 +672,133 @@ fn filesystem_unproven_forms_delegate_in_dead_branches_before_effects() {
         assert_eq!(snapshot(&fixture.root), fixture.initial);
         fixture.paired_cli("auto", source);
         assert_eq!(fs::read(fixture.root.join("trace.txt")).unwrap(), b"once\r\n");
+    }
+}
+
+#[test]
+fn filesystem_depth_patterns_and_arrays_match_distinct_provider_semantics() {
+    let mut fixture = Fixture::new("filesystem-v1-patterns");
+    for directory in ["listing\\first\\deep", "listing\\second"] {
+        fs::create_dir_all(fixture.root.join(directory)).unwrap();
+    }
+    for name in [
+        "listing\\a.txt",
+        "listing\\ab.txt",
+        "listing\\abc.txt",
+        "listing\\literal[1].txt",
+        "listing\\first\\a.txt",
+        "listing\\first\\deep\\last.txt",
+        "listing\\second\\b.txt",
+        "listing\\extensionless",
+        "listing\\a.log",
+    ] {
+        fs::write(fixture.root.join(name), b"payload").unwrap();
+    }
+    fixture.initial = snapshot(&fixture.root);
+    for source in [
+        r"Get-ChildItem 'listing' -Depth 0 -Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Name",
+        r"Get-ChildItem 'listing' -Depth 2 -File -Name",
+        r"Get-ChildItem 'listing' -Depth 0 -Recurse -Name",
+        r"Get-ChildItem 'listing' -Depth 1 | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Directory -Name",
+        r"Get-ChildItem 'listing' -Depth 0 -Filter '*.txt' -Name",
+        r"Get-ChildItem 'listing\a*.txt' -Name",
+        r"Get-ChildItem 'listing\a?.txt' -Name",
+        r"Get-ChildItem 'listing\[a-b]*.txt' -Name",
+        r"Get-ChildItem 'listing\literal[[]1].txt' -Name",
+        r"Get-ChildItem 'listing' -Filter 'a?.txt' -Name",
+        r"Get-ChildItem 'listing' -Filter 'a??.txt' -Name",
+        r"Get-ChildItem 'listing' -Filter 'extensionless.??' -Name",
+        r"Get-ChildItem 'listing' -Filter 'a*.txt' -Name",
+        r"Get-ChildItem 'listing' -Filter '*.*' -Name",
+        r"Get-ChildItem 'listing' -Filter '' -Name",
+        r"Get-ChildItem 'listing' -Filter 'literal[1].txt' -Name",
+        r"Get-ChildItem 'listing' -Include '*.txt' -Name",
+        r"Get-ChildItem 'listing' -Include '*.txt','*.log' -Exclude 'ab*' -Name",
+        r"Get-ChildItem 'listing' -Recurse -Include '*.txt' -Name",
+        r"Get-ChildItem 'listing' -Recurse -Exclude 'first' -Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Include '*.txt' -Name",
+        r"Get-ChildItem -LiteralPath 'listing' -Include '*.txt' -Name",
+        r"Get-ChildItem -LiteralPath 'listing' -Recurse -Include '*.txt' -Name",
+        r"Get-ChildItem 'listing\a.txt' -Exclude '*.txt' -Name",
+        r"Get-ChildItem -LiteralPath 'listing\a.txt' -Exclude '*.txt' -Name",
+        r"Get-ChildItem -Path 'listing\a.txt','listing\first' -Name",
+        r"Get-Item -Path 'listing\a?.txt','listing\second\b.txt' | Select-Object -ExpandProperty Name",
+        r"Test-Path -Path 'listing\a?.txt','listing\absent*.txt'",
+        r"Test-Path 'listing\*.txt' -PathType Leaf; Test-Path 'listing\*.txt' -PathType Container",
+        r"Test-Path 'listing\*' -PathType Container",
+        r"Test-Path 'listing\*' -PathType Leaf",
+        r"Get-ChildItem 'listing\f*\*.txt' -Name",
+        r"Get-ChildItem 'listing\*\*.txt' -Name",
+        r"Get-ChildItem 'listing\f*\d*\*.txt' -Name",
+        r"Get-Item 'listing\*\*.txt' | Select-Object -ExpandProperty Name",
+        r"Test-Path 'listing\f*\*.txt'; Test-Path 'listing\none*\*.txt'",
+        r"Test-Path 'listing\*\*.txt' -PathType Leaf",
+        r"Get-ChildItem 'listing' -Include '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Exclude '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Recurse -Include '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Recurse -Exclude 'first' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem 'listing' -Depth 1 -Include '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem -LiteralPath 'listing' -Include '*.txt' | Select-Object -ExpandProperty Name",
+        r"Get-ChildItem -LiteralPath 'listing' -Recurse -Include '*.txt' | Select-Object -ExpandProperty Name",
+    ] {
+        fixture.reset();
+        let reference = fixture.reference(source).output().unwrap();
+        let expected_files = snapshot(&fixture.root);
+        fixture.reset();
+        let actual = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args(["--mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_output(source, &actual, &reference);
+        assert_file_effects(source, &fixture.root, &expected_files);
+    }
+}
+
+#[test]
+fn filesystem_v1_unqualified_patterns_reject_upfront_without_effects() {
+    let mut fixture = Fixture::new("filesystem-v1-pattern-rejection");
+    fs::write(fixture.root.join("listing\\雪.txt"), b"owned").unwrap();
+    fixture.initial = snapshot(&fixture.root);
+    for command in [
+        r"Get-ChildItem 'listing\a*' -Name",
+        r"Get-ChildItem 'listing' -Filter 'a?.txt' -Name",
+        r"Get-ChildItem 'listing' -Include 'a*' -Name",
+        r"Get-ChildItem 'listing' -Depth -1",
+        r"Get-ChildItem 'listing' -Depth 4294967296",
+        r"Get-ChildItem 'listing' -Depth 'one'",
+        r"Get-ChildItem 'listing' -Depth 1 -Recurse:$false",
+        r"Get-ChildItem 'listing' -Filter 'a.*' -Name",
+        r"Get-ChildItem 'listing\*' -Include '*.txt'",
+        r"Get-ChildItem 'listing' -Recurse -Include '*.txt' -Directory",
+        r"Get-Item 'listing\[z-a]*'",
+        r"Get-ChildItem 'listing\*\*.txt' -Recurse -Name",
+        r"Get-ChildItem 'listing\*\..\*.txt' -Name",
+        r"Get-ChildItem 'listing\*\.\*.txt' -Name",
+        r"Get-ChildItem 'listing`a\*\*.txt' -Name",
+        r"Test-Path -Path 'listing',7",
+        r"Get-Item -Path 'listing\alpha.txt','listing\missing.txt'",
+        r"Get-ChildItem 'listing' -ErrorAction Stop",
+    ] {
+        let source = format!("'once' >> 'trace.txt'; if ($false) {{ {command} }}; 'done'");
+        fixture.reset();
+        let rejected = fixture
+            .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+            .args([
+                "--mode",
+                "native-only",
+                "-nop",
+                "-noni",
+                "-Command",
+                &source,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(65), "{command}");
+        assert!(rejected.stdout.is_empty(), "{command}");
+        assert_eq!(snapshot(&fixture.root), fixture.initial, "{command}");
     }
 }
 
