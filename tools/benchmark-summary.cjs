@@ -35,6 +35,7 @@ function summarize(reportText, identity = {}) {
     "",
     `Timing: ${report.timedLaunchPolicy || report.timing || "not recorded"}`,
     `Cache regime: ${report.cacheRegime || "not recorded"}`,
+    `Module analysis cache: ${report.moduleCache || "not recorded"}`,
     `Host-load qualification: ${identity.HostContention || identity.Qualification || "Not recorded; do not assume an idle or controlled host."}`,
     ""
   ];

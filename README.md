@@ -63,8 +63,8 @@ The common evaluator owns operators, scope, cardinality, error/status and
 current-pipeline-object behavior: cmdlets must not invent separate semantics
 for an operator merely because it appears inside `Where-Object`.
 
-The current integration catalog contains **604 paired synthetic workloads**
-(530 required native-only, 74 explicit fallback), including composed functions,
+The current integration catalog contains **631 paired synthetic workloads**
+(538 required native-only, 93 explicit fallback), including composed functions,
 filesystem/search, JSON/warnings, numeric types and Windows cancellation/cleanup.
 Whole-suite qualification for this integrated checkpoint is in progress;
 declared cases are not a claim that an uncompleted run passed.

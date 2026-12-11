@@ -825,7 +825,10 @@ impl Sandbox {
         let mut command = self.command(executable);
         command
             .args(["--mode", "native-only"])
-            .args(case.invocation.unwrap_or(&["-nop", "-noni", "-Command", case.source]));
+            .args(
+                case.invocation
+                    .unwrap_or(&["-nop", "-noni", "-Command", case.source]),
+            );
         let output = bounded_output(command, None)?;
         if output.exit_code != Some(65)
             || !output.stdout.is_empty()
