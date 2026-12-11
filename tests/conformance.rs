@@ -407,7 +407,13 @@ fn assert_file_effects(source: &str, root: &Path, expected: &Snapshot) {
 
 fn explain(fixture: &Fixture, mode: &str, source: &str) -> serde_json::Value {
     fixture.reset();
-    let output = fixture.cli(mode, source).arg("--explain").output().unwrap();
+    let output = fixture
+        .command(Path::new(env!("CARGO_BIN_EXE_native-pwsh")))
+        .args(["--mode", mode, "--explain", "--fallback-pwsh"])
+        .arg(&oracle().executable)
+        .args(["-nop", "-noni", "-Command", source])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "Explain failed: {:?}", output);
     assert!(output.stderr.is_empty(), "Explain contaminated stderr");
     serde_json::from_slice(&output.stdout).expect("Explain must return structured routing metadata")
