@@ -5,6 +5,58 @@ with whole-invocation delegation to real PowerShell for unsupported source.
 It is not a replacement for `pwsh`, a security sandbox, or a claim of measured
 workload coverage. Development is Windows-first.
 
+## Project contract and implementation plan
+
+The goal is useful PowerShell-compatible agent scripting without starting .NET
+on the native path, not a complete PowerShell or CLR reimplementation.
+Compatibility is decided for the **whole invocation before any source effects**.
+Unsupported syntax, host options and unproven value domains delegate to real
+pwsh; runtime failures after native execution starts never cause a replay.
+Compatibility eligibility does not grant filesystem or process permissions.
+
+The architecture is a native parser and admission pass, a closed typed value
+model and evaluator, native cmdlets, shared output formatting/redirection, and
+a Windows process/fallback backend. Values remain typed between commands.
+The common evaluator owns operators, scope, cardinality, error/status and
+current-pipeline-object behavior: cmdlets must not invent separate semantics
+for an operator merely because it appears inside `Where-Object`.
+
+The published initial baseline passed 180 tests and 184 paired synthetic
+workloads (160 required native-only, 24 explicit fallback). Those counts
+describe that baseline, not complete cmdlet parameter coverage, an observed
+percentage of agent work, or results for changes still under development.
+The [case-linked support matrix](test-support/coverage.json) gives exact forms,
+restrictions and reference case IDs. A native row declares a required route;
+only an actual successful test run is evidence it passes.
+
+### Remaining work and order
+
+| Track | Current gap / next deliverable | State |
+|---|---|---|
+| Filesystem | Wildcard paths, recursive enumeration and deeper filter/hidden/link/error parity; retain native ICU ordering and bounded traversal. | Implementation in progress |
+| JSON | Common object/hashtable, nesting, pipeline and serialization forms; preserve ordering, cardinality, depth and admitted date/number behavior. | Implementation in progress |
+| Operators and binding | Shared regex matching/captures, native-model type tests and corresponding Where forms; unsupported .NET regex/type domains still delegate. | Implementation in progress |
+| Other cmdlet parameters | `Sort-Object`, `Measure-Object -Sum`, calculated Select properties, Select-String modes, common parameters and binding combinations. | Pending |
+| Language | Statically bound functions, additional loops/control flow, scopes, indexing/mutation and wider proven coercion domains. | Pending |
+| Streams and lifecycle | Streaming/backpressure, more stream/redirection forms and wider native process composition, without late fallback or lost cancellation. | Pending |
+| Evidence and benchmark UX | Incremental results and aggregate reporting; wider fault/property tests, controlled host/cache experiments and allocation measurements. | Pending |
+| Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
+| Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
+| Distribution and platforms | Signed/versioned binaries, release notices, broader Windows cultures/architectures and portable backends. Private source publication is not a qualified binary release. | Future |
+
+These are work states, **not test-failure icons**. A documented unsupported form
+is expected to delegate in auto mode and be refused before effects in native-only
+mode. An actual regression is a supported native case that fails its required
+output/status/side-effect comparison; it must not be relabelled as a passing
+fallback case just to make the suite green.
+
+Each increment must define supported syntax, parameters and value domains,
+add native-only positive and upfront-delegation negative cases, qualify both
+debug/release executables, and update this plan and the support matrix.
+Tests and benchmarks share the same fixed behavioral catalog. Both engines'
+mutations stay inside fresh owned TEMP fixtures; no user-profile execution,
+private history mining, captured-command replay or shared-console changes.
+
 ## Build and run
 
 From the standalone repository root (`F:\native-pwsh` on this machine):
@@ -162,6 +214,15 @@ Use `--native <path>` and `--pwsh <path>` to pin executables, or
 `PWSH_TEST_ORACLE` for the pwsh path. `--filter <case-id-substring>` selects
 cases. The driver accepts only the fixed synthetic catalog, not arbitrary
 scripts.
+
+For live preliminary measurements, pass `--progress-jsonl <new-file>`.
+The driver exclusively creates that file (never overwrites an existing file),
+then writes and flushes one JSON line at startup, after each completed case,
+and at completion. This bypasses shell stderr buffering; readers can consume
+completed lines while the benchmark is still running. Incomplete runs contain
+only the cases reached so far, not a representative full-catalog aggregate.
+The final record includes the complete report. Without this option, stdout
+still receives the final JSON report only.
 
 The JSON report goes to stdout; progress goes to stderr. It records per-case
 fresh-process launch-through-completion samples for both backends, alternates

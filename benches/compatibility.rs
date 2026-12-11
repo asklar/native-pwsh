@@ -3,6 +3,8 @@
 
 #[path = "../test-support/catalog.rs"]
 mod catalog;
+#[path = "../test-support/progress.rs"]
+mod progress;
 
 use catalog::{Backend, ExpectedRoute, Observation, Sandbox};
 use serde_json::{json, Value};
@@ -14,6 +16,7 @@ struct Options {
     pwsh: PathBuf,
     iterations: usize,
     filter: Option<String>,
+    progress_jsonl: Option<PathBuf>,
 }
 
 fn options() -> Result<Options, Box<dyn Error>> {
@@ -35,6 +38,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
             .unwrap_or_else(|| PathBuf::from("pwsh")),
         iterations: 10,
         filter: None,
+        progress_jsonl: None,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -51,11 +55,20 @@ fn options() -> Result<Options, Box<dyn Error>> {
                 }
             }
             "--filter" => result.filter = Some(arguments.next().ok_or("--filter needs an id")?),
+            "--progress-jsonl" if result.progress_jsonl.is_none() => {
+                result.progress_jsonl = Some(
+                    arguments
+                        .next()
+                        .ok_or("--progress-jsonl needs a new file path")?
+                        .into(),
+                );
+            }
             "--bench" => {}
             "--help" => {
                 println!(
                     "compatibility [--native executable] [--pwsh executable] \
-                     [--iterations count] [--filter case-id-substring]\n\
+                     [--iterations count] [--filter case-id-substring] \
+                     [--progress-jsonl new-file]\n\
                      Runs only the fixed synthetic case catalog in fresh owned temporary fixtures."
                 );
                 std::process::exit(0);
@@ -153,6 +166,11 @@ impl Samples {
 
 fn run() -> Result<bool, Box<dyn Error>> {
     let mut options = options()?;
+    let mut progress = options
+        .progress_jsonl
+        .as_deref()
+        .map(progress::ProgressLog::create)
+        .transpose()?;
     let oracle_identity = catalog::oracle_identity(&options.pwsh)?;
     if options.pwsh.components().count() == 1 {
         let home = oracle_identity["Home"]
@@ -167,6 +185,19 @@ fn run() -> Result<bool, Box<dyn Error>> {
     // Set before the runner creates threads, in this standalone benchmark only.
     // This also pins the executable used by explicitly labelled fallback cases.
     std::env::set_var("PWSH_TEST_ORACLE", &options.pwsh);
+    if let Some(log) = &mut progress {
+        log.write(&json!({
+            "schema": "native-pwsh-benchmark-progress-v1",
+            "event": "runStarted",
+            "nativeExecutable": options.native,
+            "pwshExecutable": options.pwsh,
+            "oracleIdentity": oracle_identity,
+            "requestedIterationsPerBackend": options.iterations,
+            "filter": options.filter,
+            "timing": "harnessed process creation through captured output and exit completion",
+            "interpretation": "Completed-case records are preliminary subsets, not full-catalog aggregates. Native and fallback routes must remain separate."
+        }))?;
+    }
     let mut results = Vec::new();
     let mut failures = 0usize;
     for case in catalog::cases().iter().filter(|case| {
@@ -230,6 +261,15 @@ fn run() -> Result<bool, Box<dyn Error>> {
             "engine": native_samples.report(passed),
             "pwsh": pwsh_samples.report(passed),
         }));
+        if let Some(log) = &mut progress {
+            log.write(&json!({
+                "schema": "native-pwsh-benchmark-progress-v1",
+                "event": "caseCompleted",
+                "completedCases": results.len(),
+                "failedCases": failures,
+                "case": results.last().expect("just inserted benchmark case")
+            }))?;
+        }
     }
     if results.is_empty() {
         return Err("no cases matched the filter".into());
@@ -264,6 +304,15 @@ fn run() -> Result<bool, Box<dyn Error>> {
         "cases": results,
         "failedCases": failures
     });
+    if let Some(log) = &mut progress {
+        log.write(&json!({
+            "schema": "native-pwsh-benchmark-progress-v1",
+            "event": "runCompleted",
+            "completedCases": report["cases"].as_array().expect("case array").len(),
+            "failedCases": failures,
+            "report": report
+        }))?;
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(failures == 0)
 }
