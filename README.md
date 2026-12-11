@@ -63,9 +63,11 @@ The common evaluator owns operators, scope, cardinality, error/status and
 current-pipeline-object behavior: cmdlets must not invent separate semantics
 for an operator merely because it appears inside `Where-Object`.
 
-The current integrated checkpoint passed **199 tests** and **302 paired
-synthetic workloads** (243 required native-only, 59 explicit fallback), including
-composed JSON/regex/type cases and Windows cancellation/descendant cleanup.
+The current integration catalog contains **604 paired synthetic workloads**
+(530 required native-only, 74 explicit fallback), including composed functions,
+filesystem/search, JSON/warnings, numeric types and Windows cancellation/cleanup.
+Whole-suite qualification for this integrated checkpoint is in progress;
+declared cases are not a claim that an uncompleted run passed.
 The private-console test explicitly launches its intentionally ignored helper.
 These counts do not establish complete cmdlet parameter coverage or an observed
 percentage of agent work.
@@ -77,13 +79,13 @@ only an actual successful test run is evidence it passes.
 
 | Track | Current gap / next deliverable | State |
 |---|---|---|
-| Filesystem | Bounded GCI recursion, extension globs/Filter, hidden handling, literal brackets and Get-Item/Test-Path wildcard queries implemented; general globs and more link/order/parameter domains remain. | Qualified bounded increment; expansion pending |
-| JSON | Bounded ordered-object conversion/display, nesting/property roundtrips, proven pipelines, pretty output and depth/enumeration behavior implemented; broader key/date/number and AsHashtable semantics remain. | Qualified bounded increment; expansion pending |
-| Operators and binding | Shared printable-ASCII regex/captures and closed-model type tests implemented across evaluator/Where forms; broader regex/culture/CLR domains and binding combinations remain. | Qualified bounded increment; expansion pending |
-| Other cmdlet parameters | `Sort-Object`, `Measure-Object -Sum`, calculated Select properties, Select-String modes, common parameters and binding combinations. | Pending |
-| Language | Statically bound functions, additional loops/control flow, scopes, indexing/mutation and wider proven coercion domains. | Pending |
-| Streams and lifecycle | Streaming/backpressure, more stream/redirection forms and wider native process composition, without late fallback or lost cancellation. | Pending |
-| Evidence and benchmark UX | Offline aggregate viewer and flushed incremental JSONL results implemented; wider fault/property tests, controlled host/cache experiments and allocation measurements remain. | Partial |
+| Filesystem | Provider Unicode/escaped wildcards, intermediate/recursive ordering, Filter/Depth/Include/Exclude, path arrays and wildcard Set-Location implemented. Advanced attributes/common parameters and link following remain outside the admitted subset. | Integrated; final qualification |
+| JSON | Ordered AsHashtable, Unicode/case/empty keys, finite Double/BigInteger/dates/DateKind, runtime config members/default serialization and separate truncation warnings implemented. General CLR adaptation and unordered multi-key hashtable serialization remain excluded. | Integrated; final qualification |
+| Operators and binding | Shared regex/captures, presence/Not, explicit integer-width/Double/JSON type identities and standalone InputObject forms implemented. Unqualified .NET regex/culture/CLR domains and unsupported binding combinations still delegate. | Integrated; final qualification |
+| Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Integrated; final qualification |
+| Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Integrated; final qualification |
+| Streams and lifecycle | On-demand Get-Content line reading through object transforms, bounded backpressure, output-failure latching, correct redirection scope/order and signalled child/cancellation waits implemented. Raw/other sources and callback batches remain bounded; effectful early-stop and mixed native-byte pipelines delegate. | Integrated; final qualification |
+| Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. | Fresh full measurement pending |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
 | Distribution and platforms | Versioned local artifact packaging records revision/compiler/hash and dependency notices; signed distribution, broader Windows cultures/architectures and portable backends remain. | Local packaging; production distribution gated |
@@ -154,9 +156,6 @@ delegated invocations. Native-only mode refuses them before source execution.
 Extensions must precede the first unsupported host option or file operand;
 the remaining argument tail belongs unchanged to pwsh or the script.
 
-There is one command-line contract: PowerShell's `-Command` / `-c` behavior.
-No prototype-specific literal-source or legacy grammar is maintained.
-
 `--mode native-only` refuses unsupported source without starting PowerShell.
 `--explain` reports the routing decision without running the source. These modes
 help distinguish actual native support from successful fallback.
@@ -209,29 +208,40 @@ delegate before effects. The tests include real .NET/Rust differences rather
 than assuming the regex engines are interchangeable.
 
 `-is`/`-isnot` support statically recognized types in the closed native model,
-including strings, booleans, arrays, hashtables and qualified wide integers.
+including strings, booleans, arrays, hashtables, Int32/Int64/UInt64, Double,
+BigInteger and JSON date representations.
 Plain JSON objects retain their verified PSCustomObject identity; a selected
-object's display shape alone cannot prove CLR identity. Ambiguous small-integer
-provenance and arbitrary CLR identities still delegate. These are shared
+object's display shape alone cannot prove CLR identity. Integer widths are
+preserved through literals, JSON, filesystem/statistics fields and arithmetic;
+they are not guessed from numeric range. Arbitrary CLR identities delegate. These are shared
 operators, not complete CLR type or cmdlet parameter-set parity.
 
 Filesystem enumeration currently requires the admitted Windows en-US ICU
 profile. Sorting uses native ICU with the corresponding .NET comparison rules,
 not an ASCII-only filename guard or ordinal approximation. Unicode filenames
 are covered by paired sorting/display cases. GCI supports bounded recursive
-enumeration, qualified extension globs and `-Filter`, including hidden entries
-and literal bracket paths. Get-Item/Test-Path admit qualified wildcard queries.
-General globs, recursive wildcard object-ordering domains, wildcard PathType,
-`-FollowSymlink`, recursive `-Name` with directory links, and directory copying
-remain upfront-delegation domains. JSON conversion supports proven primitive,
-array and ordered-object inputs, bounded nesting/property roundtrips, qualified
-pipeline forms, pretty/compact serialization and depth/enumeration behavior.
-Hashtable serialization currently admits empty/single-key cases, not arbitrary
-unordered multi-key serialization. AsHashtable/DateKind, date-shaped values,
-floats/bigints, duplicate/case-colliding/empty/non-ASCII keys, unsupported default
-nested-object display and depth-truncation warnings delegate before effects.
-Pipelines use bounded intermediate buffers rather than full streaming, so
-early-stop operations with effectful upstream work must delegate.
+enumeration, provider Unicode/escaped/intermediate patterns and distinct Win32
+`-Filter` semantics, Depth, Include/Exclude and hidden items.
+Get-Item/Test-Path support qualified wildcard/path-array forms; Set-Location
+resolves matching containers without silently choosing the first of several
+matches or changing the parent process cwd. Link-following, advanced attributes,
+unsupported common parameters and directory copying still delegate upfront.
+
+JSON supports bounded runtime file/config data, nested/array property access,
+ordered objects/AsHashtable and key identity/order rules, finite Double,
+BigInteger, DateKind/date values, escaping and pretty/compact serialization.
+Depth truncation warnings remain host warnings, not success values or `>`
+file contents. Unordered multi-key hashtables and general CLR/Newtonsoft/stream-3
+adaptation remain outside the native contract.
+
+Get-Content line mode streams through Where/ForEach/Select tails and closes
+readers on early stop; large-source tests exercise that behavior under a smaller
+native memory budget. Raw content, other sources, individual callback output
+and selected-object formatting retain bounded buffers. Effectful callback
+interruption and mixed native-byte pipelines still delegate before effects.
+Select-String includes direct-file, regex, raw/list/quiet and qualified Unicode
+forms without reading source file contents during classification. It does not
+silently substitute Rust regex for unrestricted .NET regex semantics.
 Structured native errors preserve message identity through capture/redirection.
 Oracle cases cover `Write-Error`, nonterminating continuation, `-ErrorAction Stop`,
 `$?`, explicit exit codes and a single native executable's pure status/exit tail.
@@ -311,7 +321,10 @@ scripts.
 
 For the primary warm-process-launch comparison, add `--module-cache warm`.
 PowerShell then reuses only a benchmark-owned module-analysis cache between
-fresh launches after untimed validation/warmup; both backends share that cache.
+fresh launches. A fixed untimed standard-command discovery prepares and confirms
+a persisted cache once, then seeds each case's owned cache; both backends share it.
+Short command warmups alone do not guarantee persistence because pwsh defers
+writing its module cache. Preparation fails explicitly if no cache is persisted.
 The mutable command workspace is still recreated for every launch, and the
 cache is removed with its exclusively owned TEMP fixture. No user cache is
 read or written. `--module-cache disabled` (the default) retains the isolated
@@ -350,6 +363,6 @@ The report separates process creation, explicit suspended job-containment
 bookkeeping and post-resume execution/completion. The containment interval can
 be substantial; the total is harnessed latency, not pure engine startup.
 Create-plus-run excluding the measured suspension interval is reported
-separately. Child TEMP/cache paths are isolated and persistent PowerShell
-module-analysis-cache reuse is disabled; these settings are recorded with the
-oracle identity rather than described as normal warm user-cache behavior.
+separately. Child TEMP/cache paths are isolated; the chosen module-cache regime
+and oracle identity are recorded explicitly. Warm mode uses only a prepared
+benchmark-owned cache; disabled mode does not represent normal cache reuse.

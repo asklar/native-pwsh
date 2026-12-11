@@ -5,7 +5,7 @@
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
-    "commandContract": "-Command/-c uses PowerShell command-tail semantics; every spelling requires explicit -NoProfile for native execution. There is no separate legacy grammar. Native options must precede the command.",
+    "commandContract": "-Command/-c uses PowerShell command-tail semantics; every spelling requires explicit -NoProfile for native execution. Native options must precede the command.",
     "profileSafety": "Absent -NoProfile is classified with explain/native-only tests only: no tests execute the user's profiles."
   },
   "evidence": "Every listed case has executable case_matrix differential assertions against real pwsh. A declared route is not a successful test result. Native rows require native-only execution; fallback rows are not native coverage. Test/benchmark results are separate evidence and must identify the exact catalog revision.",
