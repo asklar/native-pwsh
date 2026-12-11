@@ -17,6 +17,7 @@ struct Options {
     iterations: usize,
     filter: Option<String>,
     progress_jsonl: Option<PathBuf>,
+    warm_module_cache: bool,
 }
 
 fn options() -> Result<Options, Box<dyn Error>> {
@@ -39,6 +40,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
         iterations: 10,
         filter: None,
         progress_jsonl: None,
+        warm_module_cache: false,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -55,6 +57,13 @@ fn options() -> Result<Options, Box<dyn Error>> {
                 }
             }
             "--filter" => result.filter = Some(arguments.next().ok_or("--filter needs an id")?),
+            "--module-cache" => {
+                result.warm_module_cache = match arguments.next().as_deref() {
+                    Some("warm") => true,
+                    Some("disabled") => false,
+                    _ => return Err("--module-cache must be warm or disabled".into()),
+                };
+            }
             "--progress-jsonl" if result.progress_jsonl.is_none() => {
                 result.progress_jsonl = Some(
                     arguments
@@ -68,7 +77,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
                 println!(
                     "compatibility [--native executable] [--pwsh executable] \
                      [--iterations count] [--filter case-id-substring] \
-                     [--progress-jsonl new-file]\n\
+                     [--progress-jsonl new-file] [--module-cache warm|disabled]\n\
                      Runs only the fixed synthetic case catalog in fresh owned temporary fixtures."
                 );
                 std::process::exit(0);
@@ -202,6 +211,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
             "oracleIdentity": oracle_identity,
             "requestedIterationsPerBackend": options.iterations,
             "filter": options.filter,
+            "moduleCache": if options.warm_module_cache { "owned reusable cache, warmed by untimed validation" } else { "persistent cache reuse disabled" },
             "timing": "harnessed process creation through captured output and exit completion",
             "interpretation": "Completed-case records are preliminary subsets, not full-catalog aggregates. Native and fallback routes must remain separate."
         }))?;
@@ -214,7 +224,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
             .as_ref()
             .is_none_or(|filter| case.id.contains(filter))
     }) {
-        let mut fixture = Sandbox::new()?;
+        let mut fixture = Sandbox::with_module_cache(options.warm_module_cache)?;
         let warm_native = fixture.run(&options.native, case, Backend::Native)?;
         let warm_pwsh = fixture.run(&options.pwsh, case, Backend::Pwsh)?;
         let mut mismatch = catalog::compare(case, &warm_native, &warm_pwsh).err();
@@ -297,11 +307,12 @@ fn run() -> Result<bool, Box<dyn Error>> {
         "excludedWork": "fixture/reset, job creation, fallback preflight, filesystem snapshots, comparison, and subsequent cleanup",
         "fixturePolicy": "fresh owned temporary fixture for every backend invocation; setup, cleanup and validation excluded from timing",
         "cacheRegime": "fixture files just seeded; filesystem cache not flushed; not a cold-cache experiment",
+        "moduleCache": if options.warm_module_cache { "owned reusable per-case cache, shared by both backends and warmed by untimed validation; never a user cache" } else { "persistent cache reuse disabled" },
         "childEnvironmentOverrides": {
             "TEMP": "<fresh owned slot>",
             "TMP": "<fresh owned slot>",
             "TMPDIR": "<fresh owned slot>",
-            "PSModuleAnalysisCachePath": "<fresh owned slot>\\NUL; persistent module-analysis cache reuse disabled",
+            "PSModuleAnalysisCachePath": if options.warm_module_cache { "<owned fixture root>\\module-cache\\analysis.cache; retained across slot resets and removed with the owned fixture" } else { "<fresh owned slot>\\NUL; persistent module-analysis cache reuse disabled" },
             "POWERSHELL_UPDATECHECK": "Off",
             "POWERSHELL_TELEMETRY_OPTOUT": "1",
             "NATIVE_PWSH_CASE_STATE": "inherited"

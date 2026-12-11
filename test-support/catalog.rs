@@ -766,6 +766,7 @@ pub struct Sandbox {
     environment: BTreeMap<OsString, OsString>,
     oracle: PathBuf,
     checked_fallbacks: BTreeSet<(PathBuf, &'static str)>,
+    module_cache: Option<PathBuf>,
 }
 
 impl Sandbox {
@@ -804,6 +805,10 @@ impl Sandbox {
     }
 
     pub fn new() -> io::Result<Self> {
+        Self::with_module_cache(false)
+    }
+
+    pub fn with_module_cache(reuse: bool) -> io::Result<Self> {
         let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
         environment.insert("NATIVE_PWSH_CASE_STATE".into(), "inherited".into());
         let oracle = resolve_oracle(&environment)?;
@@ -830,7 +835,13 @@ impl Sandbox {
             environment,
             oracle,
             checked_fallbacks: BTreeSet::new(),
+            module_cache: None,
         };
+        if reuse {
+            let directory = sandbox.root.join("module-cache");
+            fs::create_dir(&directory)?;
+            sandbox.module_cache = Some(directory.join("analysis.cache"));
+        }
         sandbox.reset()?;
         Ok(sandbox)
     }
@@ -857,7 +868,13 @@ impl Sandbox {
             .env("TEMP", &slot)
             .env("TMP", &slot)
             .env("TMPDIR", &slot)
-            .env("PSModuleAnalysisCachePath", slot.join("NUL"))
+            .env(
+                "PSModuleAnalysisCachePath",
+                self.module_cache
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| slot.join("NUL")),
+            )
             .env("POWERSHELL_UPDATECHECK", "Off")
             .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
             .stdin(Stdio::piped())
@@ -1042,6 +1059,36 @@ impl Drop for Sandbox {
                 panic!("{message}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod module_cache_tests {
+    #[test]
+    fn reusable_cache_is_owned_survives_workspace_reset_and_is_removed_with_fixture() {
+        use super::*;
+
+        let mut fixture = Sandbox::with_module_cache(true).unwrap();
+        let root = fixture.root.clone();
+        let cache = fixture.module_cache.clone().unwrap();
+        assert!(cache.starts_with(&root));
+        assert!(!cache.starts_with(root.join("slot")));
+        let before = snapshot(&root.join("slot")).unwrap();
+        fs::write(&cache, b"owned cache fixture").unwrap();
+        fixture.reset().unwrap();
+        assert_eq!(fs::read(&cache).unwrap(), b"owned cache fixture");
+        assert_eq!(snapshot(&root.join("slot")).unwrap(), before);
+        let command = fixture.command(Path::new("not-executed.exe"));
+        let configured = command.get_envs().find_map(|(name, value)| {
+            name.to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("PSModuleAnalysisCachePath"))
+                .then_some(value)
+                .flatten()
+        });
+        assert_eq!(configured, Some(cache.as_os_str()));
+        drop(fixture);
+        assert!(!root.exists());
+        assert!(Sandbox::new().unwrap().module_cache.is_none());
     }
 }
 

@@ -309,6 +309,16 @@ Use `--native <path>` and `--pwsh <path>` to pin executables, or
 cases. The driver accepts only the fixed synthetic catalog, not arbitrary
 scripts.
 
+For the primary warm-process-launch comparison, add `--module-cache warm`.
+PowerShell then reuses only a benchmark-owned module-analysis cache between
+fresh launches after untimed validation/warmup; both backends share that cache.
+The mutable command workspace is still recreated for every launch, and the
+cache is removed with its exclusively owned TEMP fixture. No user cache is
+read or written. `--module-cache disabled` (the default) retains the isolated
+NUL-cache regime for a separate experiment. Always label these regimes rather
+than pooling their samples; disabled-cache timings are not ordinary warm-cache
+pwsh performance.
+
 For live preliminary measurements, pass `--progress-jsonl <new-file>`.
 The driver exclusively creates that file (never overwrites an existing file),
 then writes and flushes one JSON line at startup, after each completed case,
