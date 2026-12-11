@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 507, "native": 442, "fallback": 65 },
+  "counts": { "total": 515, "native": 444, "fallback": 71 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -215,6 +215,7 @@
       "fallbackCases": ["language-fallback-recursive", "language-fallback-mutual-recursive", "language-fallback-nested-definition", "language-fallback-dynamic-call", "language-fallback-unused-body", "language-fallback-dead-loop", "language-fallback-nonlocal-control", "language-fallback-labeled-control", "language-fallback-type-changing-loop", "language-fallback-argument-scope", "language-fallback-early-stop-effects"],
       "qualification": "Unique unconditional prefix function definitions are statically lowered to child-scope plans. Untyped simple param supports exact named, positional, colon and default binding; explicit arguments bind before defaults, inherited caller reads remain available, and return emits pipeline output before unwinding only that function. Definitions, including unused and dead branches, are preflighted. Bounded while/for/do-while/do-until, local break/continue, runtime finite foreach collections, numeric type invariants and explicitly captured array indexing are qualified; no loop executes during admission. All runtime iterations share cancellation, cumulative step/value/depth/byte quotas. This is a bounded scripting subset, not advanced PowerShell."
     },
+    { "feature": "language:pipeline-grammar", "nativeCases": ["pipe-newline-continuation", "pipe-comment-continuation"], "fallbackCases": ["pipe-empty-end", "pipe-empty-end-comment", "pipe-empty-semicolon", "pipe-empty-comment-semicolon", "pipe-empty-dead-branch", "pipe-explicit-write-output"] },
     { "feature": "integration:parity", "nativeCases": ["integration-json-types", "integration-json-regex-captures", "integration-json-where-regex", "integration-json-regex-roundtrip"], "fallbackCases": ["integration-selected-type-fallback"] },
     { "feature": "invocation:pwsh-options", "nativeCases": ["cli-command-full", "cli-command-short", "cli-command-case", "cli-command-tail", "cli-command-option-tail", "cli-command-repeated-switches", "cli-command-exit"], "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"] },
     { "feature": "Add-Content", "nativeCases": ["add-content"], "fallbackCases": [] },
@@ -318,6 +319,12 @@
       "reason": "Recursive/mutually recursive functions, nested/conditional/repeated or non-prefix definitions, function pipeline input, typed/advanced params, extra arguments/$args, parameter aliases/abbreviations, caller-mutating argument expressions, dynamic execution, explicit scope syntax, labeled/nonlocal control, environment mutation inside invariant loops and unstable loop data domains delegate before effects. New loops prove stable domains rather than speculatively expanding iterations. Function or block upstream of effectful early-stop consumers remains fallback. Unsupported cmdlets/operators in dead or unused bodies also reject the entire invocation.",
       "specification": ["src\\language.rs", "src\\frontend.rs", "src\\eval.rs", "src\\model.rs", "tests\\language_contract.rs"],
       "fallbackCases": ["language-fallback-recursive", "language-fallback-mutual-recursive", "language-fallback-nested-definition", "language-fallback-dynamic-call", "language-fallback-unused-body", "language-fallback-dead-loop", "language-fallback-nonlocal-control", "language-fallback-labeled-control", "language-fallback-type-changing-loop", "language-fallback-argument-scope", "language-fallback-early-stop-effects"]
+    },
+    {
+      "feature": "invalid pipe elements and explicit Write-Output pipeline binding",
+      "reason": "A pipe may continue across newlines/comments but not a semicolon. Incomplete/invalid pipeline syntax delegates before all source effects, including invalid dead branches. Explicit Write-Output InputObject combined with incoming pipeline data delegates to preserve pwsh binding errors; it is not silently treated as a valid replacement for that input.",
+      "specification": ["src\\frontend.rs", "tests\\pipeline_grammar.rs"],
+      "fallbackCases": ["pipe-empty-end", "pipe-empty-end-comment", "pipe-empty-semicolon", "pipe-empty-comment-semicolon", "pipe-empty-dead-branch", "pipe-explicit-write-output"]
     },
     {
       "feature": "unproven adapted object type identity",

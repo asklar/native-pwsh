@@ -1047,7 +1047,7 @@ impl Parser {
                 if !redirections.is_empty() {
                     return Err(self.error("per-stage redirection is not implemented"));
                 }
-                self.separators();
+                self.newlines();
                 stages.push(self.stage(false)?);
             } else if let TokenKind::Redirect(stream, append, merge) = self.kind().clone() {
                 self.next();
@@ -3335,6 +3335,14 @@ impl Validator<'_> {
                 .copied()
                 .or_else(|| args.positional.first().copied())
                 .is_some_and(has_calculation);
+        if name == "write-output"
+            && piped
+            && (!args.positional.is_empty() || args.named.contains_key("inputobject"))
+        {
+            return Err(Unsupported::new(
+                "Write-Output with both pipeline input and explicit InputObject requires pwsh binding diagnostics",
+            ));
+        }
         if args.positional.len() + args.named.len() > 1
             && args
                 .positional
