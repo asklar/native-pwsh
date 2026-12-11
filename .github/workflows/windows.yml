@@ -65,17 +65,17 @@ jobs:
         run: |
           cargo test --locked --quiet
           if ($LASTEXITCODE -ne 0) { throw 'Rust conformance failed' }
-          node --test tools/benchmark-viewer.test.cjs tools/benchmark-summary.test.cjs tools/export-benchmark.test.cjs tools/package-release.test.cjs
+          node --test tools\benchmark-viewer.test.cjs tools\benchmark-summary.test.cjs tools\export-benchmark.test.cjs tools\package-release.test.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark and packaging tool tests failed' }
       - name: Package unsigned qualified artifact
         shell: pwsh
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'native-pwsh-qualified-artifact'
-          node tools/package-release.cjs $package
+          node tools\package-release.cjs $package
           if ($LASTEXITCODE -ne 0) { throw 'Unsigned artifact packaging failed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-pwsh-windows-x64-${{ github.sha }}
-          path: ${{ runner.temp }}/native-pwsh-qualified-artifact
+          path: ${{ runner.temp }}\native-pwsh-qualified-artifact
           if-no-files-found: error
           retention-days: 14
