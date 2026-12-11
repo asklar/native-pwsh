@@ -181,8 +181,8 @@ pub(crate) fn adapted_scalar_property(value: &Value, name: &str) -> Option<Value
     let name = name.to_ascii_lowercase();
     if let Value::Array(values) = value {
         return Some(match name.as_str() {
-            "count" | "length" | "longlength" => Value::Int(values.len() as i64),
-            "rank" => Value::Int(1),
+            "longlength" => Value::Int(values.len() as i64),
+            "rank" => Value::Int32(1),
             "isreadonly" | "issynchronized" => Value::Bool(false),
             "isfixedsize" => Value::Bool(true),
             _ => return None,
@@ -191,7 +191,6 @@ pub(crate) fn adapted_scalar_property(value: &Value, name: &str) -> Option<Value
     if let Value::Object(object) = value {
         if object.kind == ObjectKind::OrderedHashtable {
             return Some(match name.as_str() {
-                "count" => Value::Int(object.fields.len() as i64),
                 "keys" | "values" => {
                     let Some(ObjectDisplay::Json { property_order }) = &object.display else {
                         return None;
@@ -216,7 +215,7 @@ pub(crate) fn adapted_scalar_property(value: &Value, name: &str) -> Option<Value
     }
     if let Value::BigInt(text) = value {
         return Some(match name.as_str() {
-            "sign" => Value::Int(if text == "0" {
+            "sign" => Value::Int32(if text == "0" {
                 0
             } else if text.starts_with('-') {
                 -1
@@ -243,16 +242,16 @@ pub(crate) fn adapted_scalar_property(value: &Value, name: &str) -> Option<Value
             + 621_355_968_000_000_000
     };
     Some(match name.as_str() {
-        "year" => Value::Int(i64::from(wall.year())),
-        "month" => Value::Int(i64::from(wall.month())),
-        "day" => Value::Int(i64::from(wall.day())),
-        "dayofyear" => Value::Int(i64::from(wall.ordinal())),
-        "hour" => Value::Int(i64::from(wall.hour())),
-        "minute" => Value::Int(i64::from(wall.minute())),
-        "second" => Value::Int(i64::from(wall.second())),
-        "millisecond" => Value::Int(i64::from(wall.nanosecond() / 1_000_000)),
-        "microsecond" => Value::Int(i64::from(wall.nanosecond() / 1_000 % 1_000)),
-        "nanosecond" => Value::Int(i64::from(wall.nanosecond() % 1_000)),
+        "year" => Value::Int32(wall.year()),
+        "month" => Value::Int32(wall.month() as i32),
+        "day" => Value::Int32(wall.day() as i32),
+        "dayofyear" => Value::Int32(wall.ordinal() as i32),
+        "hour" => Value::Int32(wall.hour() as i32),
+        "minute" => Value::Int32(wall.minute() as i32),
+        "second" => Value::Int32(wall.second() as i32),
+        "millisecond" => Value::Int32((wall.nanosecond() / 1_000_000) as i32),
+        "microsecond" => Value::Int32((wall.nanosecond() / 1_000 % 1_000) as i32),
+        "nanosecond" => Value::Int32((wall.nanosecond() % 1_000) as i32),
         "ticks" => Value::Int(ticks()),
         "date" => {
             let wall = wall.date().and_hms_opt(0, 0, 0)?;

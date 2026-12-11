@@ -370,7 +370,8 @@ impl Evaluator<'_> {
             (Value::Array(_), "count" | "length")
                 | (Value::String(_), "length")
                 | (Value::Record(_), "count")
-        );
+        ) || matches!((value, name.to_ascii_lowercase().as_str()),
+            (Value::Object(object), "count") if object.kind == ObjectKind::OrderedHashtable);
         if actual {
             self.property(value, name).map(Some)
         } else {
@@ -2119,7 +2120,9 @@ pub(crate) fn adapted_membership_property(value: &Value, name: &str) -> Result<V
         (Value::Array(_), "count" | "length")
             | (Value::String(_), "length")
             | (Value::Record(_), "count")
-    ) {
+    ) || matches!((value, name.to_ascii_lowercase().as_str()),
+        (Value::Object(object), "count") if object.kind == ObjectKind::OrderedHashtable)
+    {
         member(value, name)
     } else {
         Ok(Value::Null)

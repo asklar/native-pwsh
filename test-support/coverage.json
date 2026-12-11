@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 597, "native": 525, "fallback": 72 },
+  "counts": { "total": 604, "native": 530, "fallback": 74 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -209,6 +209,7 @@
     ]
   },
   "features": [
+    { "feature": "integration:v1", "nativeCases": ["v1-cross-integer-adapters", "v1-cross-config-function-warning", "v1-cross-files-function-projection", "v1-cross-projection-schema-subset", "v1-cross-location-content-search"], "fallbackCases": ["v1-cross-empty-pipe-function", "v1-cross-projection-missing-field"] },
     { "feature": "search:v1", "nativeCases": ["search-runtime-unicode-regex", "search-direct-unicode-file", "search-simple-cjk", "search-sensitive-unicode", "search-capture-state", "search-cjk-quantifier", "search-utf16-file", "search-after-location", "search-unicode-prefix-spans"], "fallbackCases": ["search-unicode-culture-boundary", "search-unicode-dot-boundary", "search-simple-culture-boundary", "search-missing-path-binding"] },
     { "feature": "statistics:v1", "nativeCases": ["stats-fractional-literals", "stats-fractional-average", "stats-numeric-strings", "stats-numeric-text-forms", "stats-zero-input", "stats-single-input", "stats-null-order", "stats-double-fields", "stats-runtime-field-types", "stats-function-files", "stats-function-content-sort", "stats-function-calculated", "stats-function-average", "stats-float-sort", "stats-runtime-float-calculation", "stats-scientific-literals", "stats-large-sum", "stats-float-display-precision", "stats-count-integer-type", "stats-zero-type-provenance", "stats-runtime-count-provenance", "stats-count-adapter-types", "stats-match-line-type", "stats-integer-promotion", "stats-integer-negative-boundary", "stats-capture-integer-key-type", "stats-unsigned-line-arithmetic"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known", "stats-unknown-clr-boundary"] },
     {
@@ -310,6 +311,18 @@
     }
   ],
   "unsupportedGaps": [
+    {
+      "feature": "unknown calculated-record property bindings",
+      "reason": "Runtime calculated projections retain budgeted scalar field names/types through static function and selection boundaries. Unknown expanded fields delegate before effects rather than inventing a field or assuming all projected records share one schema.",
+      "specification": ["src\\frontend.rs", "tests\\case_matrix.rs"],
+      "fallbackCases": ["v1-cross-projection-missing-field"]
+    },
+    {
+      "feature": "invalid unused function syntax",
+      "reason": "An invalid empty pipe in an unused/dead function body still invalidates the whole original source before any effects. Function lowering must not erase the parser rejection.",
+      "specification": ["src\\frontend.rs", "src\\language.rs", "tests\\case_matrix.rs"],
+      "fallbackCases": ["v1-cross-empty-pipe-function"]
+    },
     { "feature": "search regex and linguistic compatibility boundaries", "reason": "Unicode regex input is native for literal/positive-ASCII spans and case-invariant CJK tokens; dot/negative classes/Unicode-sensitive escapes need .NET UTF16/category semantics. Default-case Turkish I, long S and Kelvin equivalences remain excluded. SimpleMatch admits ASCII plus decomposition-free CJK ideographs, not arbitrary normalization/linguistic equivalence. Known exclusions delegate before effects; corresponding changed/runtime inputs fail natively without replay. Standalone Pattern without Path is a missing mandatory parameter in real pwsh and delegates to retain that binding error.", "specification": ["src\\operators.rs", "src\\intrinsics\\content.rs", "src\\frontend.rs", "tests\\cmdlets_contract.rs"], "fallbackCases": ["search-unicode-culture-boundary", "search-unicode-dot-boundary", "search-simple-culture-boundary", "search-missing-path-binding"] },
     { "feature": "finite numeric statistic domains", "reason": "Finite primitive Double statistics use shared PowerShell G15 display versus JSON roundtrip formatting. Known invalid numeric strings and nonfinite/overflow inputs delegate before effects; overflow or changed-source runtime faults remain native and never replay. Arbitrary CLR conversion and rich-object extrema are not claimed.", "specification": ["src\\eval.rs", "src\\frontend.rs", "src\\intrinsics\\json.rs", "tests\\cmdlets_contract.rs"], "fallbackCases": ["stats-overflow-domain", "stats-invalid-known"] },
     {

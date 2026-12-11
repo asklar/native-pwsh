@@ -1519,6 +1519,7 @@ enum Shape {
     MeasureRecord,
     MatchRecord,
     SelectedRecord,
+    ProjectedScalars(usize),
     SelectedStrings(u8),
     Record,
     ErrorRecord,
@@ -1557,7 +1558,7 @@ fn display_mask(shape: Shape) -> u8 {
         Shape::FlatRecord | Shape::Record => 1,
         Shape::FileRecord | Shape::ProfileRecord => 2,
         Shape::PathRecord => 4,
-        Shape::SelectedRecord | Shape::SelectedStrings(_) => 8,
+        Shape::SelectedRecord | Shape::SelectedStrings(_) | Shape::ProjectedScalars(_) => 8,
         Shape::MeasureRecord => 16,
         Shape::MatchRecord => 32,
         Shape::ErrorRecord => 64,
@@ -1693,6 +1694,7 @@ struct Validator<'a> {
     filesystem_display_uncertain: bool,
     incoming_object_rows: bool,
     current_object_row: bool,
+    projected_fields: Vec<BTreeMap<String, Shape>>,
 }
 
 pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
@@ -1712,6 +1714,7 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
     }
     let mut validator = Validator {
         context,
+        projected_fields: Vec::new(),
         locals: BTreeMap::new(),
         integer_locals: BTreeSet::new(),
         array_locals: BTreeSet::new(),
@@ -1756,6 +1759,36 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
 }
 
 impl Validator<'_> {
+    fn projected_property(&self, shape: Shape, name: &str) -> Option<Shape> {
+        let Shape::ProjectedScalars(index) = shape else {
+            return None;
+        };
+        self.projected_fields
+            .get(index)?
+            .get(&name.to_ascii_lowercase())
+            .copied()
+    }
+
+    fn projection_shape(&mut self, fields: BTreeMap<String, Shape>) -> Result<Shape, Unsupported> {
+        if let Some(index) = self.projected_fields.iter().position(|old| old == &fields) {
+            return Ok(Shape::ProjectedScalars(index));
+        }
+        let bytes = fields
+            .keys()
+            .try_fold(PROOF_NODE_BYTES, |bytes, name| {
+                bytes.checked_add(name.len())?.checked_add(PROOF_NODE_BYTES)
+            })
+            .ok_or_else(|| Unsupported::new("projection schema budget exceeded"))?;
+        self.proof_copy_bytes = self
+            .proof_copy_bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= MAX_PROOF_POOL)
+            .ok_or_else(|| Unsupported::new("projection schema proof pool exceeded"))?;
+        let index = self.projected_fields.len();
+        self.projected_fields.push(fields);
+        Ok(Shape::ProjectedScalars(index))
+    }
+
     fn array_expr(&self, expr: &Expr) -> bool {
         if let Some(value) = constant_expr(expr, &self.constants) {
             return matches!(value, Value::Array(_));
@@ -2056,7 +2089,8 @@ impl Validator<'_> {
         let (property, operator, value) =
             crate::eval::where_filter(&bound).map_err(|error| Unsupported::new(error.message))?;
         if crate::eval::where_presence(&bound) {
-            return if record_property(input, &property)
+            return if self.projected_property(input, &property).is_some()
+                || record_property(input, &property)
                 || proven.is_some_and(|input| match input {
                     Value::Array(values) => values
                         .iter()
@@ -2774,6 +2808,12 @@ impl Validator<'_> {
                     return Err(Unsupported::new("method adaptation is not implemented"));
                 }
                 if let Some(base) = constant_expr(value, &self.constants) {
+                    if let Some(property) =
+                        crate::intrinsics::json::adapted_scalar_property(&base, name)
+                    {
+                        self.depth -= 1;
+                        return Ok(value_shape(&property));
+                    }
                     match &base {
                         Value::Record(fields)
                             if fields.keys().any(|key| key.eq_ignore_ascii_case(name)) =>
@@ -2814,11 +2854,14 @@ impl Validator<'_> {
                         }
                         _ => return Err(Unsupported::new("unsupported adapted property")),
                     }
-                } else if record_property(base_shape, name)
+                } else if self.projected_property(base_shape, name).is_some()
+                    || record_property(base_shape, name)
                     || (self.array_expr(value)
                         && matches!(name.to_ascii_lowercase().as_str(), "count" | "length"))
                 {
-                    runtime_property(base_shape, name).unwrap_or(Shape::Integer)
+                    self.projected_property(base_shape, name)
+                        .or_else(|| runtime_property(base_shape, name))
+                        .unwrap_or(Shape::Integer)
                 } else {
                     return Err(Unsupported::new(
                         "property is not proven to be an implemented data field",
@@ -3680,7 +3723,15 @@ impl Validator<'_> {
                 proven_input.is_none()
                     && match name.as_str() {
                         "convertfrom-json" => matches!(input, Shape::Scalar | Shape::Text),
-                        _ => matches!(input, Shape::JsonData | Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean),
+                        _ => matches!(
+                            input,
+                            Shape::JsonData
+                                | Shape::Scalar
+                                | Shape::Text
+                                | Shape::Integer
+                                | Shape::Float
+                                | Shape::Boolean
+                        ),
                     }
             } else if let Some(source) = source {
                 constant_expr(source, &self.constants).is_none()
@@ -3688,7 +3739,15 @@ impl Validator<'_> {
                         "convertfrom-json" => {
                             matches!(self.expr(source)?, Shape::Scalar | Shape::Text)
                         }
-                        _ => matches!(self.expr(source)?, Shape::JsonData | Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean),
+                        _ => matches!(
+                            self.expr(source)?,
+                            Shape::JsonData
+                                | Shape::Scalar
+                                | Shape::Text
+                                | Shape::Integer
+                                | Shape::Float
+                                | Shape::Boolean
+                        ),
                     }
             } else {
                 false
@@ -3888,8 +3947,8 @@ impl Validator<'_> {
             }
             "select-object" if calculated => {
                 if proven_input.is_none() {
-                    validate_runtime_projection(command, input, &self.constants)?;
-                    return Ok(Shape::SelectedRecord);
+                    let fields = validate_runtime_projection(command, input, &self.constants)?;
+                    return self.projection_shape(fields);
                 }
                 let values =
                     prove_transform_command(command, proven_input, self.context, &self.constants)?;
@@ -3961,6 +4020,9 @@ impl Validator<'_> {
                 {
                     return Ok(value_shape(&value));
                 }
+                if let Some(shape) = self.projected_property(input, &property) {
+                    return Ok(shape);
+                }
                 if !proven_property(input, proven_input, &property) {
                     return Err(Unsupported::new(
                         "expanded property is not an implemented data field",
@@ -4002,13 +4064,27 @@ impl Validator<'_> {
                         {
                             continue;
                         }
-                        if !proven_property(input, proven_input, &property) {
+                        if self.projected_property(input, &property).is_none()
+                            && !proven_property(input, proven_input, &property)
+                        {
                             return Err(Unsupported::new(
                                 "projected property is not an implemented data field",
                             ));
                         }
                     }
-                    if input == Shape::JsonData {
+                    if matches!(input, Shape::ProjectedScalars(_)) {
+                        let fields = seen_properties
+                            .into_iter()
+                            .map(|name| {
+                                let shape =
+                                    self.projected_property(input, &name).ok_or_else(|| {
+                                        Unsupported::new("projection field schema is not proven")
+                                    })?;
+                                Ok((name.to_ascii_lowercase(), shape))
+                            })
+                            .collect::<Result<BTreeMap<_, _>, Unsupported>>()?;
+                        self.projection_shape(fields)
+                    } else if input == Shape::JsonData {
                         Ok(Shape::JsonData)
                     } else if properties_are_strings(property, input, proven_input, &self.constants)
                     {
@@ -4700,25 +4776,26 @@ fn validate_runtime_projection(
     command: &Command,
     input: Shape,
     constants: &BTreeMap<String, Value>,
-) -> Result<(), Unsupported> {
+) -> Result<BTreeMap<String, Shape>, Unsupported> {
     let args = proof_arguments(command, constants)?;
     if args.get("expandproperty").is_some() {
         return Err(Unsupported::new(
             "combined calculated and expanded projections are unsupported",
         ));
     }
+    let mut fields = BTreeMap::new();
     for (name, script) in
         crate::eval::selection_properties(&args).map_err(|error| Unsupported::new(error.message))?
     {
-        if let Some(script) = script {
-            runtime_calculation(&script, input, constants)?;
-        } else if runtime_property(input, &name).is_none() {
-            return Err(Unsupported::new(
-                "projection requires a closed scalar data field",
-            ));
-        }
+        let shape = if let Some(script) = script {
+            runtime_calculation(&script, input, constants)?
+        } else {
+            runtime_property(input, &name)
+                .ok_or_else(|| Unsupported::new("projection requires a closed scalar data field"))?
+        };
+        fields.insert(name.to_ascii_lowercase(), shape);
     }
-    Ok(())
+    Ok(fields)
 }
 
 fn literal_match_patterns(value: &Value) -> bool {
@@ -5062,10 +5139,11 @@ fn expr_has_effect(value: &Expr, warning: bool) -> bool {
             Statement::Function {
                 parameters, body, ..
             } => {
-                parameters
-                    .iter()
-                    .any(|(_, value)| value.as_ref().is_some_and(|value| expr_has_effect(value, warning)))
-                    || script(body, warning)
+                parameters.iter().any(|(_, value)| {
+                    value
+                        .as_ref()
+                        .is_some_and(|value| expr_has_effect(value, warning))
+                }) || script(body, warning)
             }
             Statement::Loop {
                 initial,
@@ -5073,7 +5151,12 @@ fn expr_has_effect(value: &Expr, warning: bool) -> bool {
                 body,
                 repeat,
                 ..
-            } => script(initial, warning) || expr_has_effect(condition, warning) || script(body, warning) || script(repeat, warning),
+            } => {
+                script(initial, warning)
+                    || expr_has_effect(condition, warning)
+                    || script(body, warning)
+                    || script(repeat, warning)
+            }
             Statement::Break | Statement::Continue => false,
             Statement::Pipeline(value) => pipeline(value, warning),
             Statement::Assignment { value, .. } => script(value, warning),
@@ -5620,6 +5703,9 @@ fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Val
             let value = constant_expr(value, constants)?;
             if let Some(value) = value.property(name) {
                 return Some(value.clone());
+            }
+            if let Some(property) = crate::intrinsics::json::adapted_scalar_property(&value, name) {
+                return Some(property);
             }
             if matches!(&value, Value::Object(object) if object.kind == ObjectKind::OrderedHashtable)
             {

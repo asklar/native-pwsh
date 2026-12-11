@@ -102,6 +102,13 @@ macro_rules! filesystem_case {
 
 pub fn cases() -> &'static [Case] {
     const CASES: &[Case] = &[
+        native!("v1-cross-integer-adapters", "integration:v1", "$a=ConvertFrom-Json '[1,2]' -NoEnumerate; $a.Count -is [int]; $a.LongLength -is [long]; $h=ConvertFrom-Json '{\"Name\":\"x\"}' -AsHashtable; $h.Count -is [int]; $d=ConvertFrom-Json '\"2026-01-02T03:04:05Z\"'; $d.Year -is [int]; $d.Ticks -is [long]; $b=ConvertFrom-Json '18446744073709551616'; $b.Sign -is [int]"),
+        native!("v1-cross-config-function-warning", "integration:v1", "function Read-Config { Get-Content 'config.json' -Raw | ConvertFrom-Json }; Set-Content 'config.json' '{\"outer\":{\"inner\":{\"value\":7}}}' -NoNewline; $data=Read-Config; $data.outer.inner.value; $json=$data | ConvertTo-Json -Depth 0 -Compress; $json; 'after'"),
+        native!("v1-cross-files-function-projection", "integration:v1", "function Read-Names { param($path) Get-ChildItem -LiteralPath $path -File | Sort-Object Name | Select-Object @{Name='Label';Expression={$_.Name}} }; Read-Names '.' | Select-Object -ExpandProperty Label"),
+        native!("v1-cross-projection-schema-subset", "integration:v1", "function Read-Names { Get-ChildItem -File | Select-Object @{Name='Label';Expression={$_.Name}},@{Name='Size';Expression={$_.Length}} }; Read-Names | Select-Object label | Select-Object -ExpandProperty Label"),
+        fallback!("v1-cross-projection-missing-field", "integration:v1", "function Read-Names { Get-ChildItem -File | Select-Object @{Name='Label';Expression={$_.Name}} }; 'once' >> 'trace.txt'; Read-Names | Select-Object -ExpandProperty Missing"),
+        native!("v1-cross-location-content-search", "integration:v1", "Set-Location 's?c'; Get-Content -LiteralPath 'module.txt' | Select-String 'synthetic' -Raw; Get-Location | Select-Object -ExpandProperty Path"),
+        fallback!("v1-cross-empty-pipe-function", "integration:v1", "function Unused { if ($false) { Write-Output 'ready' |; Select-Object -First 1 } }; 'once' >> 'trace.txt'; 'after'"),
         native!("source-lines-filter-first", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' | Where-Object { $_ } | ForEach-Object { $_ } | Select-Object -First 1; $?"),
         native!("source-lines-redirect", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' | Select-Object -First 2 > 'prefix.txt'; Get-Content 'prefix.txt' -Raw"),
         native!("source-lines-totalcount", "streams:source-v1", "Get-Content -LiteralPath 'data\\lines.txt' -TotalCount 1 | ForEach-Object { $_ }"),

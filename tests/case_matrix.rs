@@ -26,6 +26,38 @@ fn assert_timing_segments(id: &str, observation: &Observation) {
 }
 
 #[test]
+fn v1_cross_lane_composition_matches_pinned_oracle() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    for case in cases()
+        .iter()
+        .filter(|case| case.feature == "integration:v1")
+    {
+        let actual = sandbox.run(executable, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &actual, &expected).unwrap();
+        if case.route == ExpectedRoute::Native {
+            assert_eq!(actual.exit_code, Some(0), "{}", case.id);
+            assert!(actual.stderr.is_empty(), "{}", case.id);
+            assert!(!actual.stdout.is_empty(), "{}", case.id);
+        } else if case.id == "v1-cross-empty-pipe-function" {
+            assert!(actual.filesystem.get("work\\trace.txt").is_none());
+            assert!(expected.filesystem.get("work\\trace.txt").is_none());
+        } else {
+            for observation in [&actual, &expected] {
+                assert_eq!(
+                    observation.filesystem["work\\trace.txt"]["bytes"],
+                    serde_json::json!(b"once\r\n".as_slice())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn compositional_streams_match_pinned_oracle_exactly() {
     let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
