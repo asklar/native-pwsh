@@ -33,13 +33,14 @@
     "replay": "Effectful native error, throw, .NET fallback and unknown-command prefixes must leave exactly one trace line."
   },
   "executionRegime": {
+    "filesystemObservation": "Exact semantic-slot snapshots include a parent sentinel that no catalog command may mutate. Runtime scratch and module caches are separately owned/reset/cleaned outside that tree; catalog source mutations use semantic-slot paths, not runtime scratch.",
     "fixture": "Exclusively created owned parent under std::env::temp_dir(); slot and work directory instances are removed/recreated before each invocation, with the same absolute path for paired byte comparisons.",
     "childEnvironment": {
       "NATIVE_PWSH_CASE_STATE": "inherited (fixed literal)",
-      "TEMP": "<owned-root>\\slot",
-      "TMP": "<owned-root>\\slot",
-      "TMPDIR": "<owned-root>\\slot",
-      "PSModuleAnalysisCachePath": "<owned-root>\\slot\\NUL",
+      "TEMP": "<owned-root>\\runtime-temp (fresh per invocation, separate from semantic slot)",
+      "TMP": "<owned-root>\\runtime-temp (fresh per invocation, separate from semantic slot)",
+      "TMPDIR": "<owned-root>\\runtime-temp (fresh per invocation, separate from semantic slot)",
+      "PSModuleAnalysisCachePath": "<owned-root>\\runtime-temp\\NUL",
       "POWERSHELL_UPDATECHECK": "Off",
       "POWERSHELL_TELEMETRY_OPTOUT": "1"
     },

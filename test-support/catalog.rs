@@ -909,20 +909,21 @@ impl Sandbox {
 
     fn command(&self, executable: &Path) -> Command {
         let slot = self.root.join("slot");
+        let runtime = self.root.join("runtime-temp");
         let mut command = Command::new(executable);
         command
             .current_dir(slot.join("work"))
             .env_clear()
             .envs(&self.environment)
-            .env("TEMP", &slot)
-            .env("TMP", &slot)
-            .env("TMPDIR", &slot)
+            .env("TEMP", &runtime)
+            .env("TMP", &runtime)
+            .env("TMPDIR", &runtime)
             .env(
                 "PSModuleAnalysisCachePath",
                 self.module_cache
                     .as_ref()
                     .cloned()
-                    .unwrap_or_else(|| slot.join("NUL")),
+                    .unwrap_or_else(|| runtime.join("NUL")),
             )
             .env("POWERSHELL_UPDATECHECK", "Off")
             .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
@@ -934,6 +935,11 @@ impl Sandbox {
 
     fn reset(&mut self) -> io::Result<()> {
         self.verify_owner()?;
+        let runtime = self.root.join("runtime-temp");
+        if runtime.try_exists()? {
+            remove_owned_tree(&runtime)?;
+        }
+        fs::create_dir(&runtime)?;
         let slot = self.root.join("slot");
         if slot.try_exists()? {
             remove_owned_tree(&slot)?;
@@ -989,6 +995,11 @@ impl Sandbox {
             .open(work.join("hidden.txt"))?
             .write_all(b"hidden\r\n")?;
         fix_times(&slot)?;
+        if fs::read(slot.join("parent.txt"))? != b"owned parent\r\n" {
+            return Err(io::Error::other(
+                "fixture parent sentinel was not seeded correctly",
+            ));
+        }
         Ok(())
     }
 
@@ -1080,6 +1091,14 @@ impl Sandbox {
             }
         }
         let output = bounded_output(command, case.stdin)?;
+        if fs::read(self.root.join("slot").join("parent.txt")).map_err(|error| {
+            io::Error::other(format!(
+                "semantic fixture parent sentinel disappeared: {error}"
+            ))
+        })? != b"owned parent\r\n"
+        {
+            return Err(io::Error::other("semantic fixture parent sentinel changed"));
+        }
         let filesystem = snapshot(&self.root.join("slot"))?;
         Ok(Observation {
             stdout: output.stdout,
@@ -1139,6 +1158,32 @@ mod module_cache_tests {
         drop(fixture);
         assert!(!root.exists());
         assert!(Sandbox::new().unwrap().module_cache.is_none());
+    }
+
+    #[test]
+    fn child_temporary_cleanup_cannot_remove_the_semantic_parent_fixture() {
+        use super::*;
+
+        let fixture = Sandbox::new().unwrap();
+        let slot = fixture.root.join("slot");
+        let runtime = fixture.root.join("runtime-temp");
+        fs::write(runtime.join("owned-runtime-scratch.tmp"), b"disposable").unwrap();
+        let before = snapshot(&slot).unwrap();
+        let mut command = fixture.command(&fixture.oracle);
+        command.env("NATIVE_PWSH_TEST_OWNED_TEMP", &runtime);
+        command.args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "if($env:TEMP -cne $env:NATIVE_PWSH_TEST_OWNED_TEMP){throw 'TEMP ownership mismatch'}; Remove-Item -LiteralPath (Join-Path $env:TEMP 'owned-runtime-scratch.tmp') -Force",
+        ]);
+        let output = bounded_output(command, None).unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        assert!(!runtime.join("owned-runtime-scratch.tmp").exists());
+        assert_eq!(snapshot(&slot).unwrap(), before);
+        assert_eq!(
+            fs::read(slot.join("parent.txt")).unwrap(),
+            b"owned parent\r\n"
+        );
     }
 }
 

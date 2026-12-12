@@ -306,6 +306,11 @@ relative paths are mutated. Native and pwsh runs never share mutated contents;
 setup/reset, cleanup, output comparison and filesystem snapshots are excluded
 from the timed interval. Fixtures retain the same absolute slot path so directory
 headers remain comparable.
+Child TEMP/TMP/TMPDIR point to a separately recreated runtime-scratch directory
+inside the same owned root, not the semantic workspace or its parent-listing
+fixture. Runtime temporary-file cleanup therefore cannot remove test inputs.
+The fixed catalog's explicit file mutations use the observed semantic slot;
+runtime scratch and module caches remain owned and are cleaned separately.
 
 From this crate's directory:
 

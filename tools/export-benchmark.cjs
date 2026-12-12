@@ -30,7 +30,7 @@ function portable(report, identity) {
   }
   const metadata = {};
   for (const key of ["schema", "runId", "os", "architecture", "moduleCache", "moduleCacheSeedBytes", "requestedIterationsPerBackend", "timing",
-    "timedLaunchPolicy", "timingComponents", "excludedWork", "fixturePolicy", "cacheRegime",
+    "timedLaunchPolicy", "timingComponents", "excludedWork", "fixturePolicy", "filesystemObservation", "cacheRegime",
     "childEnvironmentOverrides", "order", "percentiles", "firstByteTiming", "firstByteTimingReason",
     "cases", "failedCases"]) {
     if (Object.hasOwn(report, key)) metadata[key] = report[key];

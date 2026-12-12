@@ -26,6 +26,30 @@ fn assert_timing_segments(id: &str, observation: &Observation) {
 }
 
 #[test]
+fn readonly_membership_repeatedly_preserves_the_semantic_parent_fixture() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let case = cases()
+        .iter()
+        .find(|case| case.id == "membership-where-named-tags")
+        .unwrap();
+    let mut sandbox = Sandbox::new().unwrap();
+    for _ in 0..8 {
+        let actual = sandbox.run(executable, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &actual, &expected).unwrap();
+        for observation in [&actual, &expected] {
+            assert_eq!(
+                observation.filesystem["parent.txt"]["bytes"],
+                serde_json::json!(b"owned parent\r\n".as_slice())
+            );
+        }
+    }
+}
+
+#[test]
 fn v1_cross_lane_composition_matches_pinned_oracle() {
     let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
