@@ -3392,6 +3392,8 @@ mod tests {
             );
             let root = std::env::temp_dir().join(name);
             fs::create_dir(&root).unwrap();
+            let context = Context::current().unwrap();
+            let root = canonical_location(&root, &mut ListingBudget::new(&context)).unwrap();
             Self(root)
         }
 
@@ -3766,7 +3768,10 @@ mod tests {
              @({literals}) | ForEach-Object {{\
              [Convert]::ToHexString($c.GetSortKey($_,[Globalization.CompareOptions]::IgnoreCase).KeyData)}}"
         );
-        let reference = std::process::Command::new("pwsh")
+        let oracle = std::env::var_os("PWSH_TEST_ORACLE")
+            .or_else(|| std::env::var_os("NATIVE_PWSH_TEST_PWSH"))
+            .unwrap_or_else(|| "pwsh".into());
+        let reference = std::process::Command::new(oracle)
             .current_dir(&fixture.0)
             .env("TEMP", &fixture.0)
             .env("TMP", &fixture.0)
