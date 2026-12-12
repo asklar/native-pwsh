@@ -5,6 +5,15 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 
+const reviewedNotices = {
+  "clipboard-win@5.5.0": {
+    license: "BSL-1.0",
+    repository: "https://github.com/DoumanAsh/clipboard-win",
+    source: "https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE",
+    sha256: "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+  }
+};
+
 function packageRelease(root, destination) {
   const command = (exe, args) => {
     const result = spawnSync(exe, args, { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
@@ -21,17 +30,30 @@ function packageRelease(root, destination) {
   // Qualification is deliberately separate; this command must not manufacture a
   // passing test result or publish an unsigned local build as an official release.
   command("cargo", ["build", "--release", "--locked"]);
-  const exe = path.join(root, "target", "release", "native-pwsh.exe");
+  const cargoMetadata = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked"]));
+  const exe = path.join(cargoMetadata.target_directory, "release", "native-pwsh.exe");
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(exe)).digest("hex");
-  const dependencies = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked"])).packages
+  const dependencies = cargoMetadata.packages
     .filter(package => package.source)
     .map(package => {
-      const directory = path.dirname(package.manifest_path);
-      const files = fs.readdirSync(directory, { withFileTypes: true })
+      let directory = path.dirname(package.manifest_path);
+      let files = fs.readdirSync(directory, { withFileTypes: true })
         .filter(entry => entry.isFile() && /^(LICENSE|COPYING|NOTICE)([-._]|$)/i.test(entry.name))
         .map(entry => entry.name);
-      if (!files.length) throw new Error(`Dependency ${package.name} has no bundled license/notice file; review before packaging.`);
-      return { name: package.name, version: package.version, license: package.license, directory, files };
+      let noticeSource;
+      if (!files.length) {
+        const reviewed = reviewedNotices[`${package.name}@${package.version}`];
+        if (!reviewed || package.license !== reviewed.license || package.repository !== reviewed.repository
+          || package.source !== "registry+https://github.com/rust-lang/crates.io-index")
+          throw new Error(`Dependency ${package.name} has no bundled license/notice file; review before packaging.`);
+        directory = path.join(root, "third-party", `${package.name}-${package.version}`);
+        const license = fs.readFileSync(path.join(directory, "LICENSE"));
+        if (crypto.createHash("sha256").update(license).digest("hex") !== reviewed.sha256)
+          throw new Error(`Reviewed license for ${package.name} changed; review before packaging.`);
+        files = ["LICENSE"];
+        noticeSource = { noticeSource: reviewed.source, noticeSHA256: reviewed.sha256 };
+      }
+      return { name: package.name, version: package.version, license: package.license, directory, files, ...noticeSource };
     });
   const metadata = {
     schema: "native-pwsh-local-package-v1", version, revision,

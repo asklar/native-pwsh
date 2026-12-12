@@ -8,7 +8,7 @@ const os = require("node:os");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 
-function fixture(dirty = false, missingNotice = false) {
+function fixture(dirty = false, missingNotice = false, dependency = {}, externalTarget = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-pwsh-package-test-"));
   const repo = path.join(root, "source");
   fs.mkdirSync(repo);
@@ -20,6 +20,11 @@ function fixture(dirty = false, missingNotice = false) {
     ["test-support/coverage.json", "{}"], ["tools/benchmark-viewer.html", "<html></html>"],
     ["dependency/Cargo.toml", ""]
   ]) fs.writeFileSync(path.join(repo, file), text);
+  const target = externalTarget ? path.join(root, "alternate-target") : path.join(repo, "target");
+  if (externalTarget) {
+    fs.mkdirSync(path.join(target, "release"), { recursive: true });
+    fs.writeFileSync(path.join(target, "release", "native-pwsh.exe"), "selected target binary");
+  }
   if (!missingNotice) fs.writeFileSync(path.join(repo, "dependency", "LICENSE-MIT"), "preserve dependency notice");
   const source = fs.readFileSync(path.join(__dirname, "package-release.cjs"), "utf8");
   const module = { exports: {} };
@@ -28,8 +33,8 @@ function fixture(dirty = false, missingNotice = false) {
     if (exe === "git" && args[0] === "status") stdout = dirty ? " M source.rs" : "";
     else if (exe === "git") stdout = "a".repeat(40);
     else if (exe === "cargo" && args[0] === "metadata")
-      stdout = JSON.stringify({ packages: [{ name: "fixture-dependency", version: "1.2.3",
-        source: "registry+fixture", license: "MIT", manifest_path: path.join(repo, "dependency", "Cargo.toml") }] });
+      stdout = JSON.stringify({ target_directory: target, packages: [{ name: "fixture-dependency", version: "1.2.3",
+        source: "registry+fixture", license: "MIT", manifest_path: path.join(repo, "dependency", "Cargo.toml"), ...dependency }] });
     else if (args[0] === "--version") stdout = `${exe} fixture`;
     else if (exe !== "cargo" || args[0] !== "build") throw new Error("Unexpected command");
     return { status: 0, stdout, stderr: "" };
@@ -42,6 +47,15 @@ function fixture(dirty = false, missingNotice = false) {
   return { root, repo, packageRelease: module.exports.packageRelease,
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
+test("package uses Cargo's actual target directory instead of a stale checkout binary", () => {
+  const f = fixture(false, false, {}, true);
+  try {
+    const destination = path.join(f.root, "package");
+    const metadata = f.packageRelease(f.repo, destination);
+    assert.equal(fs.readFileSync(path.join(destination, "native-pwsh.exe"), "utf8"), "selected target binary");
+    assert.equal(metadata.sha256, crypto.createHash("sha256").update("selected target binary").digest("hex"));
+  } finally { f.cleanup(); }
+});
 test("local package preserves exact binary/license data and records committed identity", () => {
   const f = fixture();
   try {
@@ -65,6 +79,34 @@ test("dirty trees and dependencies without required notices cannot produce a suc
       const destination = path.join(f.root, "package");
       assert.throws(() => f.packageRelease(f.repo, destination), dirty ? /clean committed/ : /no bundled license/);
       assert(!fs.existsSync(destination));
+    } finally { f.cleanup(); }
+  }
+});
+
+test("missing clipboard archive notice uses only the exact reviewed upstream license", () => {
+  const dependency = { name: "clipboard-win", version: "5.5.0", license: "BSL-1.0",
+    repository: "https://github.com/DoumanAsh/clipboard-win",
+    source: "registry+https://github.com/rust-lang/crates.io-index" };
+  for (const changed of [null, "bytes", "version", "license", "repository", "source"]) {
+    const current = { ...dependency };
+    if (changed && changed !== "bytes") current[changed] = "unreviewed";
+    const f = fixture(false, true, current);
+    try {
+      const directory = path.join(f.repo, "third-party", "clipboard-win-5.5.0");
+      fs.mkdirSync(directory, { recursive: true });
+      const license = fs.readFileSync(path.join(__dirname, "..", "third-party", "clipboard-win-5.5.0", "LICENSE"));
+      fs.writeFileSync(path.join(directory, "LICENSE"), changed === "bytes" ? Buffer.concat([license, Buffer.from("changed")]) : license);
+      const destination = path.join(f.root, "package");
+      if (changed) {
+        assert.throws(() => f.packageRelease(f.repo, destination), /review before packaging/);
+        assert(!fs.existsSync(destination));
+      } else {
+        f.packageRelease(f.repo, destination);
+        assert.deepEqual(fs.readFileSync(path.join(destination, "third-party", "clipboard-win-5.5.0", "LICENSE")), license);
+        const notice = JSON.parse(fs.readFileSync(path.join(destination, "third-party-notices.json")))[0];
+        assert.match(notice.noticeSource, /a71229f8eab05000491982a0e6b4b3e66b3e0c6c\/LICENSE$/);
+        assert.equal(notice.noticeSHA256, crypto.createHash("sha256").update(license).digest("hex"));
+      }
     } finally { f.cleanup(); }
   }
 });

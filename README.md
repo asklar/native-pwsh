@@ -501,6 +501,11 @@ executable, source revision/compiler/hash identity, compatibility inventory,
 viewer, lockfile and dependency license notices. It never overwrites an
 existing destination or publishes a release. This is a traceable local package,
 not proof of bit-for-bit reproducible builds or signed production readiness.
+The clipboard-win 5.5.0 archive omits its declared BSL-1.0 license file.
+Its [pinned upstream license](https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE)
+is included under `third-party\clipboard-win-5.5.0\LICENSE`; packaging verifies
+the reviewed dependency identity and exact license hash, and records that
+provenance in its notice inventory. Other missing or changed notices still fail.
 The Windows qualification workflow pins Rust and verifies the PowerShell
 oracle archive checksum, runs native/differential and tooling tests, then
 retains an unsigned commit-labelled artifact. A workflow file is not proof
