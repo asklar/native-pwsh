@@ -151,6 +151,7 @@ pub fn supports_value(value: &Value) -> bool {
         Value::Object(object) => {
             object.fields.values().all(supports_value)
                 && match object.kind {
+                    ObjectKind::Api(kind) => kind == ApiType::Version,
                     ObjectKind::OrderedHashtable => {
                         matches!(object.display, Some(ObjectDisplay::Json { .. }))
                     }
@@ -165,7 +166,7 @@ pub fn supports_value(value: &Value) -> bool {
                     ObjectKind::Match => {
                         matches!(object.display, Some(ObjectDisplay::Match { .. }))
                     }
-                    ObjectKind::PathInfo | ObjectKind::Measure => true,
+                    ObjectKind::PathInfo | ObjectKind::Measure | ObjectKind::Environment => true,
                 }
         }
         _ => true,
@@ -209,6 +210,7 @@ fn checked(text: String, limit: usize) -> Result<Vec<u8>, EngineError> {
 
 #[derive(Clone, Debug, PartialEq)]
 enum View {
+    Version,
     FileSystem(String),
     Path,
     Match,
@@ -308,7 +310,14 @@ impl OutputSession {
         self.flush_selected(&mut text)?;
         if matches!(
             self.view,
-            Some(View::FileSystem(_) | View::Path | View::Match | View::Hashtable | View::DateTime)
+            Some(
+                View::FileSystem(_)
+                    | View::Path
+                    | View::Match
+                    | View::Hashtable
+                    | View::DateTime
+                    | View::Version
+            )
         ) || matches!(&self.view,Some(View::Selected(names)) if names.len() <=4)
         {
             text.push_str(NL);
@@ -395,6 +404,53 @@ impl OutputSession {
         }
         match value {
             Value::Object(object) => match object.kind {
+                ObjectKind::Api(ApiType::Version) => {
+                    if self.view != Some(View::Version) {
+                        self.change(View::Version, text)?;
+                        text.push_str(NL);
+                        table_header(
+                            text,
+                            &[
+                                ("Major", 6, false, false),
+                                ("Minor", 6, false, false),
+                                ("Build", 6, false, false),
+                                ("Revision", 8, false, false),
+                            ],
+                            self.profile.ansi,
+                        );
+                    }
+                    text.push_str(&format!(
+                        "{} {} {} {}{NL}",
+                        pad(&field(object, "Major")?, 6, false),
+                        pad(&field(object, "Minor")?, 6, false),
+                        pad(&field(object, "Build")?, 6, false),
+                        field(object, "Revision")?,
+                    ));
+                }
+                ObjectKind::Api(_) => {
+                    return Err(EngineError::new(
+                        "native API object requires a supported property projection",
+                    ))
+                }
+                ObjectKind::Environment => {
+                    if self.view != Some(View::Hashtable) {
+                        self.change(View::Hashtable, text)?;
+                        text.push_str(NL);
+                        table_header(
+                            text,
+                            &[
+                                ("Name", 30, false, false),
+                                ("Value", self.columns - 31, false, false),
+                            ],
+                            self.profile.ansi,
+                        );
+                    }
+                    text.push_str(&format!(
+                        "{} {}{NL}",
+                        pad(&table_value(&field(object, "Name")?, 30), 30, false),
+                        table_value(&field(object, "Value")?, self.columns - 31),
+                    ));
+                }
                 ObjectKind::OrderedHashtable => {
                     let Some(ObjectDisplay::Json { property_order }) = &object.display else {
                         return Err(EngineError::new("ordered dictionary requires key order"));

@@ -74,6 +74,18 @@ pub enum ObjectKind {
     Match,
     RegexCaptures,
     OrderedHashtable,
+    Environment,
+    Api(ApiType),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiType {
+    OperatingSystem,
+    Version,
+    Process,
+    ChildProcess,
+    ProcessStartInfo,
+    ArgumentList,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +94,7 @@ pub struct NativeObject {
     pub fields: BTreeMap<String, Value>,
     pub display: Option<ObjectDisplay>,
     pub psobject_wrapped: bool,
+    pub(crate) handle: Option<u64>,
 }
 
 impl NativeObject {
@@ -91,6 +104,7 @@ impl NativeObject {
             fields,
             display: None,
             psobject_wrapped: false,
+            handle: None,
         }
     }
 
@@ -187,6 +201,11 @@ impl Value {
     }
 
     pub fn property(&self, name: &str) -> Option<&Value> {
+        if matches!(self, Self::Object(object) if object.kind == ObjectKind::Environment)
+            && name.eq_ignore_ascii_case("key")
+        {
+            return self.property("Name");
+        }
         let fields = match self {
             Self::Record(fields) => fields,
             Self::Object(object) => &object.fields,
@@ -204,6 +223,9 @@ impl Value {
 /// case folding. In particular, expanding Unicode uppercase mappings are not
 /// equivalent to a single character.
 pub(crate) fn property_name_eq(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
     let mut right = right.chars();
     left.chars().all(|left| {
         let Some(right) = right.next() else {
@@ -262,6 +284,8 @@ pub enum Expr {
     Array(Vec<Expr>),
     Hashtable(Vec<(String, Expr)>),
     Member(Box<Expr>, String),
+    StaticMember(String, String),
+    Call(Box<Expr>, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
     Binary(Box<Expr>, BinaryOp, Box<Expr>),
@@ -384,6 +408,10 @@ pub struct Pipeline {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
+    SetMember {
+        target: Expr,
+        value: Expr,
+    },
     Function {
         name: String,
         parameters: Vec<(String, Option<Expr>)>,
@@ -502,6 +530,7 @@ pub struct Context {
     pub limits: Limits,
     pub cancelled: Arc<AtomicBool>,
     pub rendering: RenderingProfile,
+    pub(crate) api: Option<std::sync::Arc<std::sync::Mutex<crate::native_api::Heap>>>,
 }
 
 impl Context {
@@ -520,6 +549,7 @@ impl Context {
             limits: Limits::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             rendering,
+            api: None,
         }
     }
 
@@ -539,8 +569,7 @@ impl Context {
             .iter()
             .find(|(key, _)| {
                 if cfg!(windows) {
-                    key.to_str()
-                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                    key.to_str().is_some_and(|key| property_name_eq(key, name))
                 } else {
                     *key == name
                 }
@@ -554,8 +583,7 @@ impl Context {
             .keys()
             .find(|key| {
                 if cfg!(windows) {
-                    key.to_str()
-                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                    key.to_str().is_some_and(|key| property_name_eq(key, name))
                 } else {
                     *key == name
                 }

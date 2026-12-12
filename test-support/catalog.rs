@@ -810,6 +810,7 @@ pub struct Sandbox {
     oracle: PathBuf,
     checked_fallbacks: BTreeSet<(PathBuf, &'static str)>,
     module_cache: Option<PathBuf>,
+    oracle_free: bool,
 }
 
 impl Sandbox {
@@ -853,6 +854,28 @@ impl Sandbox {
         let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
         environment.insert("NATIVE_PWSH_CASE_STATE".into(), "inherited".into());
         let oracle = resolve_oracle(&environment)?;
+        Self::with_configuration(environment, oracle, reuse, false)
+    }
+
+    /// Captured-reference tests must not resolve, probe, or launch a real oracle.
+    #[allow(dead_code)]
+    pub fn without_oracle() -> io::Result<Self> {
+        let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        environment.insert("NATIVE_PWSH_CASE_STATE".into(), "inherited".into());
+        Self::with_configuration(
+            environment,
+            PathBuf::from(r"C:\native-pwsh-deliberately-absent\pwsh.exe"),
+            false,
+            true,
+        )
+    }
+
+    fn with_configuration(
+        environment: BTreeMap<OsString, OsString>,
+        oracle: PathBuf,
+        reuse: bool,
+        oracle_free: bool,
+    ) -> io::Result<Self> {
         // Respect the caller's configured temporary volume. Never reuse a
         // pre-existing directory, including another run's abandoned fixture.
         let parent = std::env::temp_dir();
@@ -877,6 +900,7 @@ impl Sandbox {
             oracle,
             checked_fallbacks: BTreeSet::new(),
             module_cache: None,
+            oracle_free,
         };
         if reuse {
             let directory = sandbox.root.join("module-cache");
@@ -1012,6 +1036,13 @@ impl Sandbox {
         case: &Case,
         backend: Backend,
     ) -> io::Result<Observation> {
+        if self.oracle_free
+            && (!matches!(backend, Backend::Native) || case.route != ExpectedRoute::Native)
+        {
+            return Err(io::Error::other(
+                "oracle-free fixtures require a native-only catalog case",
+            ));
+        }
         // Do not turn this fixture runner into an arbitrary-script execution API.
         if !cases().iter().any(|known| {
             known.id == case.id

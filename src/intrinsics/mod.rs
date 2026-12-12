@@ -4,6 +4,7 @@
 use crate::model::*;
 
 pub mod content;
+pub mod environment;
 pub mod filesystem;
 pub mod json;
 
@@ -29,6 +30,8 @@ pub fn canonical(name: &str) -> String {
         "pwd" | "gl" => "get-location",
         "sort" => "sort-object",
         "measure" => "measure-object",
+        "si" => "set-item",
+        "cli" => "clear-item",
         _ => return name,
     }
     .to_owned()
@@ -39,40 +42,49 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
     filesystem::spec(&name)
         .or_else(|| content::spec(&name))
         .or_else(|| json::spec(&name))
+        .or_else(|| environment::spec(&name))
 }
 
+pub(crate) const NAMES: &[&str] = &[
+    "Get-ChildItem",
+    "Get-Item",
+    "Test-Path",
+    "Resolve-Path",
+    "Join-Path",
+    "Split-Path",
+    "Get-Location",
+    "Set-Location",
+    "New-Item",
+    "Copy-Item",
+    "Move-Item",
+    "Rename-Item",
+    "Remove-Item",
+    "Get-Content",
+    "Set-Content",
+    "Add-Content",
+    "Out-File",
+    "Select-String",
+    "Where-Object",
+    "ForEach-Object",
+    "Select-Object",
+    "Write-Output",
+    "Write-Error",
+    "Sort-Object",
+    "Measure-Object",
+    "ConvertTo-Json",
+    "ConvertFrom-Json",
+    "Set-Item",
+    "Clear-Item",
+];
+
 pub fn display_name(name: &str) -> String {
-    match canonical(name).as_str() {
-        "get-childitem" => "Get-ChildItem",
-        "get-item" => "Get-Item",
-        "test-path" => "Test-Path",
-        "resolve-path" => "Resolve-Path",
-        "join-path" => "Join-Path",
-        "split-path" => "Split-Path",
-        "get-location" => "Get-Location",
-        "set-location" => "Set-Location",
-        "new-item" => "New-Item",
-        "copy-item" => "Copy-Item",
-        "move-item" => "Move-Item",
-        "rename-item" => "Rename-Item",
-        "remove-item" => "Remove-Item",
-        "get-content" => "Get-Content",
-        "set-content" => "Set-Content",
-        "add-content" => "Add-Content",
-        "out-file" => "Out-File",
-        "select-string" => "Select-String",
-        "where-object" => "Where-Object",
-        "foreach-object" => "ForEach-Object",
-        "select-object" => "Select-Object",
-        "write-output" => "Write-Output",
-        "write-error" => "Write-Error",
-        "sort-object" => "Sort-Object",
-        "measure-object" => "Measure-Object",
-        "convertto-json" => "ConvertTo-Json",
-        "convertfrom-json" => "ConvertFrom-Json",
-        _ => return name.to_owned(),
-    }
-    .to_owned()
+    let canonical = canonical(name);
+    NAMES
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(&canonical))
+        .unwrap_or(name)
+        .to_owned()
 }
 
 pub fn execute(
@@ -83,7 +95,14 @@ pub fn execute(
 ) -> Result<CommandOutput, EngineError> {
     context.check_cancelled()?;
     let name = canonical(name);
-    let mut result = if filesystem::spec(&name).is_some() {
+    let mut result = if environment::handles(arguments) {
+        if !input.is_empty() {
+            return Err(EngineError::new(
+                "environment pipeline binding requires pwsh",
+            ));
+        }
+        environment::execute(&name, arguments, context)
+    } else if filesystem::spec(&name).is_some() {
         filesystem::execute(&name, arguments, input, context)
     } else if content::spec(&name).is_some() {
         content::execute(&name, arguments, input, context)

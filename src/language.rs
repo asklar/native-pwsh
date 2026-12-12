@@ -214,6 +214,10 @@ impl Binder {
         for statement in &mut script.statements {
             self.tick(depth)?;
             match statement {
+                Statement::SetMember { target, value } => {
+                    self.expr(target, depth + 1, loops)?;
+                    self.expr(value, depth + 1, loops)?;
+                }
                 Statement::Function { .. } => {
                     return Err(Unsupported::new(
                         "nested or conditional function definitions require fallback",
@@ -317,6 +321,12 @@ impl Binder {
     fn expr(&mut self, expr: &mut Expr, depth: usize, loops: usize) -> Result<(), Unsupported> {
         self.tick(depth)?;
         match expr {
+            Expr::Call(target, arguments) => {
+                self.expr(target, depth + 1, loops)?;
+                for argument in arguments {
+                    self.expr(argument, depth + 1, loops)?;
+                }
+            }
             Expr::Array(values) => {
                 for value in values {
                     self.expr(value, depth + 1, loops)?;

@@ -131,6 +131,32 @@ pub fn execute(
     context: &mut Context,
     output: &mut dyn Output,
 ) -> Result<Completion, EngineError> {
+    execute_stateful(script, context, output, &mut ExecutionState::default())
+        .map(|(completion, _)| completion)
+}
+
+pub(crate) struct ExecutionState {
+    pub(crate) locals: BTreeMap<String, Value>,
+    pub(crate) success: bool,
+    pub(crate) last_exit: Option<i32>,
+}
+
+impl Default for ExecutionState {
+    fn default() -> Self {
+        Self {
+            locals: BTreeMap::new(),
+            success: true,
+            last_exit: None,
+        }
+    }
+}
+
+pub(crate) fn execute_stateful(
+    script: &Script,
+    context: &mut Context,
+    output: &mut dyn Output,
+    state: &mut ExecutionState,
+) -> Result<(Completion, bool), EngineError> {
     let maximum = context.limits.max_output_bytes;
     let mut output = LimitedOutput {
         output,
@@ -143,42 +169,88 @@ pub fn execute(
         context,
         output: &mut output,
         output_session,
-        locals: BTreeMap::new(),
-        success: true,
-        last_exit: None,
+        locals: std::mem::take(&mut state.locals),
+        success: state.success,
+        last_exit: state.last_exit,
         steps: 0,
         depth: 0,
         block_depth: 0,
         values: 0,
         value_bytes: 0,
     };
-    let result = evaluator.script(script, false);
+    let result = (|| {
+        let retained = evaluator.locals.iter().try_fold(
+            (0usize, 0usize),
+            |(count, bytes), (name, value)| {
+                let (next_count, next_bytes) = size(value, evaluator.context.limits.max_depth)?;
+                Ok::<_, EngineError>((
+                    count
+                        .checked_add(next_count)
+                        .ok_or_else(|| EngineError::new("session value limit exceeded"))?,
+                    bytes
+                        .checked_add(next_bytes)
+                        .and_then(|bytes| bytes.checked_add(name.len()))
+                        .ok_or_else(|| EngineError::new("session byte limit exceeded"))?,
+                ))
+            },
+        )?;
+        evaluator.reserve(retained.0, retained.1)?;
+        evaluator.script(script, false)
+    })();
     let finished = evaluator.flush_output();
-    let result = result?;
-    finished?;
+    state.locals = std::mem::take(&mut evaluator.locals);
+    state.last_exit = evaluator.last_exit;
+    state.success = result.is_ok() && finished.is_ok() && evaluator.success;
+    let result = match result {
+        Ok(result) => result,
+        Err(failure) => {
+            if let Err(cleanup) = crate::native_api::cancel_running(evaluator.context) {
+                return Err(EngineError::new(format!(
+                    "{failure}; process cleanup failed: {cleanup}"
+                )));
+            }
+            return Err(failure);
+        }
+    };
+    if let Err(failure) = finished {
+        if let Err(cleanup) = crate::native_api::cancel_running(evaluator.context) {
+            return Err(EngineError::new(format!(
+                "{failure}; process cleanup failed: {cleanup}"
+            )));
+        }
+        return Err(failure);
+    }
     if let Flow::Stop(message) = &result.flow {
         // ActionPreferenceStop is reported by the host after unwinding the
         // invocation, outside that command's redirection destinations.
         evaluator.host_errors(std::slice::from_ref(message))?;
+    }
+    if matches!(result.flow, Flow::Stop(_) | Flow::Exit(_)) {
+        crate::native_api::cancel_running(evaluator.context)?;
     }
     let success = match result.flow {
         Flow::Exit(code) => code == 0,
         Flow::Stop(_) => false,
         _ => evaluator.success,
     };
-    Ok(Completion {
-        exit_code: match result.flow {
-            Flow::Exit(code) => code,
-            _ => {
-                if evaluator.success {
-                    0
-                } else {
-                    1
+    let exited = matches!(result.flow, Flow::Exit(_));
+    state.success = success;
+    Ok((
+        Completion {
+            exit_code: match result.flow {
+                Flow::Exit(code) => code,
+                _ => {
+                    if evaluator.success {
+                        0
+                    } else {
+                        1
+                    }
                 }
-            }
+            },
+            success,
         },
-        success,
-    })
+        exited,
+    ))
 }
 
 struct LimitedOutput<'a> {
@@ -329,6 +401,9 @@ impl Evaluator<'_> {
     }
 
     fn property(&mut self, value: &Value, name: &str) -> Result<Value, EngineError> {
+        if crate::native_api::kind(value).is_some() {
+            return crate::native_api::member(value, name, self.context);
+        }
         if let Some(property) = value.property(name) {
             self.clone_value(property)
         } else if let Value::Array(values) = value {
@@ -357,6 +432,9 @@ impl Evaluator<'_> {
         value: &Value,
         name: &str,
     ) -> Result<Option<Value>, EngineError> {
+        if crate::native_api::kind(value).is_some() {
+            return crate::native_api::member(value, name, self.context).map(Some);
+        }
         // Cmdlets inspect adapted properties, not the language's synthetic
         // singleton Count/Length members.
         if let Some(property) = value.property(name) {
@@ -579,6 +657,16 @@ impl Evaluator<'_> {
         for statement in &script.statements {
             self.step()?;
             let mut run = match statement {
+                Statement::SetMember { target, value } => {
+                    let Expr::Member(receiver, member) = target else {
+                        return Err(EngineError::new("invalid property assignment target"));
+                    };
+                    let receiver = self.expression(receiver)?;
+                    let value = self.expression(value)?;
+                    crate::native_api::set_member(&receiver, member, value, self.context)?;
+                    self.success = true;
+                    Run::default()
+                }
                 Statement::Function { .. } => {
                     return Err(EngineError::new("unlowered function definition"))
                 }
@@ -872,6 +960,25 @@ impl Evaluator<'_> {
 
     fn expression_inner(&mut self, expression: &Expr) -> Result<Value, EngineError> {
         match expression {
+            Expr::StaticMember(ty, name) => {
+                crate::native_api::static_property(ty, name, self.context)
+            }
+            Expr::Call(target, arguments) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| self.expression(argument))
+                    .collect::<Result<Vec<_>, _>>()?;
+                match target.as_ref() {
+                    Expr::StaticMember(ty, name) => {
+                        crate::native_api::static_call(ty, name, &arguments, self.context)
+                    }
+                    Expr::Member(receiver, name) => {
+                        let receiver = self.expression(receiver)?;
+                        crate::native_api::method(&receiver, name, &arguments, self.context)
+                    }
+                    _ => Err(EngineError::new("invalid native method target")),
+                }
+            }
             Expr::Literal(value) => self.clone_value(value),
             Expr::Variable(variable) => self.variable(variable),
             Expr::Array(expressions) => expressions
@@ -903,6 +1010,9 @@ impl Evaluator<'_> {
             }
             Expr::Member(expression, name) => {
                 let value = self.expression(expression)?;
+                if crate::native_api::kind(&value).is_some() {
+                    return crate::native_api::member(&value, name, self.context);
+                }
                 self.property(&value, name)
             }
             Expr::Index(expression, index) => {
@@ -2588,6 +2698,10 @@ pub(crate) fn ps_string(value: &Value) -> Result<String, EngineError> {
             .collect::<Result<Vec<_>, _>>()
             .map(|values| values.join(" ")),
         Value::Object(object) => match object.kind {
+            ObjectKind::Api(_) => Err(EngineError::new(
+                "native API object string conversion requires an explicit supported method",
+            )),
+            ObjectKind::Environment => Ok("System.Collections.DictionaryEntry".into()),
             ObjectKind::OrderedHashtable => {
                 Ok("System.Management.Automation.OrderedHashtable".into())
             }
@@ -3000,7 +3114,31 @@ fn ordered_values(
         Boolean(bool),
         Text(Vec<u8>),
     }
-    let properties = property_names(args)?;
+    let mut properties = property_names(args)?;
+    if properties.is_empty()
+        && input.iter().any(
+            |value| matches!(value, Value::Object(object) if object.kind == ObjectKind::FileSystem),
+        )
+    {
+        if input.iter().any(|value| {
+            !matches!(
+                value,
+                Value::Null
+                    | Value::NoOutput
+                    | Value::Object(NativeObject {
+                        kind: ObjectKind::FileSystem,
+                        ..
+                    })
+            )
+        }) {
+            return Err(EngineError::new(
+                "default filesystem ordering requires homogeneous filesystem objects",
+            ));
+        }
+        // FileInfo/DirectoryInfo are not IComparable. PowerShell compares their
+        // provider-populated ToString values, which are their full paths.
+        properties.push("FullName".into());
+    }
     let rows = input
         .iter()
         .filter(|value| !matches!(value, Value::Null | Value::NoOutput))
@@ -3319,7 +3457,7 @@ pub(crate) fn comparison_operator(
     comparison(left, operator, right)
 }
 
-fn size(value: &Value, depth: usize) -> Result<(usize, usize), EngineError> {
+pub(crate) fn size(value: &Value, depth: usize) -> Result<(usize, usize), EngineError> {
     if depth == 0 {
         return Err(EngineError::new("value depth limit exceeded"));
     }
@@ -3402,6 +3540,13 @@ fn expression_size(expression: &Expr, depth: usize) -> Result<(usize, usize), En
     }
     let mut total = (1, std::mem::size_of::<Expr>());
     match expression {
+        Expr::StaticMember(ty, name) => add_size(&mut total, (0, ty.len() + name.len()))?,
+        Expr::Call(target, arguments) => {
+            add_size(&mut total, expression_size(target, depth - 1)?)?;
+            for argument in arguments {
+                add_size(&mut total, expression_size(argument, depth - 1)?)?;
+            }
+        }
         Expr::Literal(value) => add_size(&mut total, size(value, depth - 1)?)?,
         Expr::Variable(Variable::Local(name) | Variable::Env(name)) => {
             add_size(&mut total, (0, name.len()))?
@@ -3493,6 +3638,10 @@ pub(crate) fn script_size(script: &Script, depth: usize) -> Result<(usize, usize
     for statement in &script.statements {
         add_size(&mut total, (1, std::mem::size_of::<Statement>()))?;
         match statement {
+            Statement::SetMember { target, value } => {
+                add_size(&mut total, expression_size(target, depth - 1)?)?;
+                add_size(&mut total, expression_size(value, depth - 1)?)?;
+            }
             Statement::Function {
                 name,
                 parameters,

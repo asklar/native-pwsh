@@ -214,6 +214,7 @@ fn private_console_profile_helper() {
         compare_listing(width, &actual, &expected);
         profiles.push(metadata["rendering"].clone());
     }
+    verify_native_repl(&owner, &native);
     // No resize/visibility API is used anywhere outside this independently owned console.
     std::fs::write(
         owner.join("report.json"),
@@ -223,12 +224,227 @@ fn private_console_profile_helper() {
             "widths": [80, 240],
             "profiles": profiles,
             "matched_runs": 2,
+            "native_repl": true,
             "pwsh_executable": pwsh,
             "pwsh_version": version,
         }))
         .unwrap(),
     )
     .unwrap();
+}
+
+fn verify_native_repl(owner: &Path, native: &Path) {
+    #[repr(C)]
+    struct KeyEvent {
+        down: i32,
+        repeat: u16,
+        key: u16,
+        scan: u16,
+        character: u16,
+        modifiers: u32,
+    }
+    #[repr(C)]
+    struct InputRecord {
+        kind: u16,
+        event: KeyEvent,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WriteConsoleInputW(
+            input: RawHandle,
+            records: *const InputRecord,
+            count: u32,
+            written: *mut u32,
+        ) -> i32;
+    }
+    assert_eq!(std::mem::size_of::<InputRecord>(), 20);
+    let fixture = Listing::new(owner, 100);
+    let input = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .unwrap();
+    let console = Console::open_private();
+    let mut input_mode = 0;
+    let mut output_mode = 0;
+    // SAFETY: query only this helper's exclusively owned console handles.
+    assert_ne!(
+        unsafe { GetConsoleMode(input.as_raw_handle(), &mut input_mode) },
+        0
+    );
+    assert_ne!(unsafe { GetConsoleMode(console.0 .0, &mut output_mode) }, 0);
+    let feed = |source: &str| {
+        let records: Vec<_> = source
+            .encode_utf16()
+            .map(|character| InputRecord {
+                kind: 1,
+                event: KeyEvent {
+                    down: 1,
+                    repeat: 1,
+                    key: match character {
+                        3 => 0x43,
+                        4 => 0x44,
+                        8 => 8,
+                        9 => 9,
+                        13 => 13,
+                        _ => 0,
+                    },
+                    scan: 0,
+                    character,
+                    modifiers: if matches!(character, 3 | 4) { 8 } else { 0 },
+                },
+            })
+            .collect();
+        let mut written = 0;
+        // SAFETY: this helper exclusively owns its hidden console, and the records
+        // have the documented INPUT_RECORD layout and remain live through the call.
+        assert_ne!(
+            unsafe {
+                WriteConsoleInputW(
+                    input.as_raw_handle(),
+                    records.as_ptr(),
+                    records.len() as u32,
+                    &mut written,
+                )
+            },
+            0
+        );
+        assert_eq!(written, records.len() as u32);
+    };
+    feed("$x = 40\rfunction bump {\rparam($value=0)\r$value + $x\r}\rbump 2\r$x=99; 'bad' > 'touched.txt'; [Unsupported.Type]::Call()\rbump 2\rSet-Location 'subdir'\r$env:NATIVE_PWSH_REPL_TEST='kept'\r$env:NATIVE_PWSH_REPL_TEST\r'雪-🦀'\r'editX\u{8}'\rexit 7\r");
+    let output = Command::new(native)
+        .current_dir(&fixture.root)
+        .env("TEMP", &fixture.root)
+        .env("TMP", &fixture.root)
+        .env("TMPDIR", &fixture.root)
+        .env("PSModuleAnalysisCachePath", fixture.root.join("NUL"))
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("native-only interactive session; no profiles or pwsh fallback."));
+    assert_eq!(stdout.matches("42\r\n").count(), 2, "{stdout}");
+    assert!(stdout.contains("kept\r\n"), "{stdout}");
+    assert!(stdout.contains("雪-🦀\r\n"), "{stdout}");
+    assert!(stdout.contains("edit\r\n"), "{stdout}");
+    assert_eq!(stderr.matches("Unsupported:").count(), 1, "{stderr}");
+    assert!(!fixture.root.join("touched.txt").exists());
+    assert_eq!(console_processes(), vec![std::process::id()]);
+
+    assert!(console.text().contains("\\subdir> "));
+    let previous_prompts = console.text().matches("native-pwsh ").count();
+    let stdout_path = fixture.root.join("cancel.stdout");
+    let stderr_path = fixture.root.join("cancel.stderr");
+    let mut child = Command::new(native)
+        .arg("-nol")
+        .current_dir(&fixture.root)
+        .env("TEMP", &fixture.root)
+        .env("TMP", &fixture.root)
+        .env("PSModuleAnalysisCachePath", fixture.root.join("NUL"))
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .stdout(Stdio::from(File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    let wait_text = |text: &str, count: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = console.text();
+            if output.matches(text).count() >= count {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "REPL did not produce {text:?}: {output}; stderr: {}",
+                std::fs::read_to_string(&stderr_path).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_text("native-pwsh ", previous_prompts + 1);
+    for iteration in 0..5 {
+        feed("Get-Con\t");
+        wait_text("Get-Content", iteration + 1);
+        feed("\u{3}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .matches("^C")
+            .count()
+            < iteration + 1
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Tab/Ctrl+C did not return to a clean prompt"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    feed("$native_completion=314\r$env:NPWSH_COMPLETE_ENV='env-tab'\r");
+    wait_text("$env:NPWSH_COMPLETE_ENV='env-tab'", 1);
+    feed("$native_compl\t\r$env:NPWSH_COMPLETE_E\t\r");
+    let variable_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = std::fs::read_to_string(&stdout_path).unwrap();
+        if output.contains("314\r\n") && output.contains("env-tab\r\n") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < variable_deadline,
+            "session/environment variable completion failed: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    feed("$x=77\rfunction waiting {\r");
+    wait_text("function waiting {", 1);
+    feed("\u{3}$x\r\u{4}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancelled REPL did not exit; stdout: {}; stderr: {}",
+            std::fs::read_to_string(&stdout_path).unwrap(),
+            std::fs::read_to_string(&stderr_path).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(std::fs::read_to_string(&stdout_path)
+        .unwrap()
+        .contains("77\r\n"));
+    assert_eq!(std::fs::read(&stderr_path).unwrap(), b"");
+    assert_eq!(
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .matches("^C")
+            .count(),
+        6
+    );
+    assert_eq!(console_processes(), vec![std::process::id()]);
+    let mut restored_input = 0;
+    let mut restored_output = 0;
+    // SAFETY: both owned handles remain live after the test child exits.
+    assert_ne!(
+        unsafe { GetConsoleMode(input.as_raw_handle(), &mut restored_input) },
+        0
+    );
+    assert_ne!(
+        unsafe { GetConsoleMode(console.0 .0, &mut restored_output) },
+        0
+    );
+    assert_eq!(
+        restored_input, input_mode,
+        "REPL left its raw input mode behind"
+    );
+    assert_eq!(
+        restored_output, output_mode,
+        "REPL changed the console output mode"
+    );
 }
 
 struct Listing {
@@ -355,6 +571,38 @@ impl Console {
             std::io::Error::last_os_error()
         );
         info
+    }
+
+    fn text(&self) -> String {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReadConsoleOutputCharacterW(
+                output: RawHandle,
+                buffer: *mut u16,
+                count: u32,
+                position: Coord,
+                read: *mut u32,
+            ) -> i32;
+        }
+        let info = self.info();
+        let rows = info.cursor.y + 1;
+        let count = (info.size.x as usize) * (rows as usize);
+        let mut buffer = vec![0u16; count];
+        let mut read = 0;
+        // SAFETY: only read this helper's owned console screen buffer.
+        assert_ne!(
+            unsafe {
+                ReadConsoleOutputCharacterW(
+                    self.0 .0,
+                    buffer.as_mut_ptr(),
+                    count as u32,
+                    Coord { x: 0, y: 0 },
+                    &mut read,
+                )
+            },
+            0
+        );
+        String::from_utf16_lossy(&buffer[..read as usize])
     }
 
     fn set_width(&self, width: i16) {

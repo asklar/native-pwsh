@@ -42,7 +42,10 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
             "resolve-path" => (&[("path", V), ("literalpath", V), ("relative", S)], 1),
             "get-location" => (&[], 0),
             "set-location" => (&[("path", V), ("literalpath", V)], 1),
-            "new-item" => (&[("path", V), ("itemtype", V), ("force", S)], 1),
+            "new-item" => (
+                &[("path", V), ("itemtype", V), ("value", V), ("force", S)],
+                1,
+            ),
             "copy-item" | "move-item" => (
                 &[
                     ("path", V),
@@ -415,6 +418,11 @@ pub fn execute(
 }
 
 fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
+    if name == "new-item" && args.get("value").is_some() {
+        return Err(EngineError::new(
+            "filesystem New-Item -Value is not implemented",
+        ));
+    }
     let metadata = spec(name).ok_or_else(|| EngineError::new("unknown filesystem command"))?;
     if args.positional.len() > metadata.max_positionals {
         return Err(EngineError::new("too many filesystem arguments"));
@@ -1318,6 +1326,15 @@ pub(crate) fn has_provider_wildcards(text: &str) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn provider_matches(
+    pattern: &str,
+    text: &str,
+    context: &Context,
+) -> Result<bool, EngineError> {
+    let mut budget = ListingBudget::new(context);
+    LeafPattern::parse(pattern, &mut budget)?.matches(text)
 }
 
 fn unescape_path(text: &str) -> String {

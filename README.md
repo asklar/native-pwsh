@@ -124,10 +124,133 @@ sleeping console-monitor thread is started for each invocation.
 From the standalone repository root (`F:\native-pwsh` on this machine):
 
 ```powershell
-cargo test
+node tools\test-fast.cjs
 cargo build --release
 .\target\release\native-pwsh.exe -nop -noni -c '$x = ''ready''; $x'
 ```
+
+The fast lane compares 26 deterministic native-only catalog cases against
+captured pwsh output, exit status and semantic filesystem effects. It does not
+locate, probe or start pwsh. Stale source/fixture metadata, missing captures,
+unexpected fallback and any exact mismatch fail rather than refreshing silently.
+It is a quick regression lane, not the entire compatibility suite.
+
+Refresh references explicitly against pwsh 7.7.1:
+
+```powershell
+node tools\capture-references.cjs --overwrite --oracle (Get-Command pwsh).Source
+```
+
+Only the selected fixed synthetic cases are captured. The complete live
+`cargo test` suite remains available; process, host and runtime-sensitive
+differential checks still use a real pinned oracle.
+
+### Native-only interactive session
+
+Run `native-pwsh.exe` without a command or file from a terminal to start the
+REPL. It uses no profiles and never falls back to pwsh, even in auto mode.
+Variables, admitted static functions, cwd, environment, `$?` and
+`$LASTEXITCODE` survive between submissions:
+
+```powershell
+native-pwsh.exe
+$x = 40
+function add { param($value=0) $value + $x }
+add 2
+exit
+```
+
+An unsupported submission prints its reason and leaves session state and files
+unchanged. Runtime failures retain effects already performed; they are never
+replayed. Incomplete supported syntax continues in the multiline editor.
+Ctrl+C cancels the current input or execution without ending the session;
+`exit [code]` or Ctrl+D on an empty input ends it. `-NoLogo` suppresses the
+introductory banner. Tab cycles native cmdlet and retained function names;
+arrow keys, cursor editing and Unicode-aware deletion use the Rustyline editor.
+Input cancellation belongs to the editor; process cancellation is installed
+only while executing a submission, so the two handlers do not compete.
+Command input and retained functions are bounded by the source limit; retained
+values count toward execution budgets. Native proof limits can still reject
+operations on large or unqualified values. History stays in memory (up to 100
+entries, excluding submissions over 16 KiB); no history file is read or written.
+This is not PSReadLine: parameter/path completion and profile customization are
+not implemented.
+
+`-NonInteractive`, command/file modes and redirected stdin do not enter this
+prompt. Their existing one-shot/delegation behavior is unchanged.
+Variable completion includes session locals and `$env:NAME`; candidates are
+refreshed after submissions and never include variable values.
+
+Library hosts can keep a `Session::new(context)` and call
+`session.execute(source, output)` for each submission. Each session owns its
+state; sessions do not share process-global variables. The standalone
+`plan`/`execute` functions retain fresh one-shot variable/status semantics.
+
+### Environment provider
+
+`$env:NAME` and the native `Env:` provider share the session environment.
+`Get-ChildItem`, `Get-Item`, `Test-Path`, `Set-Item`, `New-Item`, `Clear-Item`
+and `Remove-Item` support their qualified `Env:` forms. These include root
+enumeration (`gci env:/`), wildcard or literal names, empty/Unicode values,
+`-Name`, the applicable `-Force`/`-Recurse`, `Test-Path -PathType` and
+`Set-Item -PassThru`. Items preserve DictionaryEntry identity and Name/Key/Value
+properties. Clear-Item removes an environment variable, as PowerShell does.
+Changes affect the session and its subsequent children, not the parent shell.
+
+Use explicit `Sort-Object Name` when ordering wildcard provider results matters;
+PowerShell's wildcard expansion can reflect runtime-dependent dictionary order.
+Mixed provider path arrays, environment-provider locations, provider pipeline
+binding, Get-Item on the root collection, New-Item without a non-null value
+and unlisted parameters still reject before effects.
+
+### Bounded native .NET-shaped APIs
+
+These are native implementations of specific signatures, not a loaded CLR,
+reflection bridge or general support for the named classes:
+
+| Surface | Supported forms |
+|---|---|
+| `[System.Environment]` / `[Environment]` | OSVersion.Version, ProcessId, ProcessPath, NewLine, Is64BitProcess, Is64BitOperatingSystem; GetEnvironmentVariable(string) reads session environment. |
+| OS-derived `System.Version` | Major, Minor, Build, Revision; parameterless ToString(); normal Version table output and qualified type tests. Windows Revision is zero, matching .NET OSVersion rather than the Windows update revision. |
+| `[System.Diagnostics.Process]` | GetCurrentProcess() with Id, ProcessName and HasExited; the identity is native-pwsh, not a fictional pwsh process. |
+| `[System.Diagnostics.ProcessStartInfo]` | new() / new(string); FileName, WorkingDirectory, UseShellExecute=false, CreateNoWindow; ArgumentList.Add(string). |
+| Owned launched `Process` | Process.Start(startInfo), Id, ProcessName, HasExited, WaitForExit() and ExitCode after exit. |
+
+For example:
+
+```powershell
+[System.Environment]::OSVersion.Version
+$start = [System.Diagnostics.ProcessStartInfo]::new($env:ComSpec)
+$start.ArgumentList.Add('/d')
+$start.ArgumentList.Add('/c')
+$start.ArgumentList.Add('exit 23')
+$child = [System.Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+$child.ExitCode
+```
+
+FileName must be an absolute native `.exe`/`.com` path. A nonempty
+WorkingDirectory must be absolute; an empty one uses the host process working
+directory, not the PowerShell provider location. No shell/elevation/credential
+activation is added. Only ArgumentList is supported, not the ambiguous
+Arguments command-line string. Standard handles are inherited; redirected
+stream properties, process enumeration, other PIDs, Kill, arbitrary constructors
+and configuration aliases are outside this first slice.
+
+Configuration changes and launches require straight-line top-level submissions
+with known configuration values. They are checked for the entire submission
+before execution. In one-shot mode, each started process must be assigned to
+its own local and awaited before the invocation ends. The REPL can retain a
+child between submissions; unfinished owned children are terminated on runtime
+failure/cancellation or when their session is released. Runtime failures never
+replay through pwsh. Process.Start does not overwrite `$LASTEXITCODE`.
+
+Unknown types, members and overloads fail closed. CLR-specific Environment.Version,
+CurrentDirectory, assembly loading, Add-Type and reflection remain unsupported.
+The editor and completion tables are initialized only for interactive input;
+Windows MSVC builds delay-load its clipboard-only GUI/security DLLs.
+The published benchmark above still refers to its recorded pre-REPL revision;
+REPL/noninteractive performance comparison is a separate verification task.
 
 The CLI uses a complete source string. It must finish parsing and eligibility
 checking before executing any statement. Auto mode delegates unsupported source
@@ -156,9 +279,9 @@ as source. Put native-specific `-mode`/`-explain`/`--fallback-pwsh` options befo
 the command; after it they are source, not engine options.
 
 The native path requires explicit `-NoProfile` with the compatible interface.
-Without it, auto mode delegates to pwsh unchanged rather than silently skipping
+Without it, command mode delegates to pwsh unchanged rather than silently skipping
 profiles. File, stdin-source (`-Command -`), encoded-command, interactive and
-other host-option modes also delegate, retaining their original argv, cwd,
+other unsupported host-option modes also delegate, retaining their original argv, cwd,
 environment and standard handles. No flags are silently injected into these
 delegated invocations. Native-only mode refuses them before source execution.
 Extensions must precede the first unsupported host option or file operand;
@@ -194,6 +317,8 @@ Implemented cmdlet families are:
 - Pipeline and output: `Where-Object`, `ForEach-Object`, `Select-Object`,
   `Write-Output`, `Write-Error`, `Sort-Object`, `Measure-Object`.
 - JSON: `ConvertFrom-Json`, `ConvertTo-Json`.
+- Environment provider: qualified item-command forms above, including `Set-Item`
+  and `Clear-Item`.
 
 These are bounded implementations, not all-parameter compatibility. The
 classifier may delegate a command even when its family is implemented.
@@ -230,6 +355,8 @@ not an ASCII-only filename guard or ordinal approximation. Unicode filenames
 are covered by paired sorting/display cases. GCI supports bounded recursive
 enumeration, provider Unicode/escaped/intermediate patterns and distinct Win32
 `-Filter` semantics, Depth, Include/Exclude and hidden items.
+Sort-Object without a property orders admitted filesystem objects by their
+full-path string keys, preserving the original objects for downstream filters.
 Get-Item/Test-Path support qualified wildcard/path-array forms; Set-Location
 resolves matching containers without silently choosing the first of several
 matches or changing the parent process cwd. Link-following, advanced attributes,

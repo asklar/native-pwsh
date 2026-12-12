@@ -38,6 +38,16 @@ enum TokenKind {
     End,
 }
 
+fn api_shape(kind: crate::native_api::ResultType) -> Shape {
+    use crate::native_api::ResultType;
+    match kind {
+        ResultType::Text => Shape::Text,
+        ResultType::Integer => Shape::Integer,
+        ResultType::Boolean => Shape::Boolean,
+        ResultType::Object(kind) => Shape::Api(kind),
+        ResultType::Void => Shape::Scalar,
+    }
+}
 #[derive(Clone, Debug)]
 struct Token {
     kind: TokenKind,
@@ -58,6 +68,7 @@ struct Lexer<'a> {
     source: &'a str,
     offset: usize,
     depth: usize,
+    interactive: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -133,7 +144,7 @@ impl<'a> Lexer<'a> {
         let Some(ch) = self.bump() else {
             return Err(self.error("incomplete backtick escape"));
         };
-        Ok(match ch {
+        let escaped = match ch {
             '\r' => {
                 if self.peek() == Some('\n') {
                     self.bump();
@@ -152,7 +163,11 @@ impl<'a> Lexer<'a> {
             'v' => Some('\u{b}'),
             'u' => return Err(self.error("Unicode backtick escapes are not implemented")),
             ch => Some(ch),
-        })
+        };
+        if self.interactive && escaped.is_none() && self.peek().is_none() {
+            return Err(self.error("incomplete backtick escape"));
+        }
+        Ok(escaped)
     }
 
     fn quoted(&mut self) -> Result<Expr, Unsupported> {
@@ -670,10 +685,38 @@ fn is_membership(operator: BinaryOp) -> bool {
 }
 
 pub fn parse(source: &str) -> Result<Script, Unsupported> {
+    crate::language::lower(parse_unbound(source)?)
+}
+
+pub(crate) fn parse_unbound(source: &str) -> Result<Script, Unsupported> {
     if source.len() > 1024 * 1024 {
         return Err(Unsupported::new("source limit exceeded"));
     }
-    crate::language::lower(parse_depth(source, 0)?)
+    parse_depth(source, 0)
+}
+
+pub(crate) fn incomplete(source: &str) -> bool {
+    if source.len() > 1024 * 1024 {
+        return false;
+    }
+    if let Err(error) = (Lexer {
+        source,
+        offset: 0,
+        depth: 0,
+        interactive: true,
+    })
+    .tokens()
+    {
+        return error.reason.starts_with("unterminated ")
+            || error.reason == "incomplete backtick escape";
+    }
+    parse_unbound(source).is_err_and(|error| {
+        error.reason.starts_with("unterminated ")
+            || error.reason == "incomplete backtick escape"
+            || error
+                .offset
+                .is_some_and(|offset| offset >= source.trim_end().len())
+    })
 }
 
 fn parse_depth(source: &str, depth: usize) -> Result<Script, Unsupported> {
@@ -684,6 +727,7 @@ fn parse_depth(source: &str, depth: usize) -> Result<Script, Unsupported> {
         source,
         offset: 0,
         depth,
+        interactive: false,
     }
     .tokens()?;
     let mut parser = Parser {
@@ -795,6 +839,23 @@ impl Parser {
         Ok(result)
     }
     fn statement(&mut self) -> Result<Statement, Unsupported> {
+        if matches!(self.kind(), TokenKind::Variable(_))
+            && self
+                .tokens
+                .get(self.cursor + 1)
+                .is_some_and(|token| token.kind == TokenKind::Dot)
+        {
+            let start = self.cursor;
+            let target = self.expression(0)?;
+            if self.eat(&TokenKind::Assign(AssignOp::Set)) {
+                self.newlines();
+                return Ok(Statement::SetMember {
+                    target,
+                    value: self.expression(0)?,
+                });
+            }
+            self.cursor = start;
+        }
         if self.keyword("function") {
             self.next();
             let TokenKind::Word(name) = self.next() else {
@@ -1370,6 +1431,21 @@ impl Parser {
             self.primary()?
         };
         loop {
+            if self.eat(&TokenKind::Open) {
+                let mut arguments = Vec::new();
+                self.newlines();
+                while self.kind() != &TokenKind::Close {
+                    arguments.push(self.expression(6)?);
+                    self.newlines();
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.newlines();
+                }
+                self.expect(&TokenKind::Close)?;
+                left = Expr::Call(Box::new(left), arguments);
+                continue;
+            }
             if self.eat(&TokenKind::Dot) {
                 let member = match self.next() {
                     TokenKind::Value(Expr::Literal(Value::String(member))) => {
@@ -1429,6 +1505,29 @@ impl Parser {
         Ok(left)
     }
     fn primary(&mut self) -> Result<Expr, Unsupported> {
+        if self.kind() == &TokenKind::Bracket {
+            let Expr::Literal(Value::String(name)) = self.type_literal()? else {
+                unreachable!()
+            };
+            self.expect(&TokenKind::Colon)?;
+            self.expect(&TokenKind::Colon)?;
+            let TokenKind::Word(member) = self.next() else {
+                return Err(self.error("native static member requires a literal name"));
+            };
+            let mut members = member.split('.');
+            let first = members.next().unwrap();
+            if !valid_identifier(first) {
+                return Err(self.error("unsupported static member name"));
+            }
+            let mut value = Expr::StaticMember(name, first.into());
+            for member in members {
+                if !valid_identifier(member) {
+                    return Err(self.error("unsupported member name"));
+                }
+                value = Expr::Member(Box::new(value), member.into());
+            }
+            return Ok(value);
+        }
         match self.next() {
             TokenKind::Value(expr) => Ok(expr),
             TokenKind::Variable(variable) => Ok(Expr::Variable(variable)),
@@ -1507,6 +1606,7 @@ impl Parser {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
+    Api(ApiType),
     Scalar,
     Text,
     Integer,
@@ -1515,6 +1615,7 @@ enum Shape {
     FlatRecord,
     ProfileRecord,
     FileRecord,
+    EnvironmentRecord,
     PathRecord,
     MeasureRecord,
     MatchRecord,
@@ -1562,6 +1663,7 @@ fn display_mask(shape: Shape) -> u8 {
         Shape::MeasureRecord => 16,
         Shape::MatchRecord => 32,
         Shape::ErrorRecord => 64,
+        Shape::EnvironmentRecord => 128,
         Shape::Mixed(mask) => mask,
         _ => 0,
     }
@@ -1674,6 +1776,11 @@ fn pure_status_tail(
 }
 
 struct Validator<'a> {
+    api_region: bool,
+    persistent: bool,
+    launches: usize,
+    registered_launches: usize,
+    pending_processes: BTreeSet<String>,
     context: &'a Context,
     locals: BTreeMap<String, Shape>,
     integer_locals: BTreeSet<String>,
@@ -1698,6 +1805,23 @@ struct Validator<'a> {
 }
 
 pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
+    validate_with_state(script, context, &BTreeMap::new(), false)
+}
+
+pub(crate) fn validate_stateful(
+    script: &Script,
+    context: &Context,
+    locals: &BTreeMap<String, Value>,
+) -> Result<(), Unsupported> {
+    validate_with_state(script, context, locals, true)
+}
+
+fn validate_with_state(
+    script: &Script,
+    context: &Context,
+    locals: &BTreeMap<String, Value>,
+    persistent: bool,
+) -> Result<(), Unsupported> {
     let mut environment_bytes = 0usize;
     for (name, value) in &context.environment {
         let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
@@ -1713,6 +1837,11 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
             .ok_or_else(|| Unsupported::new("constant environment proof budget exceeded"))?;
     }
     let mut validator = Validator {
+        api_region: true,
+        persistent,
+        launches: 0,
+        registered_launches: 0,
+        pending_processes: BTreeSet::new(),
         context,
         projected_fields: Vec::new(),
         locals: BTreeMap::new(),
@@ -1744,7 +1873,43 @@ pub fn validate(script: &Script, context: &Context) -> Result<(), Unsupported> {
         incoming_object_rows: false,
         current_object_row: false,
     };
+    for (name, value) in locals {
+        let snapshot;
+        let value = if crate::native_api::kind(value) == Some(ApiType::ProcessStartInfo) {
+            snapshot = crate::native_api::snapshot(value, context)
+                .map_err(|error| Unsupported::new(error.message))?;
+            &snapshot
+        } else {
+            value
+        };
+        validator.locals.insert(name.clone(), value_shape(value));
+        if value.as_integer().is_some() {
+            validator.integer_locals.insert(name.clone());
+        }
+        if matches!(value, Value::Array(_)) {
+            validator.array_locals.insert(name.clone());
+        }
+        if let Some(cost) = proof_value_cost(value, MAX_PROOF_VALUE, 0)
+            .and_then(|bytes| bytes.checked_mul(2))
+            .and_then(|bytes| bytes.checked_add(name.len() + PROOF_NODE_BYTES))
+            .and_then(|bytes| validator.proof_copy_bytes.checked_add(bytes))
+            .filter(|bytes| *bytes <= MAX_PROOF_POOL)
+        {
+            validator.proof_copy_bytes = cost;
+            validator.constants.insert(name.clone(), value.clone());
+            if name == "matches" {
+                validator
+                    .constants
+                    .insert("proof:matches".into(), value.clone());
+            }
+        }
+    }
     validator.script(script, true, true)?;
+    if validator.launches != validator.registered_launches
+        || (!persistent && !validator.pending_processes.is_empty())
+    {
+        return Err(Unsupported::new("launched processes require direct local ownership and WaitForExit before a one-shot invocation ends"));
+    }
     if validator.displays_filesystem {
         if validator.filesystem_display_uncertain {
             return Err(Unsupported::new(
@@ -2194,6 +2359,13 @@ impl Validator<'_> {
         self.depth += 1;
         let mut output = None;
         for (index, statement) in script.statements.iter().enumerate() {
+            let previous_api_region = self.api_region;
+            if matches!(
+                statement,
+                Statement::If { .. } | Statement::Loop { .. } | Statement::Foreach { .. }
+            ) {
+                self.api_region = false;
+            }
             self.steps += 1;
             if self.steps > self.context.limits.max_steps {
                 return Err(Unsupported::new("validation step limit exceeded"));
@@ -2205,6 +2377,36 @@ impl Validator<'_> {
                             pure_status_tail(statement, &self.locals, &self.constants)
                         })));
             let shape = match statement {
+                Statement::SetMember { target, value } => {
+                    if !top_level
+                        || !self.api_region
+                        || self.current.is_some()
+                        || self.loop_boundary.is_some()
+                    {
+                        return Err(Unsupported::new(
+                            "ProcessStartInfo setters require a straight-line top-level submission",
+                        ));
+                    }
+                    let Expr::Member(receiver, property) = target else {
+                        return Err(Unsupported::new("unsupported assignment target"));
+                    };
+                    let Expr::Variable(Variable::Local(name)) = receiver.as_ref() else {
+                        return Err(Unsupported::new("native property assignment requires a direct local configuration variable"));
+                    };
+                    self.expr(value)?;
+                    let argument = constant_expr(value, &self.constants).ok_or_else(|| {
+                        Unsupported::new(
+                            "ProcessStartInfo property values must be known before execution",
+                        )
+                    })?;
+                    let configuration = self
+                        .constants
+                        .get_mut(name)
+                        .ok_or_else(|| Unsupported::new("configuration variable is not proven"))?;
+                    crate::native_api::configure(configuration, property, argument)
+                        .map_err(|error| Unsupported::new(error.message))?;
+                    Shape::Scalar
+                }
                 Statement::Function { .. } => return Err(Unsupported::new("unlowered function")),
                 Statement::Break | Statement::Continue => {
                     if self
@@ -2271,6 +2473,36 @@ impl Validator<'_> {
                 Statement::Assignment { target, value, op } => {
                     self.variable(target, true)?;
                     let shape = self.script(value, false, false)?;
+                    if shape == Shape::Api(ApiType::ChildProcess) {
+                        let Variable::Local(name) = target else {
+                            return Err(Unsupported::new(
+                                "launched processes require local ownership",
+                            ));
+                        };
+                        if !matches!(value.statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
+                            if redirections.is_empty() && matches!(stages.as_slice(),
+                                [Stage::Expression(Expr::Call(target, _))] if matches!(target.as_ref(), Expr::StaticMember(_, member) if member.eq_ignore_ascii_case("Start"))))
+                            || self.pending_processes.contains(name)
+                        {
+                            return Err(Unsupported::new("process aliases and replacing an unawaited process are outside the ownership profile"));
+                        }
+                        self.pending_processes.insert(name.clone());
+                        self.registered_launches += 1;
+                    } else if matches!(target, Variable::Local(name) if self.pending_processes.contains(name))
+                    {
+                        return Err(Unsupported::new(
+                            "WaitForExit is required before replacing a launched process variable",
+                        ));
+                    }
+                    if matches!(
+                        shape,
+                        Shape::Api(ApiType::ProcessStartInfo | ApiType::ArgumentList)
+                    ) && !matches!(value.statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
+                            if redirections.is_empty() && matches!(stages.as_slice(),
+                                [Stage::Expression(Expr::Call(target, _))] if matches!(target.as_ref(), Expr::StaticMember(_, name) if name.eq_ignore_ascii_case("new"))))
+                    {
+                        return Err(Unsupported::new("aliased configuration/ArgumentList values require an alias-aware preflight"));
+                    }
                     let integer = self.integer_script(value);
                     let array = matches!(value.statements.as_slice(), [Statement::Pipeline(Pipeline { stages, redirections })]
                         if redirections.is_empty() && matches!(stages.as_slice(), [Stage::Expression(value)] if self.array_expr(value)));
@@ -2571,6 +2803,7 @@ impl Validator<'_> {
                 }
             };
             check_proof_pool(&self.constants)?;
+            self.api_region = previous_api_region;
             output = Some(output.map_or(shape, |old| combine(old, shape)));
         }
         self.depth -= 1;
@@ -2726,6 +2959,62 @@ impl Validator<'_> {
         }
         self.depth += 1;
         let shape = match expr {
+            Expr::StaticMember(ty, name) => api_shape(
+                crate::native_api::static_property_type(ty, name)
+                    .map_err(|error| Unsupported::new(error.message))?,
+            ),
+            Expr::Call(target, arguments) => {
+                if self.current.is_some() || self.loop_boundary.is_some() {
+                    return Err(Unsupported::new(
+                        "native API calls in callbacks/loops require an iteration-aware proof",
+                    ));
+                }
+                let values = arguments
+                    .iter()
+                    .map(|argument| {
+                        self.expr(argument)?;
+                        constant_expr(argument, &self.constants).ok_or_else(|| {
+                            Unsupported::new("native API arguments require bounded known values")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let effectful = matches!(target.as_ref(), Expr::StaticMember(_, name) if name.eq_ignore_ascii_case("Start") || name.eq_ignore_ascii_case("new"))
+                    || matches!(target.as_ref(), Expr::Member(_, name) if name.eq_ignore_ascii_case("Add") || name.eq_ignore_ascii_case("WaitForExit"));
+                if effectful && (!self.api_region || self.expression_depth > 0) {
+                    return Err(Unsupported::new("native configuration/launch effects require a straight-line top-level submission"));
+                }
+                let result = match target.as_ref() {
+                    Expr::StaticMember(ty, name) => {
+                        if name.eq_ignore_ascii_case("Start") && (self.lookup_changed || self.filesystem_changed) {
+                            return Err(Unsupported::new("process launch after lookup/filesystem changes requires a fresh invocation"));
+                        }
+                        let result = crate::native_api::static_call_type(ty, name, &values, self.context);
+                        if matches!(&result, Ok(crate::native_api::ResultType::Object(ApiType::ChildProcess))) {
+                            self.launches += 1;
+                        }
+                        result
+                    }
+                    Expr::Member(receiver, name) => {
+                        let Shape::Api(kind) = self.expr(receiver)? else { return Err(Unsupported::new("method receiver type is not in the native API allowlist")); };
+                        let result = crate::native_api::method_type(kind, name, &values);
+                        if result.is_ok() && kind == ApiType::ChildProcess {
+                            let Expr::Variable(Variable::Local(name)) = receiver.as_ref() else { return Err(Unsupported::new("WaitForExit requires a directly owned local process")); };
+                            if !self.pending_processes.remove(name) && !self.persistent {
+                                return Err(Unsupported::new("WaitForExit must target a distinct launched process"));
+                            }
+                        }
+                        if result.is_ok() && kind == ApiType::ArgumentList {
+                            let Expr::Member(owner, _) = receiver.as_ref() else { return Err(Unsupported::new("ArgumentList.Add requires a direct ProcessStartInfo variable")); };
+                            let Expr::Variable(Variable::Local(owner)) = owner.as_ref() else { return Err(Unsupported::new("ArgumentList.Add requires a direct ProcessStartInfo variable")); };
+                            let config = self.constants.get_mut(owner).ok_or_else(|| Unsupported::new("ProcessStartInfo configuration is not proven"))?;
+                            crate::native_api::add_argument(config, values[0].clone(), &self.context.limits).map_err(|error| Unsupported::new(error.message))?;
+                        }
+                        result
+                    }
+                    _ => return Err(Unsupported::new("only allowlisted static and instance calls are supported")),
+                }.map_err(|error| Unsupported::new(error.message))?;
+                api_shape(result)
+            }
             Expr::Literal(value) => value_shape(value),
             Expr::Variable(variable) => self.variable(variable, false)?,
             Expr::Array(values) => {
@@ -2759,6 +3048,12 @@ impl Validator<'_> {
             }
             Expr::Member(value, name) => {
                 let base_shape = self.expr(value)?;
+                if let Shape::Api(kind) = base_shape {
+                    self.depth -= 1;
+                    return crate::native_api::property_type(kind, name)
+                        .map(api_shape)
+                        .map_err(|error| Unsupported::new(error.message));
+                }
                 if base_shape == Shape::JsonData {
                     if name.eq_ignore_ascii_case("datetime")
                         && !crate::formatter::supports_profile(&self.context.rendering)
@@ -2972,6 +3267,14 @@ impl Validator<'_> {
                             Shape::Integer => Some(Value::Int(0)),
                             Shape::Text => Some(Value::String(String::new())),
                             Shape::Boolean => Some(Value::Bool(false)),
+                            Shape::EnvironmentRecord => Some(Value::Object(NativeObject::new(
+                                ObjectKind::Environment,
+                                BTreeMap::new(),
+                            ))),
+                            Shape::Api(kind) => Some(Value::Object(NativeObject::new(
+                                ObjectKind::Api(kind),
+                                BTreeMap::new(),
+                            ))),
                             _ => None,
                         })
                         .ok_or_else(|| Unsupported::new("type input must be statically proven"))?;
@@ -2981,7 +3284,12 @@ impl Validator<'_> {
                     crate::operators::type_test(&left, *op, &right)
                         .map_err(|error| Unsupported::new(error.message))?;
                 } else if is_comparison(*op) {
-                    self.prove_comparison(left, *op, right)?;
+                    if !matches!(
+                        (left_shape, right_shape),
+                        (Shape::Integer, Shape::Integer) | (Shape::Boolean, Shape::Boolean)
+                    ) {
+                        self.prove_comparison(left, *op, right)?;
+                    }
                 } else if is_membership(*op) {
                     self.prove_membership(left, *op, right)?;
                 } else if is_wildcard(*op) {
@@ -3117,7 +3425,10 @@ impl Validator<'_> {
                     let constants = clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
                     let expression_depth = self.expression_depth;
                     self.expression_depth = 0;
+                    let api_region = self.api_region;
+                    self.api_region = false;
                     let shape = self.script(script, false, false)?;
+                    self.api_region = api_region;
                     self.expression_depth = expression_depth;
                     self.locals = locals;
                     self.integer_locals = integers;
@@ -3259,7 +3570,10 @@ impl Validator<'_> {
             }
             object_rows = match stage {
                 Stage::Command(command)
-                    if crate::intrinsics::canonical(&command.name) == "where-object" =>
+                    if matches!(
+                        crate::intrinsics::canonical(&command.name).as_str(),
+                        "where-object" | "sort-object"
+                    ) =>
                 {
                     object_rows
                 }
@@ -3326,6 +3640,17 @@ impl Validator<'_> {
     }
 
     fn display(&mut self, shape: Shape) -> Result<(), Unsupported> {
+        if let Shape::Api(kind) = shape {
+            return if kind == ApiType::Version
+                && crate::formatter::supports_profile(&self.context.rendering)
+            {
+                Ok(())
+            } else {
+                Err(Unsupported::new(
+                    "this native API object requires explicit supported property projection",
+                ))
+            };
+        }
         if scalar_shape(shape) {
             return Ok(());
         }
@@ -3371,6 +3696,7 @@ impl Validator<'_> {
             (16, DisplayClass::Object(ObjectKind::Measure)),
             (32, DisplayClass::Object(ObjectKind::Match)),
             (64, DisplayClass::ErrorRecord),
+            (128, DisplayClass::Object(ObjectKind::Environment)),
         ] {
             if mask & bit == 0 {
                 continue;
@@ -3597,6 +3923,113 @@ impl Validator<'_> {
         }
         let validation_command = validation_command(command, &name, &self.constants)?;
         let validation_args = bind(&validation_command, spec)?;
+        fn environment_path(expr: &Expr) -> bool {
+            match expr {
+                Expr::Literal(Value::String(path)) => crate::intrinsics::environment::path_name(path).is_some(),
+                Expr::Literal(Value::Array(values)) => values.iter().any(|value| matches!(value, Value::String(path) if crate::intrinsics::environment::path_name(path).is_some())),
+                Expr::Array(values) => values.iter().any(environment_path),
+                _ => false,
+            }
+        }
+        let provider_args = if validation_args
+            .named
+            .get("literalpath")
+            .or_else(|| validation_args.named.get("path"))
+            .copied()
+            .or_else(|| validation_args.positional.first().copied())
+            .is_some_and(environment_path)
+        {
+            Some(proof_arguments(&validation_command, &self.constants)?)
+        } else {
+            None
+        };
+        if let Some(provider_args) = provider_args.filter(crate::intrinsics::environment::handles) {
+            if piped || self.current.is_some() {
+                return Err(Unsupported::new(
+                    "environment provider pipeline/callback binding requires pwsh",
+                ));
+            }
+            crate::intrinsics::environment::validate(&name, &provider_args, self.context)
+                .map_err(|error| Unsupported::new(error.message))?;
+            if matches!(name.as_str(), "get-childitem" | "get-item") && !provider_args.flag("name")
+            {
+                return Ok(Shape::EnvironmentRecord);
+            }
+            if crate::intrinsics::environment::mutates(&name) {
+                self.constants
+                    .insert("unknown:environment".into(), Value::Null);
+                let keys: Vec<_> = self
+                    .constants
+                    .keys()
+                    .filter(|key| key.starts_with("env:"))
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    self.constants.remove(&key);
+                    self.constants.insert(format!("unknown:{key}"), Value::Null);
+                }
+                for variable in self
+                    .context
+                    .environment
+                    .keys()
+                    .filter_map(|name| name.to_str())
+                {
+                    self.constants
+                        .insert(format!("unknown:{}", env_key(variable)), Value::Null);
+                }
+                // A wildcard may change PATH/PATHEXT; never reuse an executable proof.
+                self.lookup_changed = true;
+                let source = provider_args
+                    .get("literalpath")
+                    .or_else(|| provider_args.get("path"))
+                    .or_else(|| provider_args.positional.first());
+                if let Some(Value::String(path)) = source {
+                    if let Some(variable) = crate::intrinsics::environment::path_name(path) {
+                        let key = env_key(variable);
+                        self.constants.insert(format!("unknown:{key}"), Value::Null);
+                        if !crate::intrinsics::filesystem::has_provider_wildcards(variable) {
+                            let known = if matches!(name.as_str(), "clear-item" | "remove-item") {
+                                Some(Value::Null)
+                            } else if name == "set-item" {
+                                provider_args
+                                    .get("value")
+                                    .or_else(|| provider_args.positional.get(1))
+                                    .map(|value| {
+                                        if matches!(value, Value::Null) {
+                                            Ok(Value::Null)
+                                        } else {
+                                            value.text().map(Value::String)
+                                        }
+                                    })
+                                    .transpose()
+                                    .map_err(|error| Unsupported::new(error.message))?
+                            } else {
+                                None
+                            };
+                            if let Some(known) = known {
+                                self.constants.remove(&format!("unknown:{key}"));
+                                self.constants.insert(key, known);
+                            }
+                        }
+                    }
+                }
+                return Ok(if name == "new-item" || provider_args.flag("passthru") {
+                    Shape::EnvironmentRecord
+                } else {
+                    Shape::Scalar
+                });
+            }
+            return Ok(if name == "test-path" {
+                Shape::Boolean
+            } else {
+                Shape::Text
+            });
+        }
+        if crate::intrinsics::environment::spec(&name).is_some() {
+            return Err(Unsupported::new(
+                "this item command requires an explicit native Env: path",
+            ));
+        }
         if matches!(
             name.as_str(),
             "get-content" | "set-content" | "add-content" | "out-file"
@@ -4205,6 +4638,8 @@ fn value_shape(value: &Value) -> Shape {
             Shape::Unknown
         }
         Value::Object(object) => match object.kind {
+            ObjectKind::Api(kind) => Shape::Api(kind),
+            ObjectKind::Environment => Shape::EnvironmentRecord,
             ObjectKind::FileSystem => Shape::FileRecord,
             ObjectKind::PathInfo => Shape::PathRecord,
             ObjectKind::Selected
@@ -4263,6 +4698,9 @@ fn env_key(name: &str) -> String {
 }
 
 fn record_property(shape: Shape, name: &str) -> bool {
+    if let Shape::Api(kind) = shape {
+        return crate::native_api::property_type(kind, name).is_ok();
+    }
     let name = name.to_ascii_lowercase();
     if matches!(name.as_str(), "count" | "length")
         && matches!(
@@ -4275,6 +4713,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
                 | Shape::MatchRecord
                 | Shape::SelectedRecord
                 | Shape::SelectedStrings(_)
+                | Shape::EnvironmentRecord
         )
     {
         return true;
@@ -4284,6 +4723,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
     }
     match shape {
         Shape::Text => name == "length",
+        Shape::EnvironmentRecord => matches!(name.as_str(), "name" | "key" | "value"),
         Shape::FileRecord | Shape::ProfileRecord => matches!(
             name.as_str(),
             "name" | "fullname" | "psiscontainer" | "length"
@@ -4682,7 +5122,12 @@ fn validate_runtime_transform(
     if name == "measure-object" && properties.len() > 1 {
         return Err(Unsupported::new("only one measure property is supported"));
     }
-    let kinds = if properties.is_empty() {
+    let kinds = if properties.is_empty()
+        && name == "sort-object"
+        && matches!(input, Shape::FileRecord | Shape::ProfileRecord)
+    {
+        vec![Some(Shape::Text)]
+    } else if properties.is_empty() {
         vec![Some(input)]
     } else {
         properties
@@ -4705,8 +5150,14 @@ fn validate_runtime_transform(
 }
 
 fn runtime_property(input: Shape, name: &str) -> Option<Shape> {
+    if let Shape::Api(kind) = input {
+        return crate::native_api::property_type(kind, name)
+            .ok()
+            .map(api_shape);
+    }
     let name = name.to_ascii_lowercase();
     match (input, name.as_str()) {
+        (Shape::EnvironmentRecord, "name" | "key" | "value") => Some(Shape::Text),
         (Shape::FileRecord | Shape::ProfileRecord, "name" | "fullname")
         | (Shape::PathRecord, "path" | "providerpath")
         | (Shape::MatchRecord, "line" | "path") => Some(Shape::Text),
@@ -5107,6 +5558,7 @@ fn script_mutates_bindings(script: &Script) -> bool {
     }
     script.statements.iter().any(|statement| match statement {
         Statement::Assignment { .. }
+        | Statement::SetMember { .. }
         | Statement::Foreach { .. }
         | Statement::Loop { .. }
         | Statement::Function { .. } => true,
@@ -5128,6 +5580,12 @@ fn script_mutates_bindings(script: &Script) -> bool {
 
 fn expr_mutates_bindings(value: &Expr) -> bool {
     match value {
+        Expr::Call(target, arguments) => {
+            matches!(target.as_ref(), Expr::StaticMember(_, name) if name.eq_ignore_ascii_case("Start") || name.eq_ignore_ascii_case("new"))
+                || matches!(target.as_ref(), Expr::Member(_, name) if name.eq_ignore_ascii_case("Add") || name.eq_ignore_ascii_case("WaitForExit"))
+                || expr_mutates_bindings(target)
+                || arguments.iter().any(expr_mutates_bindings)
+        }
         Expr::Array(values) => values.iter().any(expr_mutates_bindings),
         Expr::Hashtable(values) => values.iter().any(|(_, value)| expr_mutates_bindings(value)),
         Expr::Member(value, _) | Expr::Unary(_, value) => expr_mutates_bindings(value),
@@ -5155,6 +5613,9 @@ fn expr_may_warn(value: &Expr) -> bool {
 fn expr_has_effect(value: &Expr, warning: bool) -> bool {
     fn script(value: &Script, warning: bool) -> bool {
         value.statements.iter().any(|statement| match statement {
+            Statement::SetMember { target, value } => {
+                expr_has_effect(target, warning) || expr_has_effect(value, warning)
+            }
             Statement::Function {
                 parameters, body, ..
             } => {
@@ -5371,6 +5832,16 @@ fn proof_expr_cost(
         Some(())
     };
     match expr {
+        Expr::StaticMember(ty, name) => {
+            add(ty.len())?;
+            add(name.len())?;
+        }
+        Expr::Call(target, arguments) => {
+            add(child(target)?)?;
+            for argument in arguments {
+                add(child(argument)?)?;
+            }
+        }
         Expr::Literal(value) => return proof_value_cost(value, limit, depth + 1),
         Expr::Variable(Variable::Local(name)) => {
             return proof_value_cost(constants.get(name)?, limit, depth + 1)
@@ -5380,7 +5851,9 @@ fn proof_expr_cost(
                 return None;
             }
             let key = env_key(name);
-            if constants.contains_key(&format!("unknown:{key}")) {
+            if constants.contains_key(&format!("unknown:{key}"))
+                || constants.contains_key("unknown:environment") && !constants.contains_key(&key)
+            {
                 return None;
             }
             return constants.get(&key).map_or(Some(PROOF_NODE_BYTES), |value| {
@@ -5633,11 +6106,28 @@ fn constant_script(script: &Script, constants: &BTreeMap<String, Value>) -> Opti
 fn constant_expr(expr: &Expr, constants: &BTreeMap<String, Value>) -> Option<Value> {
     proof_expr_cost(expr, constants, MAX_PROOF_VALUE, 0)?;
     match expr {
+        Expr::Call(target, arguments) => {
+            let Expr::StaticMember(ty, name) = target.as_ref() else {
+                return None;
+            };
+            if !ty.eq_ignore_ascii_case("System.Diagnostics.ProcessStartInfo")
+                || !name.eq_ignore_ascii_case("new")
+            {
+                return None;
+            }
+            let arguments = arguments
+                .iter()
+                .map(|argument| constant_expr(argument, constants))
+                .collect::<Option<Vec<_>>>()?;
+            crate::native_api::configuration(&arguments).ok()
+        }
         Expr::Literal(value) => Some(value.clone()),
         Expr::Variable(Variable::Local(name)) => constants.get(&name.to_ascii_lowercase()).cloned(),
         Expr::Variable(Variable::Env(name)) => {
             let key = env_key(name);
-            if constants.contains_key(&format!("unknown:{key}")) {
+            if constants.contains_key(&format!("unknown:{key}"))
+                || constants.contains_key("unknown:environment") && !constants.contains_key(&key)
+            {
                 None
             } else {
                 Some(constants.get(&key).cloned().unwrap_or(Value::Null))
@@ -6660,7 +7150,6 @@ mod tests {
             "1 |",
             "1 && 2",
             "[int]1",
-            "$x.Method()",
             "$global:x",
             "foo @args",
             "foo --%",
@@ -6672,6 +7161,15 @@ mod tests {
             "@{a=1;a=2}",
         ] {
             assert!(parse(source).is_err(), "unexpected admission: {source}");
+        }
+    }
+
+    #[test]
+    fn recognized_method_syntax_still_requires_an_allowlisted_receiver_and_member() {
+        let context = Context::current().unwrap();
+        for source in ["$x.Method()", "[System.Type]::GetType('System.String')"] {
+            let script = parse(source).unwrap();
+            assert!(validate(&script, &context).is_err(), "{source}");
         }
     }
 

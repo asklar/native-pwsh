@@ -12,6 +12,7 @@ serde = "1"
 regex = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rustyline = { version = "19", default-features = false }
 
 [lib]
 name = "native_pwsh"

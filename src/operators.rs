@@ -292,6 +292,11 @@ pub(crate) fn type_test(
         "datetime" | "system.datetime" => 11,
         "datetimeoffset" | "system.datetimeoffset" => 12,
         "ulong" | "uint64" | "system.uint64" => 13,
+        "system.collections.dictionaryentry" => 14,
+        "version" | "system.version" => 15,
+        "system.operatingsystem" => 16,
+        "system.diagnostics.process" => 17,
+        "system.diagnostics.processstartinfo" => 18,
         _ => return Err(EngineError::new("type is outside the closed native model")),
     };
     if matches!(left, Value::NoOutput)
@@ -366,6 +371,19 @@ pub(crate) fn type_test(
                 })
             ),
             13 => matches!(left, Value::UInt64(_)),
+            14 => matches!(left, Value::Object(object) if object.kind == ObjectKind::Environment),
+            15 => {
+                matches!(left, Value::Object(object) if object.kind == ObjectKind::Api(ApiType::Version))
+            }
+            16 => {
+                matches!(left, Value::Object(object) if object.kind == ObjectKind::Api(ApiType::OperatingSystem))
+            }
+            17 => {
+                matches!(left, Value::Object(object) if matches!(object.kind, ObjectKind::Api(ApiType::Process | ApiType::ChildProcess)))
+            }
+            18 => {
+                matches!(left, Value::Object(object) if object.kind == ObjectKind::Api(ApiType::ProcessStartInfo))
+            }
             _ => unreachable!(),
         };
     Ok(Value::Bool(matched != (operator == BinaryOp::IsNot)))

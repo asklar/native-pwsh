@@ -9,6 +9,131 @@ use native_pwsh::{CapturedOutput, Context};
 use std::process::Command;
 
 #[test]
+fn default_filesystem_sort_preserves_objects_and_matches_pwsh() {
+    let fixture = support::FreshWorkingDirectory::new().unwrap();
+    let work = fixture.path().join("work");
+    let runtime = fixture.path().join("runtime");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&runtime).unwrap();
+    for directory in ["a-dir", "z-dir"] {
+        std::fs::create_dir(work.join(directory)).unwrap();
+    }
+    for (name, contents) in [
+        ("README.md", "readme"),
+        ("b.txt", "beta"),
+        ("a-dir\\same.txt", "first"),
+        ("z-dir\\same.txt", "second"),
+        ("a-dir\\z.txt", "third"),
+        ("z-dir\\a.txt", "fourth"),
+    ] {
+        std::fs::write(work.join(name), contents).unwrap();
+    }
+    let mut context = Context::from_snapshot(work.clone(), std::env::vars_os().collect());
+    for name in ["TEMP", "TMP", "TMPDIR"] {
+        context.set_env(name, Some(runtime.clone().into_os_string()));
+    }
+    context.set_env(
+        "PSModuleAnalysisCachePath",
+        Some(runtime.join("NUL").into()),
+    );
+    context.set_env("NO_COLOR", Some("1".into()));
+    context.set_env("TERM", Some("dumb".into()));
+    context.set_env("POWERSHELL_UPDATECHECK", Some("Off".into()));
+    context.set_env("POWERSHELL_TELEMETRY_OPTOUT", Some("1".into()));
+    let oracle = native_pwsh::process::resolve_fallback(
+        &context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    let sources = [
+        "gci | Sort-Object -Descending | Where-Object -Property Name -EQ README.md",
+        "Get-ChildItem | Sort-Object | Select-Object -ExpandProperty Name",
+        "Get-ChildItem | Sort-Object -Descending | Select-Object -ExpandProperty Name",
+        "Get-ChildItem -Recurse | Sort-Object | Select-Object -ExpandProperty FullName",
+        "Get-ChildItem -Recurse | Sort-Object -Descending -Stable | Select-Object -ExpandProperty FullName",
+        "Get-Item 'z-dir\\same.txt','a-dir\\same.txt' | Sort-Object | Select-Object -ExpandProperty FullName",
+        "Get-Item 'README.md','README.md' | Sort-Object -Unique | Select-Object -ExpandProperty FullName",
+        "Get-ChildItem | Sort-Object -Property Name -Descending | Select-Object -ExpandProperty Name",
+        "Get-ChildItem 'a-dir\\missing-*' | Sort-Object | Select-Object -ExpandProperty Name",
+    ];
+    for source in sources {
+        let expected = Command::new(&oracle)
+            .current_dir(&work)
+            .envs(&context.environment)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                source,
+            ])
+            .output()
+            .unwrap();
+        let actual = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+            .current_dir(&work)
+            .envs(&context.environment)
+            .args(["-mode", "native-only", "-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{source}: {actual:?}"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{source}");
+        assert_eq!(actual.stderr, expected.stderr, "{source}");
+    }
+    let mut session = native_pwsh::Session::new(context);
+    let mut output = CapturedOutput::default();
+    session
+        .execute("$files=Get-ChildItem", &mut output)
+        .unwrap();
+    let source = "$files | Sort-Object -Descending | Where-Object -Property Name -EQ README.md | Select-Object -ExpandProperty Name";
+    session.execute(source, &mut output).unwrap();
+    assert_eq!(output.stdout, b"README.md\r\n");
+    assert!(output.stderr.is_empty());
+    let mut output = CapturedOutput::default();
+    assert!(matches!(session.execute(
+        "'bad' > 'touched.txt'; gci | Sort-Object -Descending | Where-Object -Property Name -EQ",
+        &mut output,
+    ), Err(native_pwsh::SessionError::Unsupported(_))));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(!work.join("touched.txt").exists());
+    for (name, contents) in [
+        ("README.md", "readme"),
+        ("a-dir\\same.txt", "first"),
+        ("z-dir\\same.txt", "second"),
+    ] {
+        assert_eq!(std::fs::read_to_string(work.join(name)).unwrap(), contents);
+    }
+    std::fs::write(work.join("é.txt"), "unicode").unwrap();
+    std::fs::write(work.join("雪.txt"), "unicode").unwrap();
+    let source = "Get-ChildItem | Sort-Object -Descending | Select-Object -ExpandProperty FullName";
+    let expected = Command::new(&oracle)
+        .current_dir(&work)
+        .envs(&session.context.environment)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            source,
+        ])
+        .output()
+        .unwrap();
+    let mut output = CapturedOutput::default();
+    let completion = session.execute(source, &mut output).unwrap();
+    assert_eq!(
+        Some(completion.completion.exit_code),
+        expected.status.code()
+    );
+    assert_eq!(output.stdout, expected.stdout);
+    assert_eq!(output.stderr, expected.stderr);
+}
+
+#[test]
 fn unsupported_cmdlet_domains_reject_the_whole_source_before_effects() {
     for tail in [
         "1,'two' | Sort-Object",

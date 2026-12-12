@@ -3,7 +3,7 @@
 
 mod support;
 
-use native_pwsh::{execute, plan, Context, EngineError, Limits, Output, RenderingProfile, Stream};
+use native_pwsh::{execute, plan, Context, EngineError, Output, RenderingProfile, Stream};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,17 +12,13 @@ use std::time::Duration;
 use support::FreshWorkingDirectory;
 
 fn context(root: &Path) -> Context {
-    Context {
-        cwd: root.into(),
-        environment: BTreeMap::new(),
-        limits: Limits::default(),
-        cancelled: Arc::new(AtomicBool::new(false)),
-        rendering: RenderingProfile {
-            supported: true,
-            width: 80,
-            ansi: false,
-        },
-    }
+    let mut context = Context::from_snapshot(root.into(), BTreeMap::new());
+    context.rendering = RenderingProfile {
+        supported: true,
+        width: 80,
+        ansi: false,
+    };
+    context
 }
 
 const EFFECTFUL: &str = "1,2,3 | ForEach-Object { 'seen' >> 'trace.txt'; $_ } | ForEach-Object { $_ }; 'unreachable' >> 'after.txt'";

@@ -3,8 +3,10 @@
 
 use native_pwsh::*;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+
+mod repl;
 
 struct StandardOutput;
 impl Output for StandardOutput {
@@ -33,6 +35,8 @@ struct Options {
     fallback: Option<PathBuf>,
     pwsh_arguments: Vec<OsString>,
     invocation_reason: Option<String>,
+    repl_candidate: bool,
+    no_logo: bool,
 }
 
 fn switch_key(argument: &std::ffi::OsStr) -> Option<String> {
@@ -54,6 +58,7 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
     let mut mode_seen = false;
     let mut pwsh_arguments = Vec::new();
     let mut no_profile = false;
+    let mut noninteractive = false;
     while let Some(argument) = arguments.next() {
         let key = switch_key(&argument);
         match key.as_deref() {
@@ -86,6 +91,8 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
                     || matches_switch(key, "noninteractive", 4) =>
             {
                 no_profile |= matches_switch(key, "noprofile", 3);
+                noninteractive |= matches_switch(key, "noninteractive", 4);
+                options.no_logo |= matches_switch(key, "nologo", 3);
                 pwsh_arguments.push(argument);
             }
             Some(key) if matches_switch(key, "command", 1) => {
@@ -117,6 +124,8 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
             }
         }
     }
+    options.repl_candidate =
+        options.invocation_reason.is_none() && options.source.is_none() && !noninteractive;
     if options.invocation_reason.is_none() {
         options.invocation_reason = if options.source.is_none() {
             Some("file or interactive invocation requires real pwsh".into())
@@ -169,6 +178,9 @@ fn run(options: Options) -> Result<i32, EngineError> {
     let initialization = process::PhaseTimer::start("context");
     let mut context = Context::current()?;
     drop(initialization);
+    if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {
+        return repl::run(context, options.no_logo);
+    }
     let cancellation = process::PhaseTimer::start("console.install");
     #[cfg(windows)]
     let _console = native_pwsh::process::ConsoleCancellation::install(&context)?;
@@ -243,6 +255,22 @@ mod tests {
 
     fn parse(arguments: &[&str]) -> Result<Options, String> {
         options(arguments.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn only_source_free_interactive_invocations_can_enter_the_repl() {
+        for arguments in [vec![], vec!["-nop", "-nol"], vec!["-mode", "native-only"]] {
+            assert!(parse(&arguments).unwrap().repl_candidate, "{arguments:?}");
+        }
+        for arguments in [
+            vec!["-noni"],
+            vec!["-nop", "-c", "1"],
+            vec!["-nop", "-c", "-"],
+            vec!["-File", "script.ps1"],
+            vec!["-EncodedCommand", "MQA="],
+        ] {
+            assert!(!parse(&arguments).unwrap().repl_candidate, "{arguments:?}");
+        }
     }
 
     #[test]

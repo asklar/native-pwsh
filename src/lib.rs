@@ -7,11 +7,14 @@ pub(crate) mod frontend;
 pub(crate) mod intrinsics;
 mod language;
 pub mod model;
+mod native_api;
 pub(crate) mod operators;
 pub mod process;
+mod session;
 pub(crate) mod sinks;
 
 pub use model::*;
+pub use session::{Session, SessionCompletion, SessionError};
 
 pub struct NativePlan {
     script: Script,

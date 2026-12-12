@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::model::{Context, EngineError, Output, Stream, Unsupported};
+use crate::model::{Context, EngineError, Output, Stream, Unsupported, Value};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -356,13 +356,111 @@ struct ManagedChild {
     job: windows::Job,
 }
 
+pub(crate) struct OwnedProcess {
+    child: ManagedChild,
+    exit: Option<i32>,
+    name: String,
+}
+
+impl OwnedProcess {
+    pub(crate) fn start(config: &Value, context: &Context) -> Result<Self, EngineError> {
+        context.check_cancelled()?;
+        let text = |name| -> Result<&str, EngineError> {
+            match config.property(name) {
+                Some(Value::String(value)) => Ok(value),
+                _ => Err(EngineError::new("invalid ProcessStartInfo field")),
+            }
+        };
+        let path = resolve_executable(text("FileName")?, context)
+            .map_err(|why| EngineError::new(why.reason))?;
+        let mut command = command(&path, context);
+        let cwd = text("WorkingDirectory")?;
+        if !cwd.is_empty() {
+            command.current_dir(crate::intrinsics::content::literal_path(cwd, context)?);
+        } else {
+            command.current_dir(std::env::current_dir()?);
+        }
+        let Some(Value::Array(arguments)) = config.property("ArgumentList") else {
+            return Err(EngineError::new("invalid process argument list"));
+        };
+        for argument in arguments {
+            let Value::String(argument) = argument else {
+                return Err(EngineError::new("invalid process argument"));
+            };
+            command.arg(argument);
+        }
+        let no_window = config.property("CreateNoWindow") == Some(&Value::Bool(true));
+        let child =
+            ManagedChild::spawn_with_flags(&mut command, if no_window { 0x0800_0000 } else { 0 })?;
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| EngineError::new("process name is not Unicode"))?
+            .into();
+        Ok(Self {
+            child,
+            exit: None,
+            name,
+        })
+    }
+
+    pub(crate) fn member(&mut self, name: &str) -> Result<Value, EngineError> {
+        match name.to_ascii_lowercase().as_str() {
+            "id" => Ok(Value::Int32(self.child.child.id() as i32)),
+            "processname" => Ok(Value::String(self.name.clone())),
+            "hasexited" => {
+                if self.exit.is_none() {
+                    if let Some(status) = self.child.child.try_wait()? {
+                        self.exit = Some(exit_code(status)?);
+                    }
+                }
+                Ok(Value::Bool(self.exit.is_some()))
+            }
+            "exitcode" => self
+                .exit
+                .map(Value::Int32)
+                .ok_or_else(|| EngineError::new("process has not exited; call WaitForExit first")),
+            _ => Err(EngineError::new("unsupported process property")),
+        }
+    }
+
+    pub(crate) fn wait(&mut self, context: &Context) -> Result<(), EngineError> {
+        match self.child.wait(context) {
+            Ok(status) => {
+                self.exit = Some(exit_code(status)?);
+                Ok(())
+            }
+            Err(error) => {
+                self.child.terminate();
+                let _ = self.child.child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) -> Result<(), EngineError> {
+        if self.child.completed {
+            return Ok(());
+        }
+        self.child.terminate();
+        let status = self.child.child.wait()?;
+        self.exit = Some(exit_code(status)?);
+        self.child.completed = true;
+        Ok(())
+    }
+}
+
 impl ManagedChild {
     fn spawn(command: &mut Command) -> Result<Self, EngineError> {
+        Self::spawn_with_flags(command, 0)
+    }
+
+    fn spawn_with_flags(command: &mut Command, flags: u32) -> Result<Self, EngineError> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             // Assign the suspended process before any user code can spawn descendants.
-            command.creation_flags(0x0000_0004); // CREATE_SUSPENDED
+            command.creation_flags(0x0000_0004 | flags); // CREATE_SUSPENDED
             let job_creation = PhaseTimer::start("process.job_create");
             let job = windows::Job::new()?;
             drop(job_creation);
@@ -384,6 +482,11 @@ impl ManagedChild {
         }
         #[cfg(not(windows))]
         {
+            if flags != 0 {
+                return Err(EngineError::new(
+                    "Windows process creation flags are unsupported on this platform",
+                ));
+            }
             Ok(Self {
                 child: command.spawn()?,
                 completed: false,
@@ -664,20 +767,10 @@ mod windows {
         fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
         fn ResumeThread(thread: Handle) -> u32;
     }
 
-    struct OwnedHandle(Handle);
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            // SAFETY: each handle is owned, valid, and closed exactly once.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    pub(super) struct Job(OwnedHandle);
+    pub(super) struct Job(std::os::windows::io::OwnedHandle);
 
     impl Job {
         pub(super) fn new() -> Result<Self, EngineError> {
@@ -687,7 +780,8 @@ mod windows {
                 return Err(std::io::Error::last_os_error().into());
             }
 
-            let job = Self(OwnedHandle(handle));
+            // SAFETY: CreateJobObjectW returned a new, exclusively owned handle.
+            let job = Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) });
             let mut limits = ExtendedLimits::default();
             limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
                                          // SAFETY: the C layout and byte count match JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
@@ -707,7 +801,9 @@ mod windows {
 
         pub(super) fn attach_and_resume(&self, child: &Child) -> Result<(), EngineError> {
             // SAFETY: both handles remain alive throughout this call.
-            if unsafe { AssignProcessToJobObject(self.0 .0, child.as_raw_handle()) } == 0 {
+            if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) }
+                == 0
+            {
                 return Err(EngineError::new(format!(
                     "cannot contain child in Windows job: {}",
                     std::io::Error::last_os_error()
@@ -723,7 +819,7 @@ mod windows {
 
         pub(super) fn terminate(&self) {
             // SAFETY: the job handle is alive; termination is idempotent.
-            unsafe { TerminateJobObject(self.0 .0, 130) };
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 130) };
         }
 
         pub(super) fn release(&self) -> Result<(), EngineError> {
@@ -733,7 +829,7 @@ mod windows {
             // SAFETY: the C layout and byte count match the information class.
             if unsafe {
                 SetInformationJobObject(
-                    self.0 .0,
+                    self.0.as_raw_handle(),
                     9,
                     &limits as *const _ as *const c_void,
                     std::mem::size_of::<ExtendedLimits>() as u32,
