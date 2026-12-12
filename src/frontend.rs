@@ -3454,6 +3454,15 @@ impl Validator<'_> {
             if !external || self.externals > 0 || self.lookup_changed {
                 return Err(Unsupported::new("external execution requires one final standalone command and unchanged lookup state"));
             }
+            let windows_legacy_arguments = cfg!(windows)
+                && std::path::Path::new(&command.name)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        ["cmd", "cscript", "find", "sqlcmd", "wscript"]
+                            .iter()
+                            .any(|legacy| name.eq_ignore_ascii_case(legacy))
+                    });
             for argument in &command.arguments {
                 let expr = match argument {
                     Argument::Positional(expr) => expr,
@@ -3465,10 +3474,20 @@ impl Validator<'_> {
                     Argument::Named(_, None) => continue,
                 };
                 self.expr(expr)?;
+                if matches!(expr, Expr::Literal(Value::Null)) {
+                    return Err(Unsupported::new(
+                        "native null argument binding requires pwsh",
+                    ));
+                }
                 let value = static_scalar(expr)
                     .ok_or_else(|| Unsupported::new("external arguments must be static scalars"))?;
                 if value.contains(['"', '\0', '\r', '\n']) {
                     return Err(Unsupported::new("unsupported native argument quoting"));
+                }
+                if value == "--%" || (windows_legacy_arguments && value.is_empty()) {
+                    return Err(Unsupported::new(
+                        "native stop-parsing or Windows legacy empty-argument binding requires pwsh",
+                    ));
                 }
             }
             self.externals += 1;
