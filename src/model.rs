@@ -88,6 +88,37 @@ pub enum ApiType {
     ArgumentList,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultComparison {
+    Primitive,
+    StringConversion,
+    Unsupported,
+}
+
+/// Ordering metadata is independent of formatting/display properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeDefaults {
+    pub default_key_property_set: Option<&'static [&'static str]>,
+    pub comparison: DefaultComparison,
+}
+
+impl ObjectKind {
+    pub fn type_defaults(self) -> &'static TypeDefaults {
+        const STRING: TypeDefaults = TypeDefaults {
+            default_key_property_set: None,
+            comparison: DefaultComparison::StringConversion,
+        };
+        const UNSUPPORTED: TypeDefaults = TypeDefaults {
+            default_key_property_set: None,
+            comparison: DefaultComparison::Unsupported,
+        };
+        match self {
+            Self::FileSystem | Self::PathInfo | Self::Environment => &STRING,
+            _ => &UNSUPPORTED,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeObject {
     pub kind: ObjectKind,
@@ -95,6 +126,7 @@ pub struct NativeObject {
     pub display: Option<ObjectDisplay>,
     pub psobject_wrapped: bool,
     pub(crate) handle: Option<u64>,
+    pub type_defaults: Option<&'static TypeDefaults>,
 }
 
 impl NativeObject {
@@ -105,6 +137,7 @@ impl NativeObject {
             display: None,
             psobject_wrapped: false,
             handle: None,
+            type_defaults: None,
         }
     }
 
@@ -157,6 +190,19 @@ pub struct RenderingProfile {
 }
 
 impl Value {
+    pub fn type_defaults(&self) -> &'static TypeDefaults {
+        const PRIMITIVE: TypeDefaults = TypeDefaults {
+            default_key_property_set: None,
+            comparison: DefaultComparison::Primitive,
+        };
+        match self {
+            Self::Object(object) => object
+                .type_defaults
+                .unwrap_or_else(|| object.kind.type_defaults()),
+            _ => &PRIMITIVE,
+        }
+    }
+
     pub fn text(&self) -> Result<String, EngineError> {
         match self {
             Self::NoOutput | Self::Null => Ok(String::new()),

@@ -57,6 +57,7 @@ fn default_filesystem_sort_preserves_objects_and_matches_pwsh() {
         "Get-Item 'README.md','README.md' | Sort-Object -Unique | Select-Object -ExpandProperty FullName",
         "Get-ChildItem | Sort-Object -Property Name -Descending | Select-Object -ExpandProperty Name",
         "Get-ChildItem 'a-dir\\missing-*' | Sort-Object | Select-Object -ExpandProperty Name",
+        "Resolve-Path 'z-dir','a-dir' | Sort-Object -Descending | Select-Object -ExpandProperty Path",
     ];
     for source in sources {
         let expected = Command::new(&oracle)

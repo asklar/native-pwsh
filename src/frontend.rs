@@ -57,6 +57,21 @@ struct Token {
     semicolon: bool,
 }
 
+fn object_kind(shape: Shape) -> Option<ObjectKind> {
+    match shape {
+        Shape::FileRecord | Shape::ProfileRecord => Some(ObjectKind::FileSystem),
+        Shape::EnvironmentRecord | Shape::EnvironmentProfileRecord => Some(ObjectKind::Environment),
+        Shape::PathRecord => Some(ObjectKind::PathInfo),
+        Shape::MeasureRecord => Some(ObjectKind::Measure),
+        Shape::MatchRecord => Some(ObjectKind::Match),
+        Shape::SelectedRecord | Shape::SelectedStrings(_) | Shape::ProjectedScalars(_) => {
+            Some(ObjectKind::Selected)
+        }
+        Shape::Api(kind) => Some(ObjectKind::Api(kind)),
+        _ => None,
+    }
+}
+
 fn unsupported(reason: &str, offset: usize) -> Unsupported {
     Unsupported {
         reason: reason.into(),
@@ -1616,6 +1631,7 @@ enum Shape {
     ProfileRecord,
     FileRecord,
     EnvironmentRecord,
+    EnvironmentProfileRecord,
     PathRecord,
     MeasureRecord,
     MatchRecord,
@@ -1663,7 +1679,7 @@ fn display_mask(shape: Shape) -> u8 {
         Shape::MeasureRecord => 16,
         Shape::MatchRecord => 32,
         Shape::ErrorRecord => 64,
-        Shape::EnvironmentRecord => 128,
+        Shape::EnvironmentRecord | Shape::EnvironmentProfileRecord => 128,
         Shape::Mixed(mask) => mask,
         _ => 0,
     }
@@ -1789,6 +1805,7 @@ struct Validator<'a> {
     current: Option<Shape>,
     lookup_changed: bool,
     filesystem_changed: bool,
+    environment_changed: bool,
     externals: usize,
     depth: usize,
     steps: usize,
@@ -1860,6 +1877,7 @@ fn validate_with_state(
         current: None,
         lookup_changed: false,
         filesystem_changed: false,
+        environment_changed: false,
         externals: 0,
         depth: 0,
         steps: 0,
@@ -2321,7 +2339,10 @@ impl Validator<'_> {
                 (Shape::FileRecord | Shape::ProfileRecord, "psiscontainer") => {
                     Some(Value::Bool(false))
                 }
-                (Shape::ProfileRecord, "name") if is_equality(operator) => {
+                (Shape::ProfileRecord, "name")
+                | (Shape::EnvironmentProfileRecord, "name" | "key")
+                    if is_equality(operator) =>
+                {
                     Some(Value::String(String::new()))
                 }
                 (Shape::PathRecord, "count" | "length") => Some(Value::Null),
@@ -2554,6 +2575,7 @@ impl Validator<'_> {
                             }
                         }
                         Variable::Env(name) => {
+                            self.environment_changed = true;
                             let key = env_key(name);
                             if let Some(value) = constant {
                                 self.constants.insert(key.clone(), value);
@@ -3267,10 +3289,12 @@ impl Validator<'_> {
                             Shape::Integer => Some(Value::Int(0)),
                             Shape::Text => Some(Value::String(String::new())),
                             Shape::Boolean => Some(Value::Bool(false)),
-                            Shape::EnvironmentRecord => Some(Value::Object(NativeObject::new(
-                                ObjectKind::Environment,
-                                BTreeMap::new(),
-                            ))),
+                            Shape::EnvironmentRecord | Shape::EnvironmentProfileRecord => {
+                                Some(Value::Object(NativeObject::new(
+                                    ObjectKind::Environment,
+                                    BTreeMap::new(),
+                                )))
+                            }
                             Shape::Api(kind) => Some(Value::Object(NativeObject::new(
                                 ObjectKind::Api(kind),
                                 BTreeMap::new(),
@@ -3953,9 +3977,22 @@ impl Validator<'_> {
                 .map_err(|error| Unsupported::new(error.message))?;
             if matches!(name.as_str(), "get-childitem" | "get-item") && !provider_args.flag("name")
             {
-                return Ok(Shape::EnvironmentRecord);
+                return Ok(
+                    if !self.environment_changed
+                        && self.context.environment.keys().all(|name| {
+                            name.to_str().is_some_and(|name| {
+                                name.bytes().all(|byte| (32..=126).contains(&byte))
+                            })
+                        })
+                    {
+                        Shape::EnvironmentProfileRecord
+                    } else {
+                        Shape::EnvironmentRecord
+                    },
+                );
             }
             if crate::intrinsics::environment::mutates(&name) {
+                self.environment_changed = true;
                 self.constants
                     .insert("unknown:environment".into(), Value::Null);
                 let keys: Vec<_> = self
@@ -4714,6 +4751,7 @@ fn record_property(shape: Shape, name: &str) -> bool {
                 | Shape::SelectedRecord
                 | Shape::SelectedStrings(_)
                 | Shape::EnvironmentRecord
+                | Shape::EnvironmentProfileRecord
         )
     {
         return true;
@@ -4723,7 +4761,9 @@ fn record_property(shape: Shape, name: &str) -> bool {
     }
     match shape {
         Shape::Text => name == "length",
-        Shape::EnvironmentRecord => matches!(name.as_str(), "name" | "key" | "value"),
+        Shape::EnvironmentRecord | Shape::EnvironmentProfileRecord => {
+            matches!(name.as_str(), "name" | "key" | "value")
+        }
         Shape::FileRecord | Shape::ProfileRecord => matches!(
             name.as_str(),
             "name" | "fullname" | "psiscontainer" | "length"
@@ -5117,14 +5157,23 @@ fn validate_runtime_transform(
 ) -> Result<(), Unsupported> {
     let name = crate::intrinsics::canonical(&command.name);
     let args = proof_arguments(command, constants)?;
-    let properties =
-        crate::eval::property_names(&args).map_err(|error| Unsupported::new(error.message))?;
+    let defaults = object_kind(input).map(ObjectKind::type_defaults);
+    let properties = if name == "sort-object" {
+        crate::eval::ordering_properties_for_type(
+            &args,
+            defaults.unwrap_or_else(|| Value::Null.type_defaults()),
+        )
+    } else {
+        crate::eval::property_names(&args)
+    }
+    .map_err(|error| Unsupported::new(error.message))?;
     if name == "measure-object" && properties.len() > 1 {
         return Err(Unsupported::new("only one measure property is supported"));
     }
     let kinds = if properties.is_empty()
         && name == "sort-object"
-        && matches!(input, Shape::FileRecord | Shape::ProfileRecord)
+        && defaults
+            .is_some_and(|defaults| defaults.comparison == DefaultComparison::StringConversion)
     {
         vec![Some(Shape::Text)]
     } else if properties.is_empty() {
@@ -5157,7 +5206,9 @@ fn runtime_property(input: Shape, name: &str) -> Option<Shape> {
     }
     let name = name.to_ascii_lowercase();
     match (input, name.as_str()) {
-        (Shape::EnvironmentRecord, "name" | "key" | "value") => Some(Shape::Text),
+        (Shape::EnvironmentRecord | Shape::EnvironmentProfileRecord, "name" | "key" | "value") => {
+            Some(Shape::Text)
+        }
         (Shape::FileRecord | Shape::ProfileRecord, "name" | "fullname")
         | (Shape::PathRecord, "path" | "providerpath")
         | (Shape::MatchRecord, "line" | "path") => Some(Shape::Text),

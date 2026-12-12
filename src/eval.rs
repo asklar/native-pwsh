@@ -2701,7 +2701,15 @@ pub(crate) fn ps_string(value: &Value) -> Result<String, EngineError> {
             ObjectKind::Api(_) => Err(EngineError::new(
                 "native API object string conversion requires an explicit supported method",
             )),
-            ObjectKind::Environment => Ok("System.Collections.DictionaryEntry".into()),
+            ObjectKind::Environment => {
+                let name = value
+                    .property("Name")
+                    .ok_or_else(|| EngineError::new("environment entry requires Name"))?;
+                let entry = value
+                    .property("Value")
+                    .ok_or_else(|| EngineError::new("environment entry requires Value"))?;
+                Ok(format!("[{}, {}]", name.text()?, entry.text()?))
+            }
             ObjectKind::OrderedHashtable => {
                 Ok("System.Management.Automation.OrderedHashtable".into())
             }
@@ -3101,6 +3109,34 @@ pub(crate) fn property_names(args: &BoundArgs) -> Result<Vec<String>, EngineErro
         .collect()
 }
 
+pub(crate) fn ordering_properties(
+    args: &BoundArgs,
+    input: &[Value],
+) -> Result<Vec<String>, EngineError> {
+    let defaults = input
+        .iter()
+        .find(|value| !matches!(value, Value::Null | Value::NoOutput))
+        .map(Value::type_defaults)
+        .unwrap_or_else(|| Value::Null.type_defaults());
+    ordering_properties_for_type(args, defaults)
+}
+
+pub(crate) fn ordering_properties_for_type(
+    args: &BoundArgs,
+    defaults: &TypeDefaults,
+) -> Result<Vec<String>, EngineError> {
+    let properties = property_names(args)?;
+    if args.get("property").is_some() || !args.positional.is_empty() {
+        return Ok(properties);
+    }
+    Ok(defaults
+        .default_key_property_set
+        .unwrap_or(&[])
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect())
+}
+
 fn ordered_values(
     args: &BoundArgs,
     input: &[Value],
@@ -3114,31 +3150,7 @@ fn ordered_values(
         Boolean(bool),
         Text(Vec<u8>),
     }
-    let mut properties = property_names(args)?;
-    if properties.is_empty()
-        && input.iter().any(
-            |value| matches!(value, Value::Object(object) if object.kind == ObjectKind::FileSystem),
-        )
-    {
-        if input.iter().any(|value| {
-            !matches!(
-                value,
-                Value::Null
-                    | Value::NoOutput
-                    | Value::Object(NativeObject {
-                        kind: ObjectKind::FileSystem,
-                        ..
-                    })
-            )
-        }) {
-            return Err(EngineError::new(
-                "default filesystem ordering requires homogeneous filesystem objects",
-            ));
-        }
-        // FileInfo/DirectoryInfo are not IComparable. PowerShell compares their
-        // provider-populated ToString values, which are their full paths.
-        properties.push("FullName".into());
-    }
+    let properties = ordering_properties(args, input)?;
     let rows = input
         .iter()
         .filter(|value| !matches!(value, Value::Null | Value::NoOutput))
@@ -3162,7 +3174,13 @@ fn ordered_values(
             .iter()
             .map(|row| match properties.get(column) {
                 Some(property) => adapted_membership_property(row, property),
-                None => Ok((*row).clone()),
+                None => match row.type_defaults().comparison {
+                    DefaultComparison::Primitive => Ok((*row).clone()),
+                    DefaultComparison::StringConversion => ps_string(row).map(Value::String),
+                    DefaultComparison::Unsupported => Err(EngineError::new(
+                        "this type has no qualified default ordering; specify a property",
+                    )),
+                },
             })
             .collect::<Result<Vec<_>, _>>()?;
         let floating = values.iter().any(|value| matches!(value, Value::Float(_)));
@@ -3237,8 +3255,7 @@ fn ordered_values(
             order
         }
     });
-    if !properties.is_empty()
-        && !args.flag("stable")
+    if !args.flag("stable")
         && !args.flag("unique")
         && indices
             .windows(2)
@@ -3711,6 +3728,129 @@ pub(crate) fn script_size(script: &Script, depth: usize) -> Result<(usize, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_defaults_resolve_declared_keys_before_object_conversion_and_not_display_columns() {
+        static KEYS: TypeDefaults = TypeDefaults {
+            default_key_property_set: Some(&["Rank", "Name"]),
+            comparison: DefaultComparison::Unsupported,
+        };
+        let make = |name: &str, rank| {
+            let mut object = NativeObject::new(
+                ObjectKind::Selected,
+                BTreeMap::from([
+                    ("Name".into(), Value::String(name.into())),
+                    ("Rank".into(), Value::Int32(rank)),
+                ]),
+            )
+            .with_display(ObjectDisplay::Selected {
+                property_order: vec!["Name".into()],
+            });
+            object.type_defaults = Some(&KEYS);
+            Value::Object(object)
+        };
+        let input = [Value::Null, make("A", 2), make("Z", 1), make("B", 2)];
+        let context = Context::current().unwrap();
+        let args = BoundArgs {
+            named: BTreeMap::from([("stable".into(), Value::Bool(true))]),
+            ..Default::default()
+        };
+        let sorted = ordered_values(&args, &input, &context).unwrap();
+        let names = |values: &[Value]| {
+            values
+                .iter()
+                .map(|value| value.property("Name").unwrap().text().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&sorted), ["Z", "A", "B"]);
+        let mut explicit = args.clone();
+        explicit
+            .named
+            .insert("property".into(), Value::String("Name".into()));
+        assert_eq!(
+            names(&ordered_values(&explicit, &input, &context).unwrap()),
+            ["A", "B", "Z"]
+        );
+        let mut descending = args.clone();
+        descending
+            .named
+            .insert("descending".into(), Value::Bool(true));
+        assert_eq!(
+            names(&ordered_values(&descending, &input, &context).unwrap()),
+            ["B", "A", "Z"]
+        );
+        let script = Script {
+            statements: vec![Statement::Pipeline(Pipeline {
+                stages: vec![
+                    Stage::Expression(Expr::Literal(Value::Array(input.to_vec()))),
+                    Stage::Command(Command {
+                        name: "sort-object".into(),
+                        arguments: vec![Argument::Named("stable".into(), None)],
+                    }),
+                    Stage::Command(Command {
+                        name: "select-object".into(),
+                        arguments: vec![Argument::Named(
+                            "expandproperty".into(),
+                            Some(Expr::Literal(Value::String("Name".into()))),
+                        )],
+                    }),
+                ],
+                redirections: Vec::new(),
+            })],
+        };
+        crate::frontend::validate(&script, &context).unwrap();
+        let mut output = CapturedOutput::default();
+        execute(&script, &mut context.clone(), &mut output).unwrap();
+        assert_eq!(output.stdout, b"Z\r\nA\r\nB\r\n");
+        let sum = BoundArgs {
+            named: BTreeMap::from([("sum".into(), Value::Bool(true))]),
+            ..Default::default()
+        };
+        assert!(
+            prove_transform("measure-object", &sum, &input, &context, &BTreeMap::new()).is_err(),
+            "Measure-Object must not borrow ordering's DefaultKeyPropertySet"
+        );
+        let mut first = make("Z", 1);
+        if let Value::Object(object) = &mut first {
+            static FIRST: TypeDefaults = TypeDefaults {
+                default_key_property_set: Some(&["Name"]),
+                comparison: DefaultComparison::Unsupported,
+            };
+            object.type_defaults = Some(&FIRST);
+        }
+        assert_eq!(
+            names(&ordered_values(&args, &[first, make("A", 2)], &context).unwrap()),
+            ["A", "Z"]
+        );
+    }
+
+    #[test]
+    fn type_defaults_use_type_specific_fallbacks_without_inventing_a_name_property() {
+        let make = |name: &str, value: &str| {
+            Value::Object(NativeObject::new(
+                ObjectKind::Environment,
+                BTreeMap::from([
+                    ("Name".into(), Value::String(name.into())),
+                    ("Value".into(), Value::String(value.into())),
+                ]),
+            ))
+        };
+        let entry = make("NPWSH_A", "last");
+        assert_eq!(ps_string(&entry).unwrap(), "[NPWSH_A, last]");
+        assert!(entry.type_defaults().default_key_property_set.is_none());
+        let context = Context::current().unwrap();
+        let args = BoundArgs::default();
+        let sorted = ordered_values(&args, &[make("NPWSH_Z", "first"), entry], &context).unwrap();
+        assert_eq!(
+            sorted[0].property("Name").unwrap().text().unwrap(),
+            "NPWSH_A"
+        );
+        let unqualified = Value::Object(NativeObject::new(
+            ObjectKind::Selected,
+            BTreeMap::from([("Name".into(), Value::String("a".into()))]),
+        ));
+        assert!(ordered_values(&args, &[unqualified], &context).is_err());
+    }
     use std::ops::{Deref, DerefMut};
     use std::sync::atomic::{AtomicU64, Ordering};
 

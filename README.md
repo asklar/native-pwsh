@@ -357,6 +357,14 @@ enumeration, provider Unicode/escaped/intermediate patterns and distinct Win32
 `-Filter` semantics, Depth, Include/Exclude and hidden items.
 Sort-Object without a property orders admitted filesystem objects by their
 full-path string keys, preserving the original objects for downstream filters.
+Default ordering is resolved through shared type metadata: an explicit
+`-Property` wins, otherwise the first input's declared `DefaultKeyPropertySet`
+is used, otherwise the type's qualified comparison/string-conversion adapter
+is used. Display columns are not sorting defaults. Environment entries have
+no declared default key set; their fallback compares the entry string rather
+than inventing a `Name` property default. Other cmdlets retain their own
+documented omitted-parameter behavior; for example, Measure-Object does not
+borrow ordering keys.
 Get-Item/Test-Path support qualified wildcard/path-array forms; Set-Location
 resolves matching containers without silently choosing the first of several
 matches or changing the parent process cwd. Link-following, advanced attributes,
