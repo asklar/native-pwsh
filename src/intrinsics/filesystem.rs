@@ -884,6 +884,39 @@ fn resolve_location(
     }
 }
 
+pub(crate) fn initial_location(context: &Context) -> Result<PathBuf, EngineError> {
+    #[cfg(windows)]
+    {
+        let path = normalize_local_path(".", context)?;
+        let text = path_text(&path)?;
+        let text = text.strip_prefix("\\\\?\\").unwrap_or(text);
+        let bytes = text.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+            || text.contains('\0')
+            || text.encode_utf16().count() >= 32_768
+        {
+            return Err(EngineError::new(
+                "initial location is outside the native local-drive path profile",
+            ));
+        }
+        let mut budget = ListingBudget::new(context);
+        // Host snapshot paths are bounded separately from captured command output.
+        budget.limit = 32_768 * 32 + 64;
+        let location = canonical_location(Path::new(text), &mut budget)?;
+        if !fs::metadata(&location)?.is_dir() {
+            return Err(EngineError::new("initial location is not a directory"));
+        }
+        Ok(location)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(context.cwd.clone())
+    }
+}
+
 fn canonical_location(path: &Path, budget: &mut ListingBudget) -> Result<PathBuf, EngineError> {
     #[cfg(windows)]
     {

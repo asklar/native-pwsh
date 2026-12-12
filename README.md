@@ -54,6 +54,9 @@ Compatibility is decided for the **whole invocation before any source effects**.
 Unsupported syntax, host options and unproven value domains delegate to real
 pwsh; runtime failures after native execution starts never cause a replay.
 Compatibility eligibility does not grant filesystem or process permissions.
+On Windows the initial native location is a local-drive directory, expanded to
+its long spelling before validation without resolving logical directory links.
+Other initial path namespaces delegate before source effects.
 
 The architecture is a native parser and admission pass, a closed typed value
 model and evaluator, native cmdlets, shared output formatting/redirection, and

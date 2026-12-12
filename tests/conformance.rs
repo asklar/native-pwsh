@@ -614,7 +614,11 @@ fn filesystem_set_location_glob_races_remain_native_without_replay() {
         );
         assert_bytes("stdout", source, &actual.stdout, &expected.stdout);
         assert_bytes("stderr", source, &actual.stderr, &expected.stderr);
-        assert_eq!(context.cwd, fixture.root, "{change}");
+        assert_eq!(
+            context.cwd.canonicalize().unwrap(),
+            fixture.root.canonicalize().unwrap(),
+            "{change}"
+        );
         assert_eq!(context.environment, environment, "{change}");
         assert_eq!(std::env::current_dir().unwrap(), host_cwd, "{change}");
         assert_eq!(snapshot(&fixture.root), expected_files, "{change}");
@@ -704,6 +708,46 @@ fn closed_objects_and_hashtables_use_real_pwsh_member_adapters() {
 }
 
 #[test]
+fn short_initial_directory_matches_pwsh_without_rewriting_observations() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+    }
+    let fixture = Fixture::new("short-initial-directory");
+    let wide: Vec<_> = fixture
+        .owner
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: input is NUL terminated and output has the advertised writable capacity.
+    let length =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    assert!(length > 0 && (length as usize) < buffer.len());
+    let short_owner = PathBuf::from(String::from_utf16(&buffer[..length as usize]).unwrap());
+    let cwd = short_owner.join(fixture.root.file_name().unwrap());
+    let source = "$PWD.Path; Get-Location | Select-Object -ExpandProperty Path; Get-Item -LiteralPath 'listing' | Select-Object -ExpandProperty FullName";
+    fixture.paired_captured_cli("native-only", source, &cwd);
+    fixture.reset();
+    let reference = fixture
+        .reference(source)
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    let mut context = fixture.context();
+    context.cwd = cwd.clone();
+    let native_plan = plan(source, &context).unwrap();
+    assert_eq!(context.cwd, cwd, "Planning mutated the caller's snapshot");
+    let mut actual = CapturedOutput::default();
+    let completion = execute(native_plan, &mut context, &mut actual).unwrap();
+    assert_eq!(Some(completion.exit_code), reference.status.code());
+    assert_bytes("stdout", source, &actual.stdout, &reference.stdout);
+    assert_bytes("stderr", source, &actual.stderr, &reference.stderr);
+    assert_file_effects(source, &fixture.root, &fixture.initial);
+}
+
+#[test]
 fn environment_empty_unicode_deletion_and_relative_cwd_match_real_pwsh() {
     let fixture = Fixture::new("state");
     let caller_cwd = std::env::current_dir().unwrap();
@@ -724,7 +768,10 @@ fn environment_empty_unicode_deletion_and_relative_cwd_match_real_pwsh() {
         Get-Location | Select-Object -ExpandProperty Path
     "#;
     let context = fixture.paired_native(source);
-    assert_eq!(context.cwd, fixture.root.join("work"));
+    assert_eq!(
+        context.cwd.canonicalize().unwrap(),
+        fixture.root.join("work").canonicalize().unwrap()
+    );
     assert_eq!(context.env(STATE), None);
     assert_eq!(context.env(INPUT), Some(&OsString::from(UNICODE)));
     assert_eq!(std::env::current_dir().unwrap(), caller_cwd);

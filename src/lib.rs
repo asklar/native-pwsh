@@ -15,6 +15,7 @@ pub use model::*;
 
 pub struct NativePlan {
     script: Script,
+    initial_cwd: std::path::PathBuf,
 }
 
 pub fn plan(source: &str, context: &Context) -> Result<NativePlan, Unsupported> {
@@ -22,8 +23,14 @@ pub fn plan(source: &str, context: &Context) -> Result<NativePlan, Unsupported> 
         return Err(Unsupported::new("source limit exceeded"));
     }
     let script = frontend::parse(source)?;
-    frontend::validate(&script, context)?;
-    Ok(NativePlan { script })
+    let mut snapshot = context.clone();
+    snapshot.cwd = intrinsics::filesystem::initial_location(context)
+        .map_err(|error| Unsupported::new(format!("initial location: {error}")))?;
+    frontend::validate(&script, &snapshot)?;
+    Ok(NativePlan {
+        script,
+        initial_cwd: snapshot.cwd,
+    })
 }
 
 pub fn execute(
@@ -31,6 +38,7 @@ pub fn execute(
     context: &mut Context,
     output: &mut dyn Output,
 ) -> Result<Completion, EngineError> {
+    context.cwd = plan.initial_cwd;
     eval::execute(&plan.script, context, output)
 }
 
