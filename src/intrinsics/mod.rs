@@ -32,6 +32,7 @@ pub fn canonical(name: &str) -> String {
         "measure" => "measure-object",
         "si" => "set-item",
         "cli" => "clear-item",
+        "cls" | "clear" => "clear-host",
         _ => return name,
     }
     .to_owned()
@@ -75,6 +76,9 @@ pub(crate) const NAMES: &[&str] = &[
     "ConvertFrom-Json",
     "Set-Item",
     "Clear-Item",
+    "Clear-Host",
+    "Write-Host",
+    "Write-Warning",
 ];
 
 pub fn display_name(name: &str) -> String {

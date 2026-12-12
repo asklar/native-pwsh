@@ -1702,7 +1702,7 @@ fn external_statement(statement: &Statement) -> bool {
     let Statement::Pipeline(pipeline) = statement else {
         return false;
     };
-    let [Stage::Command(command)] = pipeline.stages.as_slice() else {
+    let Some(Stage::Command(command)) = pipeline.stages.last() else {
         return false;
     };
     let name = crate::intrinsics::canonical(&command.name);
@@ -1765,6 +1765,16 @@ fn pure_status_tail(
             && matches!(value.stages.as_slice(), [Stage::Expression(value)] if expr(value, locals, constants))
     }
     match statement {
+        Statement::If {
+            branches,
+            otherwise,
+        } if otherwise.statements.is_empty()
+            && branches
+                .iter()
+                .all(|(condition, _)| matches!(condition, Expr::Literal(Value::Bool(false)))) =>
+        {
+            true
+        }
         Statement::Pipeline(value) => pipeline(value, locals, constants),
         Statement::Return(value) => value
             .as_ref()
@@ -3480,7 +3490,7 @@ impl Validator<'_> {
                         shape,
                         index > 0,
                         final_external
-                            && pipeline.stages.len() == 1
+                            && index + 1 == pipeline.stages.len()
                             && pipeline.redirections.is_empty(),
                         if exact_input
                             || !matches!(
@@ -3784,25 +3794,45 @@ impl Validator<'_> {
         }
         let spec = crate::intrinsics::spec(&name).or_else(|| crate::eval::spec(&name));
         let Some(spec) = spec else {
+            let pager = cfg!(windows) && name == "more" && piped && command.arguments.is_empty();
             if !command.name.contains(['\\', '/', '.'])
                 && (command.name.contains('-') || unsupported_alias(&name))
+                && !pager
             {
                 return Err(Unsupported::new(format!(
                     "unknown or unsupported command: {}",
                     command.name
                 )));
             }
-            crate::process::resolve_executable(&command.name, self.context).map_err(|error| {
-                Unsupported {
-                    reason: format!(
-                        "unknown or unsupported command: {} ({})",
-                        command.name, error.reason
-                    ),
-                    offset: error.offset,
-                }
+            crate::process::resolve_executable(
+                if pager { "more.com" } else { &command.name },
+                self.context,
+            )
+            .map_err(|error| Unsupported {
+                reason: format!(
+                    "unknown or unsupported command: {} ({})",
+                    command.name, error.reason
+                ),
+                offset: error.offset,
             })?;
             if !external || self.externals > 0 || self.lookup_changed {
-                return Err(Unsupported::new("external execution requires one final standalone command and unchanged lookup state"));
+                return Err(Unsupported::new(
+                    "external execution requires one final native stage and unchanged lookup state",
+                ));
+            }
+            if piped
+                && input != Shape::Text
+                && !proven_input.is_some_and(|value| match value {
+                    Value::String(_) | Value::NoOutput => true,
+                    Value::Array(values) => {
+                        values.iter().all(|value| matches!(value, Value::String(_)))
+                    }
+                    _ => false,
+                })
+            {
+                return Err(Unsupported::new(
+                    "native stdin currently requires qualified string pipeline input",
+                ));
             }
             let windows_legacy_arguments = cfg!(windows)
                 && std::path::Path::new(&command.name)
@@ -3824,13 +3854,26 @@ impl Validator<'_> {
                     Argument::Named(_, None) => continue,
                 };
                 self.expr(expr)?;
-                if matches!(expr, Expr::Literal(Value::Null)) {
+                let argument = constant_expr(expr, &self.constants);
+                if matches!(argument, Some(Value::Null)) {
                     return Err(Unsupported::new(
                         "native null argument binding requires pwsh",
                     ));
                 }
                 let value = static_scalar(expr)
-                    .ok_or_else(|| Unsupported::new("external arguments must be static scalars"))?;
+                    .or_else(|| match argument {
+                        Some(
+                            value @ (Value::String(_)
+                            | Value::Int32(_)
+                            | Value::Int(_)
+                            | Value::UInt64(_)
+                            | Value::Bool(_)),
+                        ) => value.text().ok(),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Unsupported::new("external arguments require bounded known scalar values")
+                    })?;
                 if value.contains(['"', '\0', '\r', '\n']) {
                     return Err(Unsupported::new("unsupported native argument quoting"));
                 }
@@ -3845,6 +3888,44 @@ impl Validator<'_> {
         };
         let args = bind(command, spec)?;
         validate_binding(&name, &args)?;
+        if name == "clear-host" {
+            return if self.context.clear_host
+                && !piped
+                && args.positional.is_empty()
+                && args.named.is_empty()
+                && args.switches.is_empty()
+            {
+                Ok(Shape::Scalar)
+            } else {
+                Err(Unsupported::new(
+                    "Clear-Host requires an interactive host and no arguments/input",
+                ))
+            };
+        }
+        if matches!(name.as_str(), "write-host" | "write-warning") {
+            if piped {
+                return Err(Unsupported::new(
+                    "host message pipeline binding is not qualified",
+                ));
+            }
+            let args = proof_arguments(command, &self.constants)?;
+            if name == "write-host" {
+                crate::eval::host_message(&args, self.context.limits.max_output_bytes)
+                    .map_err(|error| Unsupported::new(error.message))?;
+            } else {
+                let message = args
+                    .get("message")
+                    .or_else(|| args.positional.first())
+                    .ok_or_else(|| Unsupported::new("Write-Warning requires a message"))?;
+                message
+                    .text()
+                    .map_err(|error| Unsupported::new(error.message))?;
+                if args.get("message").is_some() && !args.positional.is_empty() {
+                    return Err(Unsupported::new("Write-Warning message specified twice"));
+                }
+            }
+            return Ok(Shape::Scalar);
+        }
         let explicit_input = if matches!(
             name.as_str(),
             "where-object" | "select-object" | "sort-object" | "measure-object"
@@ -6641,21 +6722,6 @@ fn static_string(expr: &Expr) -> Option<String> {
     }
 }
 
-fn static_scalar(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Literal(Value::String(value)) => Some(value.clone()),
-        Expr::Literal(Value::Int(value)) => Some(value.to_string()),
-        Expr::Literal(Value::Int32(value)) => Some(value.to_string()),
-        Expr::Literal(Value::UInt64(value)) => Some(value.to_string()),
-        Expr::Literal(Value::Bool(value)) => Some(if *value { "True" } else { "False" }.into()),
-        Expr::Unary(UnaryOp::Negate, value) => match value.as_ref() {
-            Expr::Literal(value) => value.as_integer()?.checked_neg().map(|n| n.to_string()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn filesystem_command(name: &str) -> bool {
     matches!(
         name,
@@ -6676,6 +6742,26 @@ fn filesystem_command(name: &str) -> bool {
             | "select-string"
             | "out-file"
     )
+}
+
+fn static_scalar(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Literal(
+            value @ (Value::String(_)
+            | Value::Int(_)
+            | Value::Int32(_)
+            | Value::UInt64(_)
+            | Value::Bool(_)),
+        ) => value.text().ok(),
+        Expr::Unary(UnaryOp::Negate, value) => match value.as_ref() {
+            Expr::Literal(value) => value
+                .as_integer()?
+                .checked_neg()
+                .map(|value| value.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn validate_paths(expr: &Expr, allow_env: bool) -> Result<(), Unsupported> {

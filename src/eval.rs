@@ -4,7 +4,7 @@
 //! Executes the admitted subset without fallback or replay. Compatible transform
 //! tails pull Get-Content lines on demand or traverse a bounded source batch,
 //! delivering one object's bounded output before requesting the next object.
-//! Top-level statements flush before the next starts.
+//! Host messages bypass pending object-table formatting without becoming data.
 //! Resource budgets count cumulative work, including intermediate object copies.
 //! Numeric aggregation uses bounded finite Double statistics; display is delegated to the
 //! per-invocation formatter without changing internal pipeline values.
@@ -18,6 +18,16 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
     use ParameterKind::{Switch, Value};
     let (parameters, max_positionals): (&'static [(&'static str, ParameterKind)], usize) =
         match name {
+            "clear-host" => (&[], 0),
+            "write-host" => (
+                &[
+                    ("object", Value),
+                    ("nonewline", Switch),
+                    ("separator", Value),
+                ],
+                usize::MAX,
+            ),
+            "write-warning" => (&[("message", Value)], 1),
             "write-output" => (
                 &[("inputobject", Value), ("noenumerate", Switch)],
                 usize::MAX,
@@ -261,6 +271,34 @@ struct LimitedOutput<'a> {
 }
 
 impl Output for LimitedOutput<'_> {
+    fn write_host(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = match self.bytes.checked_add(bytes.len()) {
+            Some(count) if count <= self.maximum => {
+                self.bytes = count;
+                self.output.write_host(bytes)
+            }
+            _ => Err(EngineError::new("output byte limit exceeded")),
+        };
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
+    fn clear_host(&mut self) -> Result<(), EngineError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = self.output.clear_host();
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
     fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
@@ -1344,9 +1382,9 @@ impl Evaluator<'_> {
                             crate::intrinsics::execute(&name, &args, &run.values, self.context)?
                         }
                     } else {
-                        if pipeline.stages.len() != 1 || capture {
+                        if index + 1 != pipeline.stages.len() || capture {
                             return Err(EngineError::new(
-                                "native commands require a standalone output statement",
+                                "native commands require a final output stage outside assignments",
                             ));
                         }
                         let mut args = Vec::new();
@@ -1366,20 +1404,53 @@ impl Evaluator<'_> {
                             }
                         }
                         self.flush_output()?;
+                        let input = if index > 0 {
+                            let mut bytes = Vec::new();
+                            for value in &run.values {
+                                let Value::String(value) = value else {
+                                    return Err(EngineError::new(
+                                        "native stdin requires string pipeline values",
+                                    ));
+                                };
+                                crate::sinks::bounded_extend(
+                                    &mut bytes,
+                                    value.as_bytes(),
+                                    self.context.limits.max_output_bytes,
+                                )?;
+                                crate::sinks::bounded_extend(
+                                    &mut bytes,
+                                    crate::sinks::NEWLINE.as_bytes(),
+                                    self.context.limits.max_output_bytes,
+                                )?;
+                            }
+                            self.reserve(0, bytes.len())?;
+                            Some(bytes)
+                        } else {
+                            None
+                        };
                         let mut transport = NativeOutput {
                             sink: &mut sink,
                             output: self.output,
                             bytes: &mut self.value_bytes,
                             maximum: self.context.limits.max_output_bytes,
                         };
-                        let code = crate::process::run_native(
-                            &command.name,
+                        let code = crate::process::run_native_input(
+                            if cfg!(windows)
+                                && index > 0
+                                && command.name.eq_ignore_ascii_case("more")
+                            {
+                                "more.com"
+                            } else {
+                                &command.name
+                            },
                             &args,
                             self.context,
                             &mut transport,
+                            input.as_deref(),
+                            self.context.native_console,
                         )?;
                         self.last_exit = Some(code);
-                        self.success = code == 0;
+                        self.success = pipeline_success && code == 0;
                         return Ok(run);
                     }
                 }
@@ -1389,7 +1460,7 @@ impl Evaluator<'_> {
                 // bypass this pipeline's success/error destinations.
                 self.context.check_cancelled()?;
                 let bytes = crate::formatter::render_warning(warning, &self.context.rendering)?;
-                self.output.write(Stream::Output, &bytes)?;
+                self.output.write_host(&bytes)?;
             }
             for value in &command_output.values {
                 self.account(value)?;
@@ -1684,6 +1755,29 @@ impl Evaluator<'_> {
             input
         };
         match name {
+            "write-host" => {
+                let bytes = host_message(args, self.context.limits.max_output_bytes)?;
+                self.output.write_host(&bytes)?;
+            }
+            "write-warning" => {
+                let message = args
+                    .get("message")
+                    .or_else(|| args.positional.first())
+                    .ok_or_else(|| EngineError::new("Write-Warning requires a message"))?;
+                result.warnings.push(message.text()?);
+            }
+            "clear-host" => {
+                if !self.context.clear_host
+                    || !input.is_empty()
+                    || !args.positional.is_empty()
+                    || !args.named.is_empty()
+                {
+                    return Err(EngineError::new(
+                        "Clear-Host requires an interactive host and no arguments/input",
+                    ));
+                }
+                self.output.clear_host()?;
+            }
             "write-output" => {
                 let values = if let Some(value) = args.get("inputobject") {
                     if !args.positional.is_empty() {
@@ -2748,6 +2842,45 @@ pub(crate) fn ps_string(value: &Value) -> Result<String, EngineError> {
         )),
         value => value.text(),
     }
+}
+
+pub(crate) fn host_message(args: &BoundArgs, maximum: usize) -> Result<Vec<u8>, EngineError> {
+    if args.get("object").is_some() && !args.positional.is_empty() {
+        return Err(EngineError::new("Write-Host Object was specified twice"));
+    }
+    let separator = match args.get("separator") {
+        None => " ",
+        Some(Value::String(value)) => value,
+        _ => return Err(EngineError::new("Write-Host Separator must be a string")),
+    };
+    let values = args
+        .get("object")
+        .map(std::slice::from_ref)
+        .unwrap_or(&args.positional);
+    let mut output = Vec::new();
+    let mut first = true;
+    for value in values {
+        let values = match value {
+            Value::Array(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        for value in values {
+            if matches!(value, Value::Array(_)) {
+                return Err(EngineError::new(
+                    "nested Write-Host arrays require pwsh conversion semantics",
+                ));
+            }
+            if !first {
+                crate::sinks::bounded_extend(&mut output, separator.as_bytes(), maximum)?;
+            }
+            first = false;
+            crate::sinks::bounded_extend(&mut output, ps_string(value)?.as_bytes(), maximum)?;
+        }
+    }
+    if !args.flag("nonewline") {
+        crate::sinks::bounded_extend(&mut output, crate::sinks::NEWLINE.as_bytes(), maximum)?;
+    }
+    Ok(output)
 }
 
 pub(crate) fn wildcard_supports_selected(

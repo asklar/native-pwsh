@@ -229,6 +229,78 @@ fn redirected_input_does_not_enter_the_native_prompt_or_execute_a_prefix() {
 }
 
 #[test]
+fn clear_host_aliases_are_host_actions_with_preflight_and_persistent_state() {
+    #[derive(Default)]
+    struct Host {
+        output: CapturedOutput,
+        clears: usize,
+    }
+    impl Output for Host {
+        fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            self.output.write(stream, bytes)
+        }
+        fn clear_host(&mut self) -> Result<(), EngineError> {
+            self.clears += 1;
+            Ok(())
+        }
+    }
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let mut session = session(&fixture);
+    let mut host = Host::default();
+    assert!(matches!(
+        session.execute("'before'; cls", &mut host),
+        Err(SessionError::Unsupported(_))
+    ));
+    assert_eq!(host.clears, 0);
+    assert!(host.output.stdout.is_empty());
+    session.context.clear_host = true;
+    session
+        .execute("$x=42; 'before'; cls; clear; Clear-Host; $x", &mut host)
+        .unwrap();
+    assert_eq!(host.clears, 3);
+    assert_eq!(host.output.stdout, b"before\r\n42\r\n");
+    assert!(host.output.stderr.is_empty());
+    for source in [
+        "'bad'; cls; [Unsupported.Type]::Call()",
+        "'bad'; cls unexpected",
+        "'bad'; 1 | cls",
+    ] {
+        let mut rejected = Host::default();
+        assert!(
+            matches!(
+                session.execute(source, &mut rejected),
+                Err(SessionError::Unsupported(_))
+            ),
+            "{source}"
+        );
+        assert_eq!(rejected.clears, 0);
+        assert!(rejected.output.stdout.is_empty() && rejected.output.stderr.is_empty());
+    }
+    assert_eq!(submit(&mut session, "$x").trim(), "42");
+}
+
+#[test]
+fn clear_host_failure_is_not_replayed_and_does_not_execute_following_statements() {
+    struct BrokenHost;
+    impl Output for BrokenHost {
+        fn write(&mut self, _: Stream, _: &[u8]) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn clear_host(&mut self) -> Result<(), EngineError> {
+            Err(EngineError::new("owned test host failed"))
+        }
+    }
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let mut session = session(&fixture);
+    session.context.clear_host = true;
+    assert!(matches!(
+        session.execute("$x=7; cls; $x=8", &mut BrokenHost),
+        Err(SessionError::Execution(_))
+    ));
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+}
+
+#[test]
 fn large_retained_values_and_per_submission_limits_do_not_poison_the_session() {
     let fixture = FreshWorkingDirectory::new().unwrap();
     let text = "x".repeat(20_000);

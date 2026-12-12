@@ -175,6 +175,8 @@ operations on large or unqualified values. History stays in memory (up to 100
 entries, excluding submissions over 16 KiB); no history file is read or written.
 This is not PSReadLine: parameter/path completion and profile customization are
 not implemented.
+`Clear-Host`, `cls` and `clear` clear the interactive console without emitting
+control sequences into redirected stdout or resetting session variables.
 
 `-NonInteractive`, command/file modes and redirected stdin do not enter this
 prompt. Their existing one-shot/delegation behavior is unchanged.
@@ -185,6 +187,38 @@ Library hosts can keep a `Session::new(context)` and call
 `session.execute(source, output)` for each submission. Each session owns its
 state; sessions do not share process-global variables. The standalone
 `plan`/`execute` functions retain fresh one-shot variable/status semantics.
+
+### Host messages and native commands
+
+`Write-Host` supports qualified scalar/flat-array objects, `-Separator` and
+`-NoNewline`. `Write-Warning` supports a scalar message. Their host output is
+not success-pipeline data and bypasses stream-1 redirection; buffered object
+formatting retains PowerShell's emission order. Color options, piped input to
+these host-message cmdlets, diagnostic preferences, Write-Verbose, Write-Debug
+and Write-Information remain outside the native subset.
+
+Direct native `.exe`/`.com` invocation supports known scalar arguments,
+including values retained in the session. Qualified string pipelines can feed
+one final native command:
+
+```powershell
+gc license.txt | more.com
+gc license.txt | more
+```
+
+In the Windows REPL, native programs inherit the host's standard handles, so
+console programs and pagers can interact normally; console modes are restored
+when they return. Inherited console output is not byte-metered by the capture
+budget. Noninteractive/library capture retains its output limit. Native stdin
+uses bounded buffered UTF-8 string data with line terminators, with a
+backpressured pipe writer and normal early-consumer closure handling.
+Job containment and cancellation remain in force.
+
+Native-to-native byte pipelines, native output captured into assignments,
+native-to-cmdlet pipelines and object-to-native formatting are not implemented;
+they reject before effects rather than invent conversions or partially replay.
+The `more` function spelling is qualified here only for the zero-argument
+Windows text-pipeline form; explicit `more.com` remains a native executable.
 
 ### Environment provider
 
@@ -315,7 +349,8 @@ Implemented cmdlet families are:
 - Content and search: `Get-Content`, `Set-Content`, `Add-Content`,
   `Select-String`, `Out-File`.
 - Pipeline and output: `Where-Object`, `ForEach-Object`, `Select-Object`,
-  `Write-Output`, `Write-Error`, `Sort-Object`, `Measure-Object`.
+  `Write-Output`, `Write-Error`, `Write-Host`, `Write-Warning`, `Sort-Object`,
+  `Measure-Object`; interactive `Clear-Host` and its aliases.
 - JSON: `ConvertFrom-Json`, `ConvertTo-Json`.
 - Environment provider: qualified item-command forms above, including `Set-Item`
   and `Clear-Item`.

@@ -258,7 +258,24 @@ pub fn run_native(
     context: &Context,
     output: &mut dyn Output,
 ) -> Result<i32, EngineError> {
+    run_native_input(name, args, context, output, None, false)
+}
+
+pub fn run_native_input(
+    name: &str,
+    args: &[String],
+    context: &Context,
+    output: &mut dyn Output,
+    input: Option<&[u8]>,
+    inherit_output: bool,
+) -> Result<i32, EngineError> {
     context.check_cancelled()?;
+    #[cfg(windows)]
+    let console = if inherit_output {
+        Some(console_mode::ConsoleModeGuard::capture()?)
+    } else {
+        None
+    };
     if args.iter().any(|arg| arg.contains(['"', '\0'])) {
         return Err(EngineError::new(
             "embedded quotes or NUL in native arguments are unsupported",
@@ -267,15 +284,53 @@ pub fn run_native(
     let path =
         resolve_executable(name, context).map_err(|reason| EngineError::new(reason.reason))?;
     let mut command = command(&path, context);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args);
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    if inherit_output {
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     let mut child = ManagedChild::spawn(&mut command)?;
+    let stdin = child.child.stdin.take();
+    if inherit_output {
+        let result = std::thread::scope(|scope| {
+            let writer = input
+                .zip(stdin)
+                .map(|(input, stdin)| scope.spawn(move || native_stdin(stdin, input)));
+            let status = child.wait(context);
+            if status.is_err() {
+                child.terminate();
+            }
+            if let Some(writer) = writer {
+                writer
+                    .join()
+                    .map_err(|_| EngineError::new("native stdin writer panicked"))??;
+            }
+            exit_code(status?)
+        });
+        #[cfg(windows)]
+        if let Some(console) = console {
+            if let Err(cleanup) = console.restore() {
+                return Err(match result {
+                    Err(error) => {
+                        EngineError::new(format!("{error}; console restoration failed: {cleanup}"))
+                    }
+                    Ok(_) => cleanup,
+                });
+            }
+        }
+        return result;
+    }
     let stdout = child.child.stdout.take().expect("piped stdout");
     let stderr = child.child.stderr.take().expect("piped stderr");
     let (sender, receiver) = mpsc::sync_channel(8);
     let result = std::thread::scope(|scope| {
+        let writer = input
+            .zip(stdin)
+            .map(|(input, stdin)| scope.spawn(move || native_stdin(stdin, input)));
         let stdout_sender = sender.clone();
         scope.spawn(move || drain(stdout, Stream::Output, stdout_sender));
         scope.spawn(move || drain(stderr, Stream::Error, sender));
@@ -304,11 +359,35 @@ pub fn run_native(
         }
         // Release blocked senders before scoped threads are joined on callback failure.
         drop(receiver);
-        result
+        let status = if result.is_ok() {
+            child.wait(context)
+        } else {
+            child.terminate();
+            child.child.wait().map_err(EngineError::from)
+        };
+        if status.is_err() {
+            child.terminate();
+        }
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .map_err(|_| EngineError::new("native stdin writer panicked"))??;
+        }
+        result?;
+        status
     });
-    result?;
-    let status = child.wait(context)?;
-    exit_code(status)
+    exit_code(result?)
+}
+
+fn native_stdin(mut stdin: impl std::io::Write, input: &[u8]) -> Result<(), EngineError> {
+    for chunk in input.chunks(8192) {
+        match stdin.write_all(chunk) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 type Chunk = Result<(Stream, Vec<u8>), EngineError>;
@@ -905,4 +984,65 @@ pub use windows::ConsoleCancellation;
 #[cfg(windows)]
 pub(crate) fn console_interrupted() -> bool {
     windows::console_interrupted()
+}
+#[cfg(windows)]
+mod console_mode {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+    }
+
+    pub(super) struct ConsoleModeGuard {
+        handles: Option<[(std::fs::File, u32); 2]>,
+    }
+
+    impl ConsoleModeGuard {
+        pub(super) fn capture() -> Result<Self, EngineError> {
+            let capture = |name| -> Result<_, EngineError> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(name)?;
+                let mut mode = 0;
+                // SAFETY: the owned file handle names this process's console.
+                if unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) } == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                Ok((file, mode))
+            };
+            Ok(Self {
+                handles: Some([capture("CONIN$")?, capture("CONOUT$")?]),
+            })
+        }
+
+        pub(super) fn restore(mut self) -> Result<(), EngineError> {
+            let mut failure = None;
+            for (file, mode) in self.handles.take().unwrap() {
+                // SAFETY: each owned console handle remains live through restoration.
+                if unsafe { SetConsoleMode(file.as_raw_handle(), mode) } == 0 {
+                    failure = Some(std::io::Error::last_os_error());
+                }
+            }
+            failure.map_or(Ok(()), |error| Err(error.into()))
+        }
+    }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            if let Some(handles) = self.handles.take() {
+                for (file, mode) in handles {
+                    // SAFETY: restore only the live console handle captured by this guard.
+                    if unsafe { SetConsoleMode(file.as_raw_handle(), mode) } == 0 {
+                        eprintln!(
+                            "native console restoration failed: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

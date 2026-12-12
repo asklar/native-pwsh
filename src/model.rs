@@ -576,6 +576,8 @@ pub struct Context {
     pub limits: Limits,
     pub cancelled: Arc<AtomicBool>,
     pub rendering: RenderingProfile,
+    pub clear_host: bool,
+    pub native_console: bool,
     pub(crate) api: Option<std::sync::Arc<std::sync::Mutex<crate::native_api::Heap>>>,
 }
 
@@ -595,6 +597,8 @@ impl Context {
             limits: Limits::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             rendering,
+            clear_host: false,
+            native_console: false,
             api: None,
         }
     }
@@ -657,6 +661,16 @@ pub trait Output {
     /// Success does not imply durable storage. Object formatting precedes this
     /// boundary; standalone native command bytes pass through unchanged.
     fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError>;
+
+    fn clear_host(&mut self) -> Result<(), EngineError> {
+        Err(EngineError::new(
+            "this output has no interactive clear-host capability",
+        ))
+    }
+
+    fn write_host(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        self.write(Stream::Output, bytes)
+    }
 }
 
 #[derive(Default)]

@@ -62,15 +62,17 @@ function run(command, args, env, launch = spawn) {
 async function fast({ check = checkArtifact, execute = run, env = environment(), log = console.log } = {}) {
     const artifact = check(); // Read-only preflight before starting any lane.
     // Cargo coordinates the shared target's build lock; the filtered test binaries
-    // have independent fixtures. Never run unfiltered --lib: it includes live ICU tests.
+    // have independent fixtures. Unfiltered lib/session/host_output include live oracles.
     const results = await Promise.allSettled([
         execute(process.execPath, ['--test', path.join(__dirname, 'captured-reference.test.cjs')], env),
         execute('cargo', ['test', '--test', 'captured_reference', 'captured_', '--', '--nocapture'], env),
         execute('cargo', ['test', '--lib', 'type_defaults_'], env),
+        execute('cargo', ['test', '--test', 'session', 'clear_host_'], env),
+        execute('cargo', ['test', '--test', 'host_output', 'host_output_without_oracle_'], env),
     ]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw failed.reason;
-    log(`Fast lane passed: ${artifact.cases.length} captured catalog cases and filtered type_defaults_ unit tests; no real pwsh required or resolved.`);
+    log(`Fast lane passed: ${artifact.cases.length} captured catalog cases and filtered type_defaults_, clear_host_, host_output_without_oracle_ tests; no real pwsh required or resolved.`);
 }
 
 module.exports = { root, artifactPath, sourceFingerprint, checkArtifact, environment, run, fast };

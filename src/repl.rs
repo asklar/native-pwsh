@@ -106,7 +106,23 @@ fn editor_error(error: ReadlineError) -> EngineError {
     EngineError::new(format!("interactive input: {error}"))
 }
 
-pub(super) fn run(context: Context, no_logo: bool) -> Result<i32, EngineError> {
+struct InteractiveOutput<'a> {
+    editor: &'a mut Editor<ReplHelper, MemHistory>,
+}
+
+impl native_pwsh::Output for InteractiveOutput<'_> {
+    fn write(&mut self, stream: native_pwsh::Stream, bytes: &[u8]) -> Result<(), EngineError> {
+        native_pwsh::Output::write(&mut super::StandardOutput, stream, bytes)
+    }
+
+    fn clear_host(&mut self) -> Result<(), EngineError> {
+        self.editor.clear_screen().map_err(editor_error)
+    }
+}
+
+pub(super) fn run(mut context: Context, no_logo: bool) -> Result<i32, EngineError> {
+    context.clear_host = true;
+    context.native_console = true;
     let mut session = Session::new(context);
     let config = Config::builder()
         .behavior(Behavior::PreferTerm)
@@ -175,7 +191,12 @@ pub(super) fn run(context: Context, no_logo: bool) -> Result<i32, EngineError> {
         // Execution uses the existing cancellation/job lifecycle instead.
         #[cfg(windows)]
         let _console = process::ConsoleCancellation::install(&session.context)?;
-        match session.execute(&source, &mut super::StandardOutput) {
+        match session.execute(
+            &source,
+            &mut InteractiveOutput {
+                editor: &mut editor,
+            },
+        ) {
             Ok(result) if result.exited => return Ok(result.completion.exit_code),
             Ok(_) => {}
             Err(error) => eprintln!("{error}"),

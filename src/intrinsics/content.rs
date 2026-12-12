@@ -494,15 +494,34 @@ fn total_count(args: &BoundArgs) -> Result<usize, EngineError> {
 }
 
 fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, EngineError> {
+    if !flag(args, "raw") {
+        let mut source = LineSource::new(args, context)?;
+        let mut output = CommandOutput::default();
+        let mut used = 0usize;
+        while let Some(mut item) = source.next(context)? {
+            for value in item.values {
+                let bytes = value.text()?.len().saturating_add(NEWLINE.len());
+                push_value(&mut output, value, bytes, &mut used, context)?;
+            }
+            for message in item.errors.drain(..) {
+                used = used
+                    .checked_add(message.len().saturating_add(NEWLINE.len()))
+                    .filter(|used| *used <= context.limits.max_output_bytes)
+                    .ok_or_else(|| EngineError::new("Output byte limit exceeded"))?;
+                if output.values.len().saturating_add(output.errors.len())
+                    >= context.limits.max_values
+                {
+                    return Err(EngineError::new("Output value limit exceeded"));
+                }
+                output.errors.push(message);
+            }
+        }
+        return Ok(output);
+    }
     let encoding = encoding(args)?;
     let paths = paths(args, 0, "path", context)?;
-    let raw = flag(args, "raw");
-    let count = total_count(args)?;
-    if raw && arg(args, "totalcount").is_some() {
+    if arg(args, "totalcount").is_some() {
         return Err(EngineError::new("Raw and TotalCount cannot be combined"));
-    }
-    if count == 0 {
-        return Ok(CommandOutput::default());
     }
     let mut output = CommandOutput::default();
     let mut used = 0;
@@ -510,21 +529,9 @@ fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, Eng
         let Some(text) = read_text(&path, encoding, context, &mut output, &mut used)? else {
             continue;
         };
-        if raw {
-            if !text.is_empty() {
-                let length = text.len();
-                push_value(&mut output, Value::String(text), length, &mut used, context)?;
-            }
-        } else {
-            for line in lines(&text).take(count) {
-                push_value(
-                    &mut output,
-                    Value::String(line.into()),
-                    line.len() + NEWLINE.len(),
-                    &mut used,
-                    context,
-                )?;
-            }
+        if !text.is_empty() {
+            let length = text.len();
+            push_value(&mut output, Value::String(text), length, &mut used, context)?;
         }
     }
     Ok(output)

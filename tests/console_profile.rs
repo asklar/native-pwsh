@@ -311,7 +311,7 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         );
         assert_eq!(written, records.len() as u32);
     };
-    feed("$x = 40\rfunction bump {\rparam($value=0)\r$value + $x\r}\rbump 2\r$x=99; 'bad' > 'touched.txt'; [Unsupported.Type]::Call()\rbump 2\rSet-Location 'subdir'\r$env:NATIVE_PWSH_REPL_TEST='kept'\r$env:NATIVE_PWSH_REPL_TEST\r'雪-🦀'\r'editX\u{8}'\rexit 7\r");
+    feed("$x = 40\rfunction bump {\rparam($value=0)\r$value + $x\r}\rbump 2\r$x=99; 'bad' > 'touched.txt'; [Unsupported.Type]::Call()\rbump 2\rSet-Location 'subdir'\r$env:NATIVE_PWSH_REPL_TEST='kept'\r$env:NATIVE_PWSH_REPL_TEST\r'雪-🦀'\r'editX\u{8}'\rgc '..\\alpha.txt'|more.com\rgc '..\\alpha.txt'|more\rcmd.exe /d /c echo native-console\rWrite-Host 'host-visible'\r'__NPWSH_CLEAR_MARKER__'\rcls\rclear\rClear-Host\r$x\rexit 7\r");
     let output = Command::new(native)
         .current_dir(&fixture.root)
         .env("TEMP", &fixture.root)
@@ -329,6 +329,19 @@ fn verify_native_repl(owner: &Path, native: &Path) {
     assert!(stdout.contains("kept\r\n"), "{stdout}");
     assert!(stdout.contains("雪-🦀\r\n"), "{stdout}");
     assert!(stdout.contains("edit\r\n"), "{stdout}");
+    assert!(stdout.contains("alpha"), "{stdout}");
+    assert!(stdout.contains("native-console\r\n"), "{stdout}");
+    assert!(stdout.contains("host-visible\r\n"), "{stdout}");
+    assert!(stdout.contains("__NPWSH_CLEAR_MARKER__\r\n"));
+    assert!(stdout.contains("40\r\n"), "{stdout}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "host clearing leaked control bytes into redirected output"
+    );
+    assert!(
+        !console.visible_text().contains("__NPWSH_CLEAR_MARKER__"),
+        "host clearing left the marker visible"
+    );
     assert_eq!(stderr.matches("Unsupported:").count(), 1, "{stderr}");
     assert!(!fixture.root.join("touched.txt").exists());
     assert_eq!(console_processes(), vec![std::process::id()]);
@@ -597,6 +610,40 @@ impl Console {
                     buffer.as_mut_ptr(),
                     count as u32,
                     Coord { x: 0, y: 0 },
+                    &mut read,
+                )
+            },
+            0
+        );
+        String::from_utf16_lossy(&buffer[..read as usize])
+    }
+
+    fn visible_text(&self) -> String {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReadConsoleOutputCharacterW(
+                output: RawHandle,
+                buffer: *mut u16,
+                count: u32,
+                position: Coord,
+                read: *mut u32,
+            ) -> i32;
+        }
+        let info = self.info();
+        let count = info.size.x as usize * (info.window.bottom - info.window.top + 1) as usize;
+        let mut buffer = vec![0u16; count];
+        let mut read = 0;
+        // SAFETY: query only the visible rows of the helper's owned console.
+        assert_ne!(
+            unsafe {
+                ReadConsoleOutputCharacterW(
+                    self.0 .0,
+                    buffer.as_mut_ptr(),
+                    count as u32,
+                    Coord {
+                        x: 0,
+                        y: info.window.top,
+                    },
                     &mut read,
                 )
             },
