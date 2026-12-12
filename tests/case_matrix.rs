@@ -402,7 +402,7 @@ fn filesystem_increment_has_native_required_expected_output_and_paired_oracle() 
         ("gci-wildcard-empty", ""),
         ("gci-literal-brackets", "literal[1].txt\r\n"),
         ("gci-unicode-wildcard", "lines.txt\r\nliteral[1].txt\r\n雪.txt\r\n"),
-        ("gci-recursive-unicode-name", "lines.txt\r\nliteral[1].txt\r\n雪.txt\r\n"),
+        ("gci-recursive-unicode-name", "literal[1]\r\nlines.txt\r\nliteral[1].txt\r\n雪.txt\r\nliteral[1]\\inside.txt\r\n"),
         ("get-item-wildcard-empty", ""),
         ("get-item-literal-brackets", "literal[1].txt\r\n"),
         ("test-path-wildcard", "True\r\n"),

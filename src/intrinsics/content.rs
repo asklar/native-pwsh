@@ -482,18 +482,22 @@ fn push_value(
     Ok(())
 }
 
+fn total_count(args: &BoundArgs) -> Result<usize, EngineError> {
+    let Some(value) = arg(args, "totalcount") else {
+        return Ok(usize::MAX);
+    };
+    let count = value
+        .as_integer()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| EngineError::new("TotalCount must be a nonnegative integer"))?;
+    usize::try_from(count).map_err(|_| EngineError::new("TotalCount is too large"))
+}
+
 fn get_content(args: &BoundArgs, context: &Context) -> Result<CommandOutput, EngineError> {
     let encoding = encoding(args)?;
     let paths = paths(args, 0, "path", context)?;
     let raw = flag(args, "raw");
-    let count = match arg(args, "totalcount") {
-        None => usize::MAX,
-        Some(value) if value.as_integer().is_some_and(|value| value >= 0) => {
-            let value = value.as_integer().unwrap();
-            usize::try_from(value).map_err(|_| EngineError::new("TotalCount is too large"))?
-        }
-        _ => return Err(EngineError::new("TotalCount must be a nonnegative integer")),
-    };
+    let count = total_count(args)?;
     if raw && arg(args, "totalcount").is_some() {
         return Err(EngineError::new("Raw and TotalCount cannot be combined"));
     }
@@ -544,13 +548,7 @@ impl LineSource {
             return Err(EngineError::new("Raw content is not a line stream"));
         }
         let encoding = encoding(args)?;
-        let count = match arg(args, "totalcount") {
-            None => usize::MAX,
-            Some(Value::Int(value)) if *value >= 0 => {
-                usize::try_from(*value).map_err(|_| EngineError::new("TotalCount is too large"))?
-            }
-            _ => return Err(EngineError::new("TotalCount must be a nonnegative integer")),
-        };
+        let count = total_count(args)?;
         let paths = paths(args, 0, "path", context)?;
         if paths.len() > context.limits.max_values {
             return Err(EngineError::new("Content reader count limit exceeded"));
@@ -1257,14 +1255,21 @@ mod tests {
     }
 
     #[test]
-    fn totalcount_zero_does_not_open_files_on_the_batch_path_either() {
+    fn totalcount_integer_widths_do_not_open_files_for_zero() {
         let fixture = Fixture::new();
         let mut context = fixture.context();
         let mut args = fixture.args();
-        args.named.insert("totalcount".into(), Value::Int(0));
-        let result = execute("get-content", &args, &[], &mut context).unwrap();
-        assert!(result.values.is_empty() && result.errors.is_empty());
-        assert!(!fixture.0.exists());
+        for value in [Value::Int32(0), Value::Int(0), Value::UInt64(0)] {
+            args.named.insert("totalcount".into(), value);
+            let result = execute("get-content", &args, &[], &mut context).unwrap();
+            assert!(result.values.is_empty() && result.errors.is_empty());
+            assert!(LineSource::new(&args, &context)
+                .unwrap()
+                .next(&context)
+                .unwrap()
+                .is_none());
+            assert!(!fixture.0.exists());
+        }
     }
 
     #[test]
