@@ -1621,6 +1621,7 @@ impl Parser {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
+    NativeBytes,
     Api(ApiType),
     Scalar,
     Text,
@@ -1696,109 +1697,6 @@ fn scalar_shape(shape: Shape) -> bool {
         shape,
         Shape::Scalar | Shape::Text | Shape::Integer | Shape::Float | Shape::Boolean
     )
-}
-
-fn external_statement(statement: &Statement) -> bool {
-    let Statement::Pipeline(pipeline) = statement else {
-        return false;
-    };
-    let Some(Stage::Command(command)) = pipeline.stages.last() else {
-        return false;
-    };
-    let name = crate::intrinsics::canonical(&command.name);
-    crate::intrinsics::spec(&name).is_none() && crate::eval::spec(&name).is_none()
-}
-
-fn pure_status_tail(
-    statement: &Statement,
-    locals: &BTreeMap<String, Shape>,
-    constants: &BTreeMap<String, Value>,
-) -> bool {
-    fn scalar(value: &Value) -> bool {
-        matches!(
-            value,
-            Value::NoOutput
-                | Value::Null
-                | Value::Bool(_)
-                | Value::Int32(_)
-                | Value::Int(_)
-                | Value::UInt64(_)
-                | Value::String(_)
-        )
-    }
-    fn expr(
-        value: &Expr,
-        locals: &BTreeMap<String, Shape>,
-        constants: &BTreeMap<String, Value>,
-    ) -> bool {
-        if expr_has_regex(value) {
-            return false;
-        }
-        let value = ungroup(value);
-        match value {
-            Expr::Literal(value) => scalar(value),
-            Expr::Variable(Variable::Local(name)) => {
-                scalar_shape(locals.get(name).copied().unwrap_or(Shape::Scalar))
-            }
-            Expr::Unary(_, value) => expr(value, locals, constants),
-            Expr::Binary(left, _, right) => {
-                expr(left, locals, constants) && expr(right, locals, constants)
-            }
-            Expr::Interpolated(parts) => parts.iter().all(|part| match part {
-                StringPart::Text(_) => true,
-                StringPart::Expression(value) => expr(value, locals, constants),
-            }),
-            Expr::Member(_, _) | Expr::Index(_, _) => {
-                constant_expr(value, constants).as_ref().is_some_and(scalar)
-            }
-            Expr::Subexpression(script) => matches!(script.statements.as_slice(),
-                [Statement::Pipeline(value)] if pipeline(value, locals, constants)),
-            _ => false,
-        }
-    }
-    fn pipeline(
-        value: &Pipeline,
-        locals: &BTreeMap<String, Shape>,
-        constants: &BTreeMap<String, Value>,
-    ) -> bool {
-        value.redirections.is_empty()
-            && matches!(value.stages.as_slice(), [Stage::Expression(value)] if expr(value, locals, constants))
-    }
-    match statement {
-        Statement::If {
-            branches,
-            otherwise,
-        } if otherwise.statements.is_empty()
-            && branches
-                .iter()
-                .all(|(condition, _)| matches!(condition, Expr::Literal(Value::Bool(false)))) =>
-        {
-            true
-        }
-        Statement::Pipeline(value) => pipeline(value, locals, constants),
-        Statement::Return(value) => value
-            .as_ref()
-            .is_none_or(|value| pipeline(value, locals, constants)),
-        Statement::Exit(value) => value
-            .as_ref()
-            .is_none_or(|value| expr(value, locals, constants)),
-        Statement::If {
-            branches,
-            otherwise,
-        } => {
-            branches.iter().all(|(condition, body)| {
-                expr(condition, locals, constants)
-                    && body
-                        .statements
-                        .iter()
-                        .all(|statement| pure_status_tail(statement, locals, constants))
-            }) && otherwise
-                .statements
-                .iter()
-                .all(|statement| pure_status_tail(statement, locals, constants))
-        }
-        _ => false,
-    }
 }
 
 struct Validator<'a> {
@@ -2159,6 +2057,10 @@ impl Validator<'_> {
                 .map(|_| ())
                 .map_err(|error| Unsupported::new(error.message));
         }
+        if shape == Shape::Text {
+            return crate::eval::validate_runtime_text_wildcard(&pattern, operator)
+                .map_err(|error| Unsupported::new(error.message));
+        }
         let current = matches!(left, Expr::Variable(Variable::Local(name)) if name == "_" || name == "psitem");
         let field = matches!(left, Expr::Member(value, name)
             if matches!(value.as_ref(), Expr::Variable(Variable::Local(name)) if name == "_" || name == "psitem")
@@ -2389,7 +2291,7 @@ impl Validator<'_> {
         }
         self.depth += 1;
         let mut output = None;
-        for (index, statement) in script.statements.iter().enumerate() {
+        for statement in &script.statements {
             let previous_api_region = self.api_region;
             if matches!(
                 statement,
@@ -2401,12 +2303,6 @@ impl Validator<'_> {
             if self.steps > self.context.limits.max_steps {
                 return Err(Unsupported::new("validation step limit exceeded"));
             }
-            let final_external = top_level
-                && (index + 1 == script.statements.len()
-                    || (external_statement(statement)
-                        && script.statements[index + 1..].iter().all(|statement| {
-                            pure_status_tail(statement, &self.locals, &self.constants)
-                        })));
             let shape = match statement {
                 Statement::SetMember { target, value } => {
                     if !top_level
@@ -2498,9 +2394,7 @@ impl Validator<'_> {
                     self.expr(condition)?;
                     shape
                 }
-                Statement::Pipeline(pipeline) => {
-                    self.pipeline(pipeline, display, final_external)?
-                }
+                Statement::Pipeline(pipeline) => self.pipeline(pipeline, display)?,
                 Statement::Assignment { target, value, op } => {
                     self.variable(target, true)?;
                     let shape = self.script(value, false, false)?;
@@ -2809,7 +2703,7 @@ impl Validator<'_> {
                         ));
                     }
                     if let Some(value) = value {
-                        self.pipeline(value, display, false)?
+                        self.pipeline(value, display)?
                     } else {
                         Shape::Scalar
                     }
@@ -3393,12 +3287,22 @@ impl Validator<'_> {
         Ok(shape)
     }
 
-    fn pipeline(
-        &mut self,
-        pipeline: &Pipeline,
-        display: bool,
-        final_external: bool,
-    ) -> Result<Shape, Unsupported> {
+    fn pipeline(&mut self, pipeline: &Pipeline, display: bool) -> Result<Shape, Unsupported> {
+        let native_span =
+            crate::eval::native_span(pipeline).map_err(|error| Unsupported::new(error.message))?;
+        if let Some((start, end)) = native_span {
+            if end - start > self.context.limits.max_depth.min(64)
+                || !pipeline.redirections.is_empty()
+            {
+                return Err(Unsupported::new(
+                    "native pipeline stage count/redirection form is not qualified",
+                ));
+            }
+            if end < pipeline.stages.len() || !display {
+                crate::process::pipeline::validate_text_profile()
+                    .map_err(|error| Unsupported::new(error.message))?;
+            }
+        }
         if pipeline.stages.is_empty() {
             return Err(Unsupported::new("empty pipeline"));
         }
@@ -3424,7 +3328,8 @@ impl Validator<'_> {
                 if crate::intrinsics::canonical(&command.name) == "select-object"
                     && command.arguments.iter().any(|arg| matches!(arg, Argument::Named(name, _) if name.eq_ignore_ascii_case("first"))))
                 && pipeline.stages[..index].iter().any(|stage| {
-                    !stage_is_effect_free(stage, &self.constants)
+                    !matches!(stage,Stage::Command(command) if crate::eval::is_native(command))
+                        && !stage_is_effect_free(stage, &self.constants)
                         && !(crate::eval::has_streaming_tail(pipeline)
                             && stage_is_pure_callback(stage, &self.constants))
                 })
@@ -3472,6 +3377,11 @@ impl Validator<'_> {
                     shape
                 }
                 Stage::Command(command) => {
+                    if shape == Shape::NativeBytes && !crate::eval::is_native(command) {
+                        shape = Shape::Text;
+                        proven_input = None;
+                        exact_input = true;
+                    }
                     if !exact_input
                         && shape != Shape::JsonData
                         && matches!(
@@ -3489,8 +3399,7 @@ impl Validator<'_> {
                         command,
                         shape,
                         index > 0,
-                        final_external
-                            && index + 1 == pipeline.stages.len()
+                        native_span.is_some_and(|(start, end)| index >= start && index < end)
                             && pipeline.redirections.is_empty(),
                         if exact_input
                             || !matches!(
@@ -3630,6 +3539,12 @@ impl Validator<'_> {
         }
         if merged_write_error {
             shape = Shape::ErrorRecord;
+        }
+        if native_span.is_some() {
+            self.filesystem_changed = true;
+            if shape == Shape::NativeBytes {
+                shape = Shape::Text;
+            }
         }
         for redirection in &pipeline.redirections {
             if !matches!(redirection.stream, 1 | 2) {
@@ -3815,13 +3730,14 @@ impl Validator<'_> {
                 ),
                 offset: error.offset,
             })?;
-            if !external || self.externals > 0 || self.lookup_changed {
+            if !external || self.lookup_changed {
                 return Err(Unsupported::new(
-                    "external execution requires one final native stage and unchanged lookup state",
+                    "external execution requires a qualified native segment and unchanged lookup state",
                 ));
             }
             if piped
                 && input != Shape::Text
+                && input != Shape::NativeBytes
                 && !proven_input.is_some_and(|value| match value {
                     Value::String(_) | Value::NoOutput => true,
                     Value::Array(values) => {
@@ -3884,7 +3800,8 @@ impl Validator<'_> {
                 }
             }
             self.externals += 1;
-            return Ok(Shape::Scalar);
+            self.filesystem_changed = true;
+            return Ok(Shape::NativeBytes);
         };
         let args = bind(command, spec)?;
         validate_binding(&name, &args)?;
@@ -7088,21 +7005,30 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn resolved_external_command_preflight_diagnostic_keeps_pipeline_restriction() {
+    fn resolved_native_commands_admit_strings_chains_and_capture() {
         let context = Context::current().unwrap();
         let executable = std::path::PathBuf::from(context.env("SystemRoot").unwrap())
             .join("System32")
             .join("where.exe");
-        let source = format!(
-            "'input' | & '{}' /q missing",
+        let native = format!(
+            "& '{}' /q missing",
             executable.to_str().unwrap().replace('\'', "''")
         );
-        let error = crate::plan(&source, &context).err().unwrap();
-        assert!(
-            error.reason.contains("external execution requires"),
-            "{}",
-            error.reason
-        );
+        for source in [
+            format!("'input' | {native}"),
+            format!("{native} | {native}"),
+            format!("{native}; {native}; $?; $LASTEXITCODE"),
+        ] {
+            crate::plan(&source, &context).unwrap();
+        }
+        if crate::process::pipeline::validate_text_profile().is_ok() {
+            for source in [
+                format!("{native} | Measure-Object | Select-Object -ExpandProperty Count"),
+                format!("$lines={native}; $lines | Select-Object -First 1"),
+            ] {
+                crate::plan(&source, &context).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -7580,20 +7506,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lookup_mutation_external_pipelines_and_nested_externals() {
+    fn native_admission_preserves_lookup_and_conversion_boundaries() {
         let context = Context::current().unwrap();
         for source in [
             "$env:PATH='changed'; cmd.exe /c echo",
             "$env:PATHEXT='.BAD'; cmd.exe /c echo",
             "Set-Location '.'; cmd.exe /c echo",
-            "cmd.exe /c echo | Write-Output",
-            "cmd.exe /c echo; Get-Content 'not-read'",
-            "cmd.exe /c echo; $env:PATH",
-            "cmd.exe /c echo; $x=1",
-            "cmd.exe /c echo; if ($false) { Get-Location }",
-            "cmd.exe /c echo; cmd.exe /c echo",
-            "& { cmd.exe /c echo }",
-            "if ($false) { cmd.exe /c echo }",
+            "cmd.exe /c echo | Where-Object { $true } | cmd.exe /c echo",
+            "cmd.exe /c echo > 'not-created'",
+            "cmd.exe /c echo | ForEach-Object { Get-ChildItem }",
+            "cmd.exe /c echo; Get-ChildItem",
         ] {
             assert!(
                 validate(&parse(source).unwrap(), &context).is_err(),
@@ -7700,46 +7622,6 @@ mod tests {
             "if ($true) { $env:NATIVE_BRANCH_VALUE='😀' } else { $env:NATIVE_BRANCH_VALUE='plain' }; $env:NATIVE_BRANCH_VALUE -eq 'x'",
         ] {
             assert!(validate(&parse(source).unwrap(), &context).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn native_status_tail_gate_is_scalar_and_has_no_command_or_provider_effects() {
-        let locals = BTreeMap::new();
-        let constants = BTreeMap::new();
-        for source in [
-            "$?",
-            "$LASTEXITCODE",
-            "'literal'",
-            "exit $LASTEXITCODE",
-            "if ($?) { exit 99 } else { exit 23 }",
-            "return $LASTEXITCODE",
-        ] {
-            let script = parse(source).unwrap();
-            assert!(
-                script
-                    .statements
-                    .iter()
-                    .all(|statement| pure_status_tail(statement, &locals, &constants)),
-                "{source}"
-            );
-        }
-        for source in [
-            "$env:PATH",
-            "$x=1",
-            "Get-Location",
-            "if ($false) { Get-Location }",
-            "$LASTEXITCODE > 'not-created'",
-            "& { $LASTEXITCODE }",
-        ] {
-            let script = parse(source).unwrap();
-            assert!(
-                !script
-                    .statements
-                    .iter()
-                    .all(|statement| pure_status_tail(statement, &locals, &constants)),
-                "{source}"
-            );
         }
     }
 

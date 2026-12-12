@@ -51,7 +51,7 @@ test('fast runner starts independent tooling and native-only filtered lanes in p
             return new Promise(resolve => pending.push(resolve));
         },
     });
-    assert.equal(calls.length, 5, 'all lanes launched before any completed');
+    assert.equal(calls.length, 7, 'all lanes launched before any completed');
     assert.ok(calls.every(call => !call.command.toLowerCase().includes('pwsh')));
     assert.deepEqual(calls[1].args, [
         'test', '--test', 'captured_reference', 'captured_', '--', '--nocapture',
@@ -59,6 +59,9 @@ test('fast runner starts independent tooling and native-only filtered lanes in p
     assert.deepEqual(calls[2].args, ['test', '--lib', 'type_defaults_']);
     assert.deepEqual(calls[3].args, ['test', '--test', 'session', 'clear_host_']);
     assert.deepEqual(calls[4].args, ['test', '--test', 'host_output', 'host_output_without_oracle_']);
+    assert.deepEqual(calls[5].args, ['test', '--lib', 'native_decoder_']);
+    assert.deepEqual(calls[6].args, ['test', '--test', 'native_pipeline',
+        'native_byte_chains_preserve_binary_data_without_engine_text_buffering']);
     for (const call of calls) {
         assert.equal(call.env.PWSH_TEST_ORACLE, 'C:\\native-pwsh-deliberately-absent\\pwsh.exe');
         assert.equal(call.env.NATIVE_PWSH_CAPTURE_OVERWRITE, '');
@@ -74,7 +77,8 @@ test('failed child and failed fast lane cannot report success', async () => {
         process.nextTick(() => child.emit('exit', 1));
         return child;
     }), /failed/);
-    for (const failedSelector of ['captured_', 'type_defaults_', 'clear_host_', 'host_output_without_oracle_']) {
+    for (const failedSelector of ['captured_', 'type_defaults_', 'clear_host_', 'host_output_without_oracle_',
+        'native_decoder_', 'native_byte_chains_preserve_binary_data_without_engine_text_buffering']) {
         await assert.rejects(fast({
             check: () => ({ cases: [] }),
             execute: async (command, args) => {

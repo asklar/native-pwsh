@@ -250,6 +250,7 @@ fn verify_native_repl(owner: &Path, native: &Path) {
     }
     #[link(name = "kernel32")]
     extern "system" {
+        fn SetConsoleOutputCP(codepage: u32) -> i32;
         fn WriteConsoleInputW(
             input: RawHandle,
             records: *const InputRecord,
@@ -258,6 +259,8 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         ) -> i32;
     }
     assert_eq!(std::mem::size_of::<InputRecord>(), 20);
+    // SAFETY: this helper exclusively owns its hidden console, not the user's console.
+    assert_ne!(unsafe { SetConsoleOutputCP(65001) }, 0);
     let fixture = Listing::new(owner, 100);
     let input = OpenOptions::new()
         .read(true)
@@ -311,7 +314,7 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         );
         assert_eq!(written, records.len() as u32);
     };
-    feed("$x = 40\rfunction bump {\rparam($value=0)\r$value + $x\r}\rbump 2\r$x=99; 'bad' > 'touched.txt'; [Unsupported.Type]::Call()\rbump 2\rSet-Location 'subdir'\r$env:NATIVE_PWSH_REPL_TEST='kept'\r$env:NATIVE_PWSH_REPL_TEST\r'雪-🦀'\r'editX\u{8}'\rgc '..\\alpha.txt'|more.com\rgc '..\\alpha.txt'|more\rcmd.exe /d /c echo native-console\rWrite-Host 'host-visible'\r'__NPWSH_CLEAR_MARKER__'\rcls\rclear\rClear-Host\r$x\rexit 7\r");
+    feed("$x = 40\rfunction bump {\rparam($value=0)\r$value + $x\r}\rbump 2\r$x=99; 'bad' > 'touched.txt'; [Unsupported.Type]::Call()\rbump 2\rSet-Location 'subdir'\r$env:NATIVE_PWSH_REPL_TEST='kept'\r$env:NATIVE_PWSH_REPL_TEST\r'雪-🦀'\r'editX\u{8}'\rgc '..\\alpha.txt'|more.com\rgc '..\\alpha.txt'|more\rcmd.exe /d /c echo native-console\rcmd.exe /d /c echo native-chain | findstr.exe native\rcmd.exe /d /c echo native-cmdlet | Where-Object { $_ -like '*cmdlet*' }\r$captured = cmd.exe /d /c echo captured-repl\r$captured\rWrite-Host 'host-visible'\r'__NPWSH_CLEAR_MARKER__'\rcls\rclear\rClear-Host\r$x\rexit 7\r");
     let output = Command::new(native)
         .current_dir(&fixture.root)
         .env("TEMP", &fixture.root)
@@ -331,6 +334,9 @@ fn verify_native_repl(owner: &Path, native: &Path) {
     assert!(stdout.contains("edit\r\n"), "{stdout}");
     assert!(stdout.contains("alpha"), "{stdout}");
     assert!(stdout.contains("native-console\r\n"), "{stdout}");
+    assert!(stdout.contains("native-chain\r\n"), "{stdout}");
+    assert!(stdout.contains("native-cmdlet\r\n"), "{stdout}");
+    assert!(stdout.contains("captured-repl\r\n"), "{stdout}");
     assert!(stdout.contains("host-visible\r\n"), "{stdout}");
     assert!(stdout.contains("__NPWSH_CLEAR_MARKER__\r\n"));
     assert!(stdout.contains("40\r\n"), "{stdout}");

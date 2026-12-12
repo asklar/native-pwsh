@@ -136,6 +136,25 @@ pub(crate) fn has_streaming_tail(pipeline: &Pipeline) -> bool {
         })
 }
 
+pub(crate) fn is_native(command: &Command) -> bool {
+    let name = crate::intrinsics::canonical(&command.name);
+    spec(&name).is_none() && crate::intrinsics::spec(&name).is_none()
+}
+
+pub(crate) fn native_span(pipeline: &Pipeline) -> Result<Option<(usize, usize)>, EngineError> {
+    let mut span = None;
+    for (index, stage) in pipeline.stages.iter().enumerate() {
+        if matches!(stage,Stage::Command(command) if is_native(command)) {
+            span=Some(match span {
+                None=>(index,index+1),
+                Some((start,end)) if index==end=>(start,index+1),
+                Some(_)=>return Err(EngineError::new("multiple native/object conversion boundaries in one pipeline are not qualified")),
+            });
+        }
+    }
+    Ok(span)
+}
+
 pub fn execute(
     script: &Script,
     context: &mut Context,
@@ -338,6 +357,7 @@ struct Run {
 enum StreamSource {
     Buffered(Run),
     Lines(crate::intrinsics::content::LineSource),
+    Native(crate::process::pipeline::NativeLines),
 }
 
 struct Evaluator<'a> {
@@ -1382,10 +1402,20 @@ impl Evaluator<'_> {
                             crate::intrinsics::execute(&name, &args, &run.values, self.context)?
                         }
                     } else {
-                        if index + 1 != pipeline.stages.len() || capture {
-                            return Err(EngineError::new(
-                                "native commands require a final output stage outside assignments",
-                            ));
+                        let (_, end) = native_span(pipeline)?.ok_or_else(|| {
+                            EngineError::new("native pipeline layout unavailable")
+                        })?;
+                        if end - index > 1 || end < pipeline.stages.len() || capture {
+                            let mut result = self.native_segment(
+                                pipeline,
+                                index..end,
+                                run,
+                                sink,
+                                capture,
+                                pipeline_success,
+                            )?;
+                            result.errors.splice(0..0, upstream_errors);
+                            return Ok(result);
                         }
                         let mut args = Vec::new();
                         for argument in &command.arguments {
@@ -1585,9 +1615,10 @@ impl Evaluator<'_> {
             stages.push((name, args, first));
         }
         let mut result = Run::default();
-        let (mut source, mut lines) = match source {
-            StreamSource::Buffered(source) => (source, None),
-            StreamSource::Lines(lines) => (Run::default(), Some(lines)),
+        let (mut source, mut lines, mut native) = match source {
+            StreamSource::Buffered(source) => (source, None, None),
+            StreamSource::Lines(lines) => (Run::default(), Some(lines), None),
+            StreamSource::Native(native) => (Run::default(), None, Some(native)),
         };
         if capture {
             result.errors = std::mem::take(&mut source.errors);
@@ -1602,6 +1633,31 @@ impl Evaluator<'_> {
             let index = pending.len() - 1;
             let Some(item) = pending[index].next() else {
                 if index == 0 {
+                    if let Some(reader) = &mut native {
+                        use crate::process::pipeline::LineEvent;
+                        match reader.next(self.context)? {
+                            LineEvent::Output(line) => {
+                                let value = Value::String(line);
+                                self.account(&value)?;
+                                pending[0] = vec![value].into_iter();
+                                continue;
+                            }
+                            LineEvent::Error(bytes) => {
+                                self.output.write(Stream::Error, &bytes)?;
+                                continue;
+                            }
+                            LineEvent::Progress(completion) => {
+                                self.last_exit = Some(completion.last_exit);
+                                success &= completion.success;
+                                continue;
+                            }
+                            LineEvent::Complete(completion) => {
+                                self.last_exit = Some(completion.last_exit);
+                                success &= completion.success;
+                                native = None;
+                            }
+                        }
+                    }
                     if let Some(lines) = &mut lines {
                         if let Some(mut output) = lines.next(self.context)? {
                             for value in &output.values {
@@ -1684,6 +1740,12 @@ impl Evaluator<'_> {
                 _ => false,
             };
             if stop || !matches!(flow, Flow::Next) {
+                if let Some(mut reader) = native.take() {
+                    if let Some(completion) = reader.stop(self.context, self.output)? {
+                        self.last_exit = Some(completion.last_exit);
+                        success &= completion.success;
+                    }
+                }
                 lines = None;
                 for frame in &mut pending {
                     *frame = Vec::new().into_iter();
@@ -1699,6 +1761,123 @@ impl Evaluator<'_> {
         }
         sink.finish(self.output)?;
         self.success = success;
+        Ok(result)
+    }
+
+    fn native_segment(
+        &mut self,
+        pipeline: &Pipeline,
+        span: std::ops::Range<usize>,
+        source: Run,
+        sink: crate::sinks::PreparedSink,
+        capture: bool,
+        success: bool,
+    ) -> Result<Run, EngineError> {
+        use crate::process::pipeline::{Invocation, LineEvent, NativeLines, NativePipeline};
+        let (start, end) = (span.start, span.end);
+        let mut commands = Vec::new();
+        for stage in &pipeline.stages[start..end] {
+            let Stage::Command(command) = stage else {
+                return Err(EngineError::new("invalid native pipeline stage"));
+            };
+            let mut arguments = Vec::new();
+            for argument in &command.arguments {
+                match argument {
+                    Argument::Positional(expression) => {
+                        for value in enumerate(self.expression(expression)?) {
+                            arguments.push(value.text()?);
+                        }
+                    }
+                    Argument::Named(name, None) => arguments.push(format!("-{name}")),
+                    _ => return Err(EngineError::new("unsupported native pipeline argument")),
+                }
+            }
+            let name = if cfg!(windows)
+                && (start > 0 || !commands.is_empty())
+                && command.name.eq_ignore_ascii_case("more")
+            {
+                "more.com".into()
+            } else {
+                command.name.clone()
+            };
+            commands.push(Invocation { name, arguments });
+        }
+        let input = if start > 0 {
+            let mut bytes = Vec::new();
+            for value in source.values {
+                let Value::String(value) = value else {
+                    return Err(EngineError::new("native stdin requires string values"));
+                };
+                crate::sinks::bounded_extend(
+                    &mut bytes,
+                    value.as_bytes(),
+                    self.context.limits.max_output_bytes,
+                )?;
+                crate::sinks::bounded_extend(
+                    &mut bytes,
+                    crate::sinks::NEWLINE.as_bytes(),
+                    self.context.limits.max_output_bytes,
+                )?;
+            }
+            self.reserve(0, bytes.len())?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let raw = end == pipeline.stages.len() && !capture;
+        if raw {
+            self.flush_output()?;
+        }
+        let mut process = NativePipeline::start(
+            &commands,
+            input,
+            self.context,
+            raw && self.context.native_console,
+        )?;
+        if raw {
+            let mut sink = sink;
+            {
+                let mut output = NativeOutput {
+                    sink: &mut sink,
+                    output: self.output,
+                    bytes: &mut self.value_bytes,
+                    maximum: self.context.limits.max_output_bytes,
+                };
+                while let Some(chunk) = process.next(self.context)? {
+                    output.write(chunk.stream, &chunk.bytes)?;
+                }
+            }
+            let completion = process.finish(self.context)?;
+            self.last_exit = Some(completion.last_exit);
+            self.success = success && completion.success;
+            return Ok(Run::default());
+        }
+        let mut tail = Pipeline {
+            stages: vec![Stage::Expression(Expr::Literal(Value::NoOutput))],
+            redirections: Vec::new(),
+        };
+        tail.stages.extend_from_slice(&pipeline.stages[end..]);
+        let mut native = NativeLines::new(process);
+        if tail.stages.len() == 1 || has_streaming_tail(&tail) {
+            return self.stream_tail(&tail, StreamSource::Native(native), sink, capture, success);
+        }
+        let mut values = Vec::new();
+        let completion = loop {
+            match native.next(self.context)? {
+                LineEvent::Output(line) => {
+                    let value = Value::String(line);
+                    self.account(&value)?;
+                    values.push(value);
+                }
+                LineEvent::Error(bytes) => self.output.write(Stream::Error, &bytes)?,
+                LineEvent::Progress(completion) => self.last_exit = Some(completion.last_exit),
+                LineEvent::Complete(completion) => break completion,
+            }
+        };
+        self.last_exit = Some(completion.last_exit);
+        tail.stages[0] = Stage::Expression(Expr::Literal(Value::Array(values)));
+        let result = self.pipeline(&tail, capture)?;
+        self.success &= success && completion.success;
         Ok(result)
     }
 
@@ -2686,6 +2865,18 @@ fn compile_glob(pattern: &str, sensitive: bool) -> Result<Glob, EngineError> {
         sensitive,
         fast,
     })
+}
+
+pub(crate) fn validate_runtime_text_wildcard(
+    pattern: &Value,
+    operator: BinaryOp,
+) -> Result<(), EngineError> {
+    let pattern = ps_string(pattern)?;
+    let sensitive = matches!(operator, BinaryOp::CLike | BinaryOp::CNotLike);
+    if compile_glob(&pattern, sensitive)?.fast.is_some() {
+        return Err(EngineError::new("runtime wildcard literal/prefix patterns require known input values for linguistic comparison"));
+    }
+    Ok(())
 }
 
 fn lower_unit(unit: u16) -> u16 {

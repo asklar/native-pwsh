@@ -9,6 +9,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
+pub(crate) mod pipeline;
+
 /// Opt-in, stderr-only phase diagnostics. No source, arguments, or environment values are logged.
 pub struct PhaseTimer {
     phase: &'static str,

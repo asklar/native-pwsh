@@ -92,7 +92,7 @@ only an actual successful test run is evidence it passes.
 | Operators and binding | Shared regex/captures, presence/Not, explicit integer-width/Double/JSON type identities and standalone InputObject forms implemented. Unqualified .NET regex/culture/CLR domains and unsupported binding combinations still delegate. | Implemented bounded contract |
 | Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Implemented bounded contract |
 | Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Implemented bounded contract |
-| Streams and lifecycle | On-demand Get-Content line reading through object transforms, bounded backpressure, output-failure latching, correct redirection scope/order and signalled child/cancellation waits implemented. Raw/other sources and callback batches remain bounded; effectful early-stop and mixed native-byte pipelines delegate. | Implemented bounded contract |
+| Streams and lifecycle | On-demand Get-Content lines, native byte chains, native stdout-to-string cmdlet pipelines, bounded backpressure, output-failure latching and contained cancellation implemented. Object formatting into native stdin, alternating native/object/native groups and native-pipeline redirections remain excluded. | Implemented bounded contract |
 | Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. Full 634-case, 20-samples/backend warm-cache evidence is linked above. | Measurement published |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
@@ -133,7 +133,8 @@ The fast lane compares 26 deterministic native-only catalog cases against
 captured pwsh output, exit status and semantic filesystem effects. It does not
 locate, probe or start pwsh. Stale source/fixture metadata, missing captures,
 unexpected fallback and any exact mismatch fail rather than refreshing silently.
-It is a quick regression lane, not the entire compatibility suite.
+It also runs focused oracle-free decoder, binary-pipe, type-default and host
+checks. It is a quick regression lane, not the entire compatibility suite.
 
 Refresh references explicitly against pwsh 7.7.1:
 
@@ -199,7 +200,7 @@ and Write-Information remain outside the native subset.
 
 Direct native `.exe`/`.com` invocation supports known scalar arguments,
 including values retained in the session. Qualified string pipelines can feed
-one final native command:
+a native command or a consecutive group of native commands:
 
 ```powershell
 gc license.txt | more.com
@@ -214,9 +215,42 @@ uses bounded buffered UTF-8 string data with line terminators, with a
 backpressured pipe writer and normal early-consumer closure handling.
 Job containment and cancellation remain in force.
 
-Native-to-native byte pipelines, native output captured into assignments,
-native-to-cmdlet pipelines and object-to-native formatting are not implemented;
-they reject before effects rather than invent conversions or partially replay.
+Consecutive native commands use OS byte pipes without text conversion, so
+intermediate binary data is preserved. Native stdout can also become string
+records for supported cmdlets or assignment capture:
+
+```powershell
+cmd.exe /d /c echo native | findstr.exe native
+where.exe pwsh.exe | Select-Object -First 1
+$lines = cmd.exe /d /c echo captured
+$lines | Sort-Object
+```
+
+The string boundary requires the qualified UTF-8 output profile: an attached
+Windows console must use code page 65001; the no-console UTF-8 profile is also
+admitted. Other console encodings reject before effects. CR/LF/CRLF delimiters,
+empty lines, final partial lines, UTF-8 BOM data and malformed UTF-8 replacement
+follow the pinned PowerShell reference. Native stderr remains a separate raw
+byte stream, not success objects. CLIXML output fails explicitly at runtime
+without replaying native work.
+
+For a native chain, earlier stages finish before the final stage's records
+reach cmdlets, so callbacks see the correct `$LASTEXITCODE`. A bounded prefix
+buffer maintains that ordering while draining pipes; exceeding its budget
+fails explicitly instead of growing without limit. Where/ForEach/Select tails
+then pull decoded records incrementally; sorting, JSON
+and other supported batch tails retain bounded buffers and their existing
+value-domain restrictions. Positive `Select-Object -First` stops its native
+source; earlier native stages finish naturally first, matching PowerShell's
+completion and `$LASTEXITCODE` behavior. Cancellation still terminates the
+entire contained chain. A producer that never exits can therefore require
+cancellation even when a later cmdlet has enough records.
+
+Only one consecutive native group per pipeline is admitted. Alternating
+native-to-cmdlet-to-native pipelines, native-pipeline redirections/merged
+stderr, and object-to-native formatting reject before effects. Filesystem
+proofs are invalidated at the native boundary; an external program cannot
+silently invalidate a later listing's preflight snapshot.
 The `more` function spelling is qualified here only for the zero-argument
 Windows text-pipeline form; explicit `more.com` remains a native executable.
 
@@ -416,7 +450,8 @@ Get-Content line mode streams through Where/ForEach/Select tails and closes
 readers on early stop; large-source tests exercise that behavior under a smaller
 native memory budget. Raw content, other sources, individual callback output
 and selected-object formatting retain bounded buffers. Effectful callback
-interruption and mixed native-byte pipelines still delegate before effects.
+interruption remains outside the admitted callback subset. Native byte and
+native-to-string boundaries follow the separate contract above.
 Select-String includes direct-file, regex, raw/list/quiet and qualified Unicode
 forms without reading source file contents during classification. It does not
 silently substitute Rust regex for unrestricted .NET regex semantics.

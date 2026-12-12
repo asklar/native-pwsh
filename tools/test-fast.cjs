@@ -69,10 +69,13 @@ async function fast({ check = checkArtifact, execute = run, env = environment(),
         execute('cargo', ['test', '--lib', 'type_defaults_'], env),
         execute('cargo', ['test', '--test', 'session', 'clear_host_'], env),
         execute('cargo', ['test', '--test', 'host_output', 'host_output_without_oracle_'], env),
+        execute('cargo', ['test', '--lib', 'native_decoder_'], env),
+        execute('cargo', ['test', '--test', 'native_pipeline',
+            'native_byte_chains_preserve_binary_data_without_engine_text_buffering'], env),
     ]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw failed.reason;
-    log(`Fast lane passed: ${artifact.cases.length} captured catalog cases and filtered type_defaults_, clear_host_, host_output_without_oracle_ tests; no real pwsh required or resolved.`);
+    log(`Fast lane passed: ${artifact.cases.length} captured catalog cases and filtered type_defaults_, clear_host_, host_output_without_oracle_, native_decoder_, native_byte_chains_preserve_binary_data_without_engine_text_buffering tests; no real pwsh required or resolved.`);
 }
 
 module.exports = { root, artifactPath, sourceFingerprint, checkArtifact, environment, run, fast };
