@@ -80,6 +80,9 @@ macro_rules! cli {
 
 pub fn cases() -> &'static [Case] {
     &[
+        fallback!("native-argv-legacy-empty", "process:argument-boundaries", "'once' >> 'trace.txt'; cmd.exe /d /c echo ''"),
+        fallback!("native-argv-null", "process:argument-boundaries", "'once' >> 'trace.txt'; cmd.exe /d /c echo $null"),
+        fallback!("native-argv-stop-marker", "process:argument-boundaries", "'once' >> 'trace.txt'; cmd.exe /d /c echo '--%'"),
         native!("pipe-newline-continuation", "language:pipeline-grammar", "'once' >> 'trace.txt'; 'first','second' |\n Select-Object -First 1"),
         native!("pipe-comment-continuation", "language:pipeline-grammar", "'once' >> 'trace.txt'; 'first','second' | # continued\r\n # another comment\r\n Select-Object -First 1"),
         fallback!("pipe-empty-end", "language:pipeline-grammar", "'once' >> 'trace.txt'; Write-Output 'ready' |"),

@@ -87,6 +87,40 @@ fn required_grammar_semicolons_reject_before_effects_and_match_pwsh() {
 }
 
 #[test]
+fn powershell_specific_native_argument_forms_delegate_without_replay() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    for case in cases()
+        .iter()
+        .filter(|case| case.feature == "process:argument-boundaries")
+    {
+        let strict_fixture = support::FreshWorkingDirectory::new().unwrap();
+        let strict = run_source(
+            executable,
+            Some("native-only"),
+            case.source,
+            &strict_fixture,
+        );
+        assert_eq!(strict.status.code(), Some(65), "{}: {strict:?}", case.id);
+        assert!(strict.stdout.is_empty());
+        assert!(!strict_fixture.path().join("trace.txt").exists());
+        let actual = sandbox.run(executable, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &actual, &expected).unwrap();
+        assert_eq!(actual.exit_code, Some(0), "{}", case.id);
+        for observation in [&actual, &expected] {
+            assert_eq!(
+                observation.filesystem["work\\trace.txt"]["bytes"],
+                serde_json::json!(b"once\r\n".as_slice())
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_pipes_and_explicit_pipeline_binding_refuse_before_effects() {
     for source in [
         "'once' >> 'trace.txt'; Write-Output 'ready' |",

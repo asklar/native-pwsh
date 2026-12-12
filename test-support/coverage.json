@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 310, "native": 245, "fallback": 65 },
+  "counts": { "total": 313, "native": 245, "fallback": 68 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -203,6 +203,7 @@
     ]
   },
   "features": [
+    { "feature": "process:argument-boundaries", "nativeCases": [], "fallbackCases": ["native-argv-legacy-empty", "native-argv-null", "native-argv-stop-marker"] },
     { "feature": "language:pipeline-grammar", "nativeCases": ["pipe-newline-continuation", "pipe-comment-continuation"], "fallbackCases": ["pipe-empty-end", "pipe-empty-end-comment", "pipe-empty-semicolon", "pipe-empty-comment-semicolon", "pipe-empty-dead-branch", "pipe-explicit-write-output"] },
     { "feature": "integration:parity", "nativeCases": ["integration-json-types", "integration-json-regex-captures", "integration-json-where-regex", "integration-json-regex-roundtrip"], "fallbackCases": ["integration-selected-type-fallback"] },
     { "feature": "invocation:pwsh-options", "nativeCases": ["cli-command-full", "cli-command-short", "cli-command-case", "cli-command-tail", "cli-command-option-tail", "cli-command-repeated-switches", "cli-command-exit"], "fallbackCases": ["cli-fallback-source", "cli-fallback-output-format", "cli-fallback-encoded", "cli-fallback-file", "cli-fallback-stdin-source", "cli-fallback-missing-command", "cli-fallback-invalid-switch"] },
@@ -285,6 +286,12 @@
     { "feature": "Write-Output", "nativeCases": ["write-output", "write-output-array", "comparison-output-expression-context"], "fallbackCases": [] }
   ],
   "unsupportedGaps": [
+    {
+      "feature": "PowerShell-specific native argument binding",
+      "reason": "PowerShell Windows mode uses its legacy argument string for cmd/cscript/find/sqlcmd/wscript, where empty values differ from CRT argv. Null and stop-parsing marker semantics also differ. These cases delegate the complete original invocation before prefix effects, rather than passing incorrect literal arguments. Ordinary supported executable arguments retain the existing native path.",
+      "specification": ["src\\frontend.rs", "tests\\pipeline_grammar.rs", "PowerShell NativeCommandParameterBinder.cs and NativeCommandProcessor.cs"],
+      "fallbackCases": ["native-argv-legacy-empty", "native-argv-null", "native-argv-stop-marker"]
+    },
     {
       "feature": "invalid pipe elements and explicit Write-Output pipeline binding",
       "reason": "A pipe may continue across newlines/comments but not a semicolon. Incomplete/invalid pipeline syntax delegates before all source effects, including invalid dead branches. Explicit Write-Output InputObject combined with incoming pipeline data delegates to preserve pwsh binding errors; it is not silently treated as a valid replacement for that input.",
