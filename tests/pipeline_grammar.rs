@@ -12,6 +12,80 @@ use catalog::{cases, compare, Backend, Sandbox};
 use std::path::Path;
 use std::process::Command;
 
+fn run_source(
+    executable: &Path,
+    mode: Option<&str>,
+    source: &str,
+    fixture: &support::FreshWorkingDirectory,
+) -> std::process::Output {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(fixture.path())
+        .env("TEMP", fixture.path())
+        .env("TMP", fixture.path())
+        .env("PSModuleAnalysisCachePath", fixture.path().join("NUL"))
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+    if let Some(mode) = mode {
+        command
+            .args(["-mode", mode, "--fallback-pwsh"])
+            .arg(std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle"));
+    }
+    command
+        .args(["-NoLogo", "-nop", "-noni", "-Command", source])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn required_grammar_semicolons_reject_before_effects_and_match_pwsh() {
+    let native = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    for tail in [
+        "if($true); {'body'}",
+        "if($false){'first'} elseif($true); {'second'}",
+        "if($false){'first'} else; {'second'}",
+        "foreach($value in @('body')); {$value}",
+        "$value=@{Name=;'body'}",
+        "$value=;'body'",
+        "Write-Output 'first',;'second'",
+        "'first',;'second'",
+        "1 +; 2",
+        "(;'body')",
+        "$value=@{\n;Name='body'}",
+        "if($false){$value=;\n'body'}",
+    ] {
+        let fixture = support::FreshWorkingDirectory::new().unwrap();
+        let source = format!("'once' >> 'trace.txt'; {tail}");
+        let strict = run_source(native, Some("native-only"), &source, &fixture);
+        assert_eq!(strict.status.code(), Some(65), "{tail}: {strict:?}");
+        assert!(strict.stdout.is_empty(), "{tail}");
+        assert!(!fixture.path().join("trace.txt").exists(), "{tail}");
+        let actual = run_source(native, Some("auto"), &source, &fixture);
+        let expected = run_source(Path::new(&oracle), None, &source, &fixture);
+        assert_eq!(actual.status.code(), expected.status.code(), "{tail}");
+        assert_eq!(actual.stdout, expected.stdout, "{tail}");
+        assert_eq!(actual.stderr, expected.stderr, "{tail}");
+        assert!(!fixture.path().join("trace.txt").exists(), "{tail}");
+    }
+    for source in [
+        "if($false)\n{'first'}\nelse\n{'second'}",
+        "foreach($value in @('first','second'))\n{$value}",
+        "$value=\n1 +\n2; $value",
+        "Write-Output 'first',\n'second'",
+        "(\n'body')",
+        "$value=@{\nName=\n'body'}; $value.Name",
+    ] {
+        let fixture = support::FreshWorkingDirectory::new().unwrap();
+        let actual = run_source(native, Some("native-only"), source, &fixture);
+        let expected = run_source(Path::new(&oracle), None, source, &fixture);
+        assert_eq!(actual.status.code(), Some(0), "{source}: {actual:?}");
+        assert_eq!(actual.status.code(), expected.status.code(), "{source}");
+        assert_eq!(actual.stdout, expected.stdout, "{source}");
+        assert_eq!(actual.stderr, expected.stderr, "{source}");
+    }
+}
+
 #[test]
 fn malformed_pipes_and_explicit_pipeline_binding_refuse_before_effects() {
     for source in [
