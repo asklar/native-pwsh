@@ -16,22 +16,27 @@ PowerShell behavior.
 
 | Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
 |---|---:|---:|---:|---:|
-| Native execution | 160 | 20 | 173.7 ms | 1,256.6 ms |
-| Fallback to pwsh | 24 | 20 | 1,890.9 ms | 1,681.4 ms |
+| Native execution | 538 | 20 | 68.3 ms | 468.4 ms |
+| Fallback to pwsh | 96 | 20 | 659.0 ms | 574.2 ms |
 
-Native cases were **7.23 times faster** by this aggregate. Values are equally
+Native cases were **6.86 times faster** by this aggregate. Fallback added
+**84.8 ms (14.8%)**. Values are equally
 weighted means of per-case median launch-through-completion times, including
-harness overhead. All 184 cases passed; 3,680 timed samples per backend.
+harness overhead. All 634 cases passed; **12,680 timed samples per backend**.
 
-Measured revision: [`5ac4c51`](https://github.com/asklar/native-pwsh/commit/5ac4c51998f3dcda8af718fba019eb6694d56f88).
-Oracle: pwsh 7.7.1, Windows x64, en-US; freshly seeded TEMP fixtures, warm OS
-caches and persistent module-analysis-cache reuse disabled. Parallel
-development shared the host during part of this run. These are synthetic
-command measurements, not real-agent workload weights or pure startup times.
+Measured engine/harness revision:
+[`6311e05`](https://github.com/asklar/native-pwsh/commit/6311e05ecfaa6bc08ead571218eaee042fdd0db4).
+Oracle: pwsh 7.7.1, Windows x64, en-US; freshly seeded TEMP fixtures, OS
+filesystem caches not flushed, and a persisted owned module-analysis cache
+shared by both backends. Local development lanes were idle; ambient shared-host load was
+uncontrolled. All source and executable input hashes were unchanged.
+These are synthetic command measurements, not real-agent workload weights or
+pure startup times.
 
-These numbers refer only to the linked measured revision. A new complete run
-of the current implementation will replace this table after qualification
-and builds/tests finish.
+The [complete per-case report](benchmarks/windows-x64-6311e05-warm-20.json)
+contains raw samples, per-case p95 values, timing components and build identity.
+Download the [preloaded offline viewer](benchmarks/windows-x64-6311e05-warm-20.html)
+and open it locally to explore the results without a server or upload.
 
 Generate an evidence-linked Markdown summary from a completed report with
 `node tools\benchmark-summary.cjs report.json identity.json`. The command
@@ -88,7 +93,7 @@ only an actual successful test run is evidence it passes.
 | Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Implemented bounded contract |
 | Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Implemented bounded contract |
 | Streams and lifecycle | On-demand Get-Content line reading through object transforms, bounded backpressure, output-failure latching, correct redirection scope/order and signalled child/cancellation waits implemented. Raw/other sources and callback batches remain bounded; effectful early-stop and mixed native-byte pipelines delegate. | Implemented bounded contract |
-| Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. | Fresh full measurement pending |
+| Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. Full 634-case, 20-samples/backend warm-cache evidence is linked above. | Measurement published |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
 | Distribution and platforms | Versioned local artifact packaging records revision/compiler/hash and dependency notices; signed distribution, broader Windows cultures/architectures and portable backends remain. | Local packaging; production distribution gated |
