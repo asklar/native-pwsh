@@ -24,7 +24,6 @@ fn nested_dead_and_state_dependent_operators_reject_before_effects() {
     for tail in [
         "if ($false) { 'a' -match '(?=a)' }",
         "@('a') | Where-Object { if ($false) { $_ -match '(?i)a' }; $true }",
-        "& { 'a' -is [version] }",
         "& { 'a' -is [decimal] }",
         "'a' -match 'b'; $Matches[0]",
         "$false -and ('a' -match 'a'); $Matches[0]",
@@ -39,7 +38,6 @@ fn nested_dead_and_state_dependent_operators_reject_before_effects() {
         "'a' -match 'a' | Select-Object -First 1",
         "@('first','second') | ForEach-Object { if ($_ -eq 'second') { $Matches[0] }; return; 'a' -match 'a' }",
         "@() | Where-Object Name -Match '(?=a)'",
-        "@() | Where-Object Name -Is [version]",
         "@() | Where-Object Name -Is [decimal]",
         "@() -match '(?=a)'",
         "Set-Content -LiteralPath 'new.txt' -Value $Matches[0] -NoNewline:('a' -match 'a')",
@@ -50,6 +48,20 @@ fn nested_dead_and_state_dependent_operators_reject_before_effects() {
         assert_eq!(result.status.code(), Some(65), "{tail}: {:?}", result);
         assert!(result.stdout.is_empty(), "{tail}");
         assert!(!fixture.path().join("trace.txt").exists(), "{tail}");
+    }
+}
+
+#[test]
+fn supported_version_predicates_are_native_in_nested_and_empty_pipelines() {
+    for (source, expected) in [
+        ("& { 'a' -is [version] }", b"False\r\n".as_slice()),
+        ("@() | Where-Object Name -Is [version]", b"".as_slice()),
+    ] {
+        let fixture = support::FreshWorkingDirectory::new().unwrap();
+        let result = native(source, "native-only", &fixture);
+        assert_eq!(result.status.code(), Some(0), "{source}: {result:?}");
+        assert_eq!(result.stdout, expected, "{source}");
+        assert!(result.stderr.is_empty(), "{source}");
     }
 }
 
