@@ -76,23 +76,6 @@ fn require_host() {
         "x86_64",
         "capture profile requires x64"
     );
-    for (name, value) in [("TERM", "dumb"), ("NO_COLOR", "1")] {
-        assert_eq!(
-            std::env::var(name).as_deref(),
-            Ok(value),
-            "use tools\\test-fast.cjs"
-        );
-    }
-    for name in [
-        "DOTNET_SYSTEM_GLOBALIZATION_USENLS",
-        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT",
-    ] {
-        assert!(
-            !std::env::var(name)
-                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
-            "capture profile requires ICU"
-        );
-    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetUserDefaultLocaleName(name: *mut u16, count: i32) -> i32;
@@ -194,6 +177,7 @@ fn captured_native_cases_match_exact_references_without_oracle() {
     let value = read_artifact();
     validate(&value).unwrap();
     let mut sandbox = Sandbox::without_oracle().unwrap();
+    sandbox.use_captured_profile();
     for (case, record) in selected()
         .into_iter()
         .zip(value["cases"].as_array().unwrap())
@@ -306,6 +290,7 @@ fn captured_refresh() {
     assert_eq!(identity["Framework"], ".NET 11.0.1");
     assert_eq!(identity["Culture"], "en-US");
     let mut sandbox = Sandbox::new().unwrap();
+    sandbox.use_captured_profile();
     let mut records = Vec::new();
     for case in selected() {
         let expected = sandbox

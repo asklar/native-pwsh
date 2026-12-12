@@ -5,9 +5,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { artifactPath, sourceFingerprint, checkArtifact, environment, fast, run } = require('./test-fast.cjs');
+const path = require('node:path');
+const { root, artifactPath, sourceFingerprint, checkArtifact, environment, fast, run } = require('./test-fast.cjs');
 const { options, refresh } = require('./capture-references.cjs');
 const { EventEmitter } = require('node:events');
+
+test('fast build target is checkout-local unless explicitly overridden', () => {
+    assert.equal(environment({}).CARGO_TARGET_DIR,path.join(root,'target','fast'));
+    assert.equal(environment({CARGO_TARGET_DIR:'C:\\owned\\target'}).CARGO_TARGET_DIR,'C:\\owned\\target');
+});
 
 test('committed synthetic references have current source/fixture fingerprint', () => {
     const artifact = checkArtifact();

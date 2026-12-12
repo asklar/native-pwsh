@@ -4,7 +4,6 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
 const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
@@ -37,8 +36,7 @@ function checkArtifact(read = fs.readFileSync) {
 function environment(base = process.env) {
     return {
         ...base,
-        CARGO_TARGET_DIR: base.CARGO_TARGET_DIR || path.join(os.homedir(), '.copilot',
-            'session-state', '04adab1a-8b17-4658-ad21-d50f1fd7e839', 'files', 'capture-tests-build'),
+        CARGO_TARGET_DIR: base.CARGO_TARGET_DIR || path.join(root, 'target', 'fast'),
         TERM: 'dumb',
         NO_COLOR: '1',
         DOTNET_SYSTEM_GLOBALIZATION_USENLS: '0',
@@ -81,7 +79,7 @@ async function fast({ check = checkArtifact, execute = run, env = environment(),
 module.exports = { root, artifactPath, sourceFingerprint, checkArtifact, environment, run, fast };
 if (require.main === module) {
     if (process.argv.length !== 2) {
-        console.error('Usage: node tools\\test-fast.cjs (CARGO_TARGET_DIR may override the isolated C: build directory)');
+        console.error('Usage: node tools\\test-fast.cjs (CARGO_TARGET_DIR may override target\\fast)');
         process.exitCode = 1;
     } else {
         fast().catch(error => { console.error(error.message); process.exitCode = 1; });

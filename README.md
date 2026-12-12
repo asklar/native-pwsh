@@ -71,7 +71,7 @@ current-pipeline-object behavior: cmdlets must not invent separate semantics
 for an operator merely because it appears inside `Where-Object`.
 
 The current catalog contains **634 paired synthetic workloads**
-(538 required native-only, 96 explicit fallback), including composed functions,
+(539 required native-only, 95 explicit fallback), including composed functions,
 filesystem/search, JSON/warnings, numeric types and Windows cancellation/cleanup.
 Whole-suite and focused parser/argument-boundary qualification have passed.
 The benchmark still verifies every recorded invocation's output, status and
@@ -82,6 +82,10 @@ percentage of agent work.
 The [case-linked support matrix](test-support/coverage.json) gives exact forms,
 restrictions and reference case IDs. A native row declares a required route;
 only an actual successful test run is evidence it passes.
+
+The unchanged historical Version-predicate case now requires native execution.
+The benchmark above retains its original revision's 538/96 route split; it has
+not been relabelled or recomputed using the current catalog routes.
 
 ### Remaining work and order
 

@@ -750,7 +750,7 @@ pub fn cases() -> &'static [Case] {
         fallback!("fallback-regex-operand-mutation", "language:regex", "'once' >> 'trace.txt'; $x='é'; $x -cmatch $($x='a'; '.')"),
         native!("fallback-type-int-provenance", "language:types", "'once' >> 'trace.txt'; 1 -is [long]"),
         native!("fallback-type-unknown-clr", "language:types", "'once' >> 'trace.txt'; 'x' -is [datetime]"),
-        fallback!("fallback-type-unimplemented-clr", "language:types", "'once' >> 'trace.txt'; 'x' -is [version]"),
+        native!("fallback-type-unimplemented-clr", "language:types", "'once' >> 'trace.txt'; 'x' -is [version]"),
         native!("fallback-where-presence-set", "Where-Object", "'once' >> 'trace.txt'; @(@{Name='missing'},@{Name='present';Enabled=$true}) | Where-Object -Not -Property Enabled | Select-Object -ExpandProperty Name"),
         native!("redirection-append", "language:redirection", "'first' > 'redirect.txt'; 'second' >> 'redirect.txt'; Get-Content 'redirect.txt' -Raw"),
         native!("redirection-object", "language:redirection", "Get-Item 'alpha.txt' > 'table.txt'; Get-Content 'table.txt' -Raw"),
@@ -814,6 +814,18 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    #[allow(dead_code)]
+    pub fn use_captured_profile(&mut self) {
+        for (name, value) in [
+            ("TERM", "dumb"),
+            ("NO_COLOR", "1"),
+            ("DOTNET_SYSTEM_GLOBALIZATION_USENLS", "0"),
+            ("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "0"),
+        ] {
+            self.environment.insert(name.into(), value.into());
+        }
+    }
+
     fn reject_native_before_effects(&mut self, executable: &Path, case: &Case) -> io::Result<()> {
         if case.route != ExpectedRoute::Fallback
             || !cases()

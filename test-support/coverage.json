@@ -1,7 +1,7 @@
 {
   "schema": "native-pwsh-behavioral-coverage-v1",
   "scope": "Fixed synthetic differential cases, not real-user workload coverage, agent counts, development phases, or a claim of full PowerShell compatibility.",
-  "counts": { "total": 634, "native": 538, "fallback": 96 },
+  "counts": { "total": 634, "native": 539, "fallback": 95 },
   "invocationOptions": {
     "native": "-Command/-c and unambiguous case-insensitive prefixes, -NoProfile/-nop, -NonInteractive/-noni and -NoLogo/-nol. Command consumes the entire remaining argument tail joined with spaces. Native extensions precede the command.",
     "fallback": "Profile-enabled, file, stdin-source, encoded-command and unsupported host options preserve original pwsh argv without injecting no-profile/noninteractive flags. Unknown options retain real pwsh diagnostics.",
@@ -284,8 +284,8 @@
     { "feature": "language:status", "nativeCases": ["success-status"], "fallbackCases": [] },
     {
       "feature": "language:types",
-      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach", "fallback-type-int-provenance", "fallback-type-unknown-clr"],
-      "fallbackCases": ["fallback-type-unimplemented-clr"]
+      "nativeCases": ["type-primitive-aliases", "type-container-identity", "type-wide-integers", "type-assignment-if-foreach", "fallback-type-int-provenance", "fallback-type-unknown-clr", "fallback-type-unimplemented-clr"],
+      "fallbackCases": []
     },
     { "feature": "language:variables", "nativeCases": ["variables-case-insensitive"], "fallbackCases": [] },
     {
@@ -414,9 +414,9 @@
     },
     {
       "feature": "closed-model type provenance",
-      "reason": "Explicit Int32/Int64/UInt64 variants preserve equal-valued literal/count, JSON/file-length and MatchInfo line-number provenance through arithmetic, projections and serialization. DateTime now has a closed representation. Historical int-provenance and DateTime sources require native execution; a separate Version predicate proves other CLR identities still delegate before effects.",
+      "reason": "Explicit Int32/Int64/UInt64 variants preserve equal-valued literal/count, JSON/file-length and MatchInfo line-number provenance through arithmetic, projections and serialization. DateTime and Version now have closed representations. Historical int-provenance, DateTime and Version sources require native execution with unchanged source and retained historical IDs. Other CLR identities such as Decimal still delegate before effects.",
       "specification": ["src\\operators.rs", "src\\frontend.rs", "src\\model.rs"],
-      "fallbackCases": ["fallback-type-unimplemented-clr", "stats-unknown-clr-boundary"]
+      "fallbackCases": ["stats-unknown-clr-boundary"]
     },
     {
       "feature": "membership domains and coercions",
