@@ -29,10 +29,9 @@ caches and persistent module-analysis-cache reuse disabled. Parallel
 development shared the host during part of this run. These are synthetic
 command measurements, not real-agent workload weights or pure startup times.
 
-The current implementation is newer than this measured revision. Its
-302-case one-sample run qualifies correctness, not latency distributions.
-The next full benchmark will replace this table after the integrated v1
-implementation passes qualification and builds/tests finish.
+These numbers refer only to the linked measured revision. A new complete run
+of the current implementation will replace this table after qualification
+and builds/tests finish.
 
 Generate an evidence-linked Markdown summary from a completed report with
 `node tools\benchmark-summary.cjs report.json identity.json`. The command
@@ -63,11 +62,12 @@ The common evaluator owns operators, scope, cardinality, error/status and
 current-pipeline-object behavior: cmdlets must not invent separate semantics
 for an operator merely because it appears inside `Where-Object`.
 
-The current integration catalog contains **631 paired synthetic workloads**
-(538 required native-only, 93 explicit fallback), including composed functions,
+The current catalog contains **634 paired synthetic workloads**
+(538 required native-only, 96 explicit fallback), including composed functions,
 filesystem/search, JSON/warnings, numeric types and Windows cancellation/cleanup.
-Whole-suite qualification for this integrated checkpoint is in progress;
-declared cases are not a claim that an uncompleted run passed.
+Whole-suite and focused parser/argument-boundary qualification have passed.
+The benchmark still verifies every recorded invocation's output, status and
+semantic filesystem effects before accepting its timing.
 The private-console test explicitly launches its intentionally ignored helper.
 These counts do not establish complete cmdlet parameter coverage or an observed
 percentage of agent work.
@@ -79,12 +79,12 @@ only an actual successful test run is evidence it passes.
 
 | Track | Current gap / next deliverable | State |
 |---|---|---|
-| Filesystem | Provider Unicode/escaped wildcards, intermediate/recursive ordering, Filter/Depth/Include/Exclude, path arrays and wildcard Set-Location implemented. Advanced attributes/common parameters and link following remain outside the admitted subset. | Integrated; final qualification |
-| JSON | Ordered AsHashtable, Unicode/case/empty keys, finite Double/BigInteger/dates/DateKind, runtime config members/default serialization and separate truncation warnings implemented. General CLR adaptation and unordered multi-key hashtable serialization remain excluded. | Integrated; final qualification |
-| Operators and binding | Shared regex/captures, presence/Not, explicit integer-width/Double/JSON type identities and standalone InputObject forms implemented. Unqualified .NET regex/culture/CLR domains and unsupported binding combinations still delegate. | Integrated; final qualification |
-| Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Integrated; final qualification |
-| Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Integrated; final qualification |
-| Streams and lifecycle | On-demand Get-Content line reading through object transforms, bounded backpressure, output-failure latching, correct redirection scope/order and signalled child/cancellation waits implemented. Raw/other sources and callback batches remain bounded; effectful early-stop and mixed native-byte pipelines delegate. | Integrated; final qualification |
+| Filesystem | Provider Unicode/escaped wildcards, intermediate/recursive ordering, Filter/Depth/Include/Exclude, path arrays and wildcard Set-Location implemented. Advanced attributes/common parameters and link following remain outside the admitted subset. | Implemented bounded contract |
+| JSON | Ordered AsHashtable, Unicode/case/empty keys, finite Double/BigInteger/dates/DateKind, runtime config members/default serialization and separate truncation warnings implemented. General CLR adaptation and unordered multi-key hashtable serialization remain excluded. | Implemented bounded contract |
+| Operators and binding | Shared regex/captures, presence/Not, explicit integer-width/Double/JSON type identities and standalone InputObject forms implemented. Unqualified .NET regex/culture/CLR domains and unsupported binding combinations still delegate. | Implemented bounded contract |
+| Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Implemented bounded contract |
+| Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Implemented bounded contract |
+| Streams and lifecycle | On-demand Get-Content line reading through object transforms, bounded backpressure, output-failure latching, correct redirection scope/order and signalled child/cancellation waits implemented. Raw/other sources and callback batches remain bounded; effectful early-stop and mixed native-byte pipelines delegate. | Implemented bounded contract |
 | Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. | Fresh full measurement pending |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
