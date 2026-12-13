@@ -149,7 +149,36 @@ fn private_console_profile_helper() {
         "pin the actual reference version explicitly if this host uses another build"
     );
 
-    let native = PathBuf::from(env!("CARGO_BIN_EXE_native-pwsh"));
+    let metadata = Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--format-version",
+            "1",
+            "--no-deps",
+        ])
+        .output()
+        .unwrap();
+    assert!(metadata.status.success(), "{metadata:?}");
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let bundle = PathBuf::from(metadata["target_directory"].as_str().unwrap()).join(profile);
+    let native = bundle.join("native-pwsh.exe");
+    assert!(
+        bundle.join("native_pwsh_repl.dll").is_file(),
+        "run cargo build --workspace before private REPL qualification"
+    );
+    assert_eq!(
+        std::fs::read(&native).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_native-pwsh")).unwrap(),
+        "workspace bundle contains a stale executable"
+    );
     let mut profiles = Vec::new();
     for (index, width) in [80i16, 240].into_iter().enumerate() {
         console.set_width(width);

@@ -33,6 +33,8 @@ function packageRelease(root, destination) {
   const cargoMetadata = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked"]));
   const exe = path.join(cargoMetadata.target_directory, "release", "native-pwsh.exe");
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(exe)).digest("hex");
+  const editor = path.join(cargoMetadata.target_directory, "release", "native_pwsh_repl.dll");
+  const editorSHA256 = crypto.createHash("sha256").update(fs.readFileSync(editor)).digest("hex");
   const dependencies = cargoMetadata.packages
     .filter(package => package.source)
     .map(package => {
@@ -60,6 +62,7 @@ function packageRelease(root, destination) {
     platform: process.platform, architecture: process.arch,
     rust: command("rustc", ["--version"]), cargo: command("cargo", ["--version"]),
     executable: "native-pwsh.exe", sha256,
+    interactiveComponent: { file: "native_pwsh_repl.dll", sha256: editorSHA256, loading: "Interactive-only; not loaded by command invocations" },
     signing: "Unsigned local development artifact; not a signed production distribution.",
     qualification: "Packaging does not run tests. Use the recorded conformance and benchmark evidence for this exact revision.",
     notices: ["LICENSE.txt", "third-party-notices.json", "third-party"]
@@ -68,7 +71,7 @@ function packageRelease(root, destination) {
   fs.mkdirSync(destination);
   try {
     for (const [source, target] of [
-      [exe, "native-pwsh.exe"], [path.join(root, "README.md"), "README.md"],
+      [exe, "native-pwsh.exe"], [editor, "native_pwsh_repl.dll"], [path.join(root, "README.md"), "README.md"],
       [path.join(root, "LICENSE.txt"), "LICENSE.txt"],
       [path.join(root, "Cargo.lock"), "Cargo.lock"],
       [path.join(root, "test-support", "coverage.json"), "coverage.json"],

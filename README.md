@@ -150,14 +150,15 @@ node tools\capture-references.cjs --overwrite --oracle (Get-Command pwsh).Source
 ```
 
 Only the selected fixed synthetic cases are captured. The complete live
-`cargo test` suite remains available; process, host and runtime-sensitive
+`cargo build --workspace` followed by `cargo test --workspace` runs the full
+suite; process, host and runtime-sensitive
 differential checks still use a real pinned oracle.
 
 Manual Windows qualification also runs a separate, dedicated-guest
 noninteractive performance job. It compares exact archived current and main
 release builds, plus a matched current build with only the REPL
 import/module/interactive dispatch removed. Each archive retains its own
-release profile. The predefined 3,456-launch comparison records exact outputs,
+release profile. The predefined 13,824-launch comparison records exact outputs,
 CPU/cycles, process lifetime, spawn time, faults and memory alongside medians
 and p95s; source/binary hashes, raw samples and signed confidence intervals are
 retained as workflow artifacts.
@@ -173,6 +174,11 @@ evidence or real-workload coverage.
 
 Run `native-pwsh.exe` without a command or file from a terminal to start the
 REPL. It uses no profiles and never falls back to pwsh, even in auto mode.
+On Windows the editor is in the adjacent native `native_pwsh_repl.dll`,
+loaded only after interactive routing. Command invocations neither load nor
+require this component, so editor code and dependencies are absent from their
+image. Keep the executable and editor DLL together when distributing the REPL;
+the executable remains the only user-facing entrypoint.
 Variables, admitted static functions, cwd, environment, `$?` and
 `$LASTEXITCODE` survive between submissions:
 
@@ -516,7 +522,8 @@ Host policy integration and production deployment require separate qualification
 For an explicitly unsigned local artifact, run
 `node tools\package-release.cjs <new-directory-outside-checkout>` from a clean
 committed revision. It uses `cargo build --release --locked` and includes the
-executable, source revision/compiler/hash identity, compatibility inventory,
+executable and interactive-only editor DLL, their hashes, source
+revision/compiler identity, compatibility inventory,
 viewer, lockfile and dependency license notices. It never overwrites an
 existing destination or publishes a release. This is a traceable local package,
 not proof of bit-for-bit reproducible builds or signed production readiness.

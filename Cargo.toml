@@ -7,6 +7,11 @@ license = "MIT"
 publish = false
 description = "Experimental native PowerShell subset with whole-invocation fallback"
 
+[workspace]
+members = ["repl"]
+default-members = [".", "repl"]
+resolver = "2"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -16,6 +21,8 @@ serde = "1"
 regex = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(not(windows))'.dependencies]
 rustyline = { version = "19", default-features = false }
 
 [lib]

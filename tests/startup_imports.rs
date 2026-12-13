@@ -3,6 +3,8 @@
 
 #![cfg(all(windows, target_env = "msvc"))]
 
+mod support;
+
 #[test]
 fn clipboard_dependencies_are_not_eager_one_shot_imports() {
     let data = std::fs::read(env!("CARGO_BIN_EXE_native-pwsh")).unwrap();
@@ -31,9 +33,35 @@ fn clipboard_dependencies_are_not_eager_one_shot_imports() {
             .unwrap()
             .to_ascii_lowercase();
         assert!(
-            !matches!(name.as_str(), "user32.dll" | "advapi32.dll"),
+            !matches!(
+                name.as_str(),
+                "user32.dll" | "advapi32.dll" | "native_pwsh_repl.dll"
+            ),
             "interactive DLL loaded eagerly: {name}"
         );
         entry += 20;
+    }
+}
+
+#[test]
+fn command_mode_works_without_loading_an_adjacent_editor_component() {
+    let fixture = support::FreshWorkingDirectory::new().unwrap();
+    let root = fixture.path();
+    let executable = root.join("native-pwsh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_native-pwsh"), &executable).unwrap();
+    for invalid_component in [false, true] {
+        if invalid_component {
+            std::fs::write(root.join("native_pwsh_repl.dll"), b"not a PE image").unwrap();
+        }
+        let output = std::process::Command::new(&executable)
+            .current_dir(root)
+            .env("TEMP", root)
+            .env("TMP", root)
+            .args(["--mode", "native-only", "-nop", "-noni", "-c", "'ready'"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"ready\r\n");
+        assert!(output.stderr.is_empty(), "{output:?}");
     }
 }

@@ -175,12 +175,12 @@ fn explain_metadata(
 
 fn run(options: Options) -> Result<i32, EngineError> {
     let _invocation = process::PhaseTimer::start("invocation");
+    if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {
+        return repl::run(options.no_logo);
+    }
     let initialization = process::PhaseTimer::start("context");
     let mut context = Context::current()?;
     drop(initialization);
-    if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {
-        return repl::run(context, options.no_logo);
-    }
     let cancellation = process::PhaseTimer::start("console.install");
     #[cfg(windows)]
     let _console = native_pwsh::process::ConsoleCancellation::install(&context)?;

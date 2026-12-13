@@ -28,10 +28,10 @@ function samples(delta = 0) {
         }
     return result;
 }
-test('declared serial plan has exactly3456 retained launches and balanced positions/permutations', () => {
-    assert.equal(DESIGN.epochs * DESIGN.rounds * BACKENDS.length * CASES.length, 3456);
+test('declared serial plan has exactly13824 retained launches and balanced positions/permutations', () => {
+    assert.equal(DESIGN.epochs * DESIGN.rounds * BACKENDS.length * CASES.length, 13824);
     const orders = schedule(randomizer(DESIGN.seed));
-    assert.equal(orders.length, 96);
+    assert.equal(orders.length, DESIGN.rounds);
     const counts = new Map(), positions = new Map();
     for (const order of orders) {
         assert.deepEqual([...order].sort(), [...BACKENDS].sort());
@@ -41,8 +41,8 @@ test('declared serial plan has exactly3456 retained launches and balanced positi
         }
     }
     assert.equal(counts.size, 6);
-    assert.ok([...counts.values()].every(n => n === 16));
-    assert.ok([...positions.values()].every(n => n === 32));
+    assert.ok([...counts.values()].every(n => n === DESIGN.rounds / 6));
+    assert.ok([...positions.values()].every(n => n === DESIGN.rounds / 3));
 });
 test('exact64bit counters use bounded BigInt subtraction and retain measured zeroCPU', () => {
     const value = validateObservation(counters(CASES[0]), CASES[0]);
@@ -79,7 +79,7 @@ test('child inherits necessary environment but artifact profile is an explicit s
 test('matched control removes only exactREPL import/module/dispatch, includingCRLF; ambiguous patterns fail', () => {
     const source = "use std::io::{IsTerminal, Write};\nmod repl;\n\n"
         + "fn noninteractive() {}\n    if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {\n"
-        + "        return repl::run(context, options.no_logo);\n    }\nfn engine() {}\n";
+        + "        return repl::run(options.no_logo);\n    }\nfn engine() {}\n";
     const expected = 'use std::io::Write;\nfn noninteractive() {}\nfn engine() {}\n';
     assert.equal(controlSource(source), expected);
     assert.equal(controlSource(source.replace(/\n/g, '\r\n')), expected.replace(/\n/g, '\r\n'));

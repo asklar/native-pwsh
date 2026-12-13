@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const DESIGN = Object.freeze({ epochs: 3, rounds: 96, warmups: 5, bootstrap: 10000, seed: 0x3456c1 });
+const DESIGN = Object.freeze({ epochs: 3, rounds: 384, warmups: 5, bootstrap: 10000, seed: 0x13824c1 });
 const BACKENDS = Object.freeze(['current', 'main', 'control']);
 const CASES = Object.freeze([
     { id: 'literal', command: "'ready'", stdout: 'ready\r\n' },
@@ -63,7 +63,7 @@ function controlSource(source) {
         ['use std::io::{IsTerminal, Write};', 'use std::io::Write;'],
         [`mod repl;${eol}${eol}`, ''],
         [`    if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {${eol}`
-            + `        return repl::run(context, options.no_logo);${eol}    }${eol}`, ''],
+            + `        return repl::run(options.no_logo);${eol}    }${eol}`, ''],
     ];
     for (const [before, after] of replacements) {
         if (source.split(before).length !== 2) throw new Error('REPL control source pattern missing or ambiguous');
@@ -155,7 +155,7 @@ function shuffle(input, random) {
 function schedule(random) {
     const permutations = BACKENDS.flatMap(a => BACKENDS.filter(b => b !== a)
         .map(b => [a, b, BACKENDS.find(c => c !== a && c !== b)]));
-    return shuffle(Array.from({ length: 16 }, () => shuffle(permutations, random)).flat(), random);
+    return shuffle(Array.from({ length: DESIGN.rounds / permutations.length }, () => shuffle(permutations, random)).flat(), random);
 }
 function host() {
     return { platform: os.platform(), release: os.release(), arch: os.arch(), node: process.version,
@@ -336,9 +336,11 @@ function run(out, qualify) {
         metadata.retained = rows(path.join(out, rawFile)).length;
         write(out, qualify ? 'qualification.json' : 'metadata.json', metadata);
     }
-    if (metadata.retained !== (qualify ? 12 : 3456)) throw new Error('Retained sample count differs');
+    const retained = DESIGN.epochs * DESIGN.rounds * BACKENDS.length * CASES.length;
+    const warmups = DESIGN.epochs * DESIGN.warmups * BACKENDS.length * CASES.length;
+    if (metadata.retained !== (qualify ? 12 : retained)) throw new Error('Retained sample count differs');
     if (!qualify) {
-    if (rows(path.join(out, 'warmups.jsonl')).length !== 180 || rows(path.join(out, 'attempts.jsonl')).length !== 3636)
+    if (rows(path.join(out, 'warmups.jsonl')).length !== warmups || rows(path.join(out, 'attempts.jsonl')).length !== retained + warmups)
         throw new Error('Warmup/attempt count differs');
         const summary = analyze(rows(path.join(out, rawFile)));
         summary.provenance = { revisions: manifest.revisions, binaries: manifest.binaries,

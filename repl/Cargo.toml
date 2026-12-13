@@ -1,0 +1,16 @@
+[package]
+name = "native-pwsh-repl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+description = "Interactive-only native editor component for native-pwsh"
+
+[lib]
+name = "native_pwsh_repl"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+native-pwsh = { path = ".." }
+rustyline = { version = "19", default-features = false }

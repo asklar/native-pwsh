@@ -16,6 +16,7 @@ function fixture(dirty = false, missingNotice = false, dependency = {}, external
     fs.mkdirSync(path.join(repo, directory));
   for (const [file, text] of [
     ["Cargo.toml", 'version = "0.1.0"\n'], ["target/release/native-pwsh.exe", "fixture binary"],
+    ["target/release/native_pwsh_repl.dll", "fixture editor"],
     ["README.md", "fixture readme"], ["LICENSE.txt", "fixture project license"], ["Cargo.lock", "fixture lock"],
     ["test-support/coverage.json", "{}"], ["tools/benchmark-viewer.html", "<html></html>"],
     ["dependency/Cargo.toml", ""]
@@ -24,6 +25,7 @@ function fixture(dirty = false, missingNotice = false, dependency = {}, external
   if (externalTarget) {
     fs.mkdirSync(path.join(target, "release"), { recursive: true });
     fs.writeFileSync(path.join(target, "release", "native-pwsh.exe"), "selected target binary");
+    fs.writeFileSync(path.join(target, "release", "native_pwsh_repl.dll"), "selected target editor");
   }
   if (!missingNotice) fs.writeFileSync(path.join(repo, "dependency", "LICENSE-MIT"), "preserve dependency notice");
   const source = fs.readFileSync(path.join(__dirname, "package-release.cjs"), "utf8");
@@ -54,6 +56,17 @@ test("package uses Cargo's actual target directory instead of a stale checkout b
     const metadata = f.packageRelease(f.repo, destination);
     assert.equal(fs.readFileSync(path.join(destination, "native-pwsh.exe"), "utf8"), "selected target binary");
     assert.equal(metadata.sha256, crypto.createHash("sha256").update("selected target binary").digest("hex"));
+    assert.equal(fs.readFileSync(path.join(destination, "native_pwsh_repl.dll"), "utf8"), "selected target editor");
+    assert.equal(metadata.interactiveComponent.sha256, crypto.createHash("sha256").update("selected target editor").digest("hex"));
+  } finally { f.cleanup(); }
+});
+test("incomplete command/editor bundles cannot produce a successful package", () => {
+  const f = fixture();
+  try {
+    fs.unlinkSync(path.join(f.repo, "target", "release", "native_pwsh_repl.dll"));
+    const destination = path.join(f.root, "package");
+    assert.throws(() => f.packageRelease(f.repo, destination), /native_pwsh_repl\.dll/);
+    assert(!fs.existsSync(destination));
   } finally { f.cleanup(); }
 });
 test("local package preserves exact binary/license data and records committed identity", () => {
