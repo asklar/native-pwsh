@@ -122,6 +122,9 @@ Its stable Windows `ChildExt::main_thread_handle()` API lets both the engine
 and test/benchmark harness resume a contained suspended child directly,
 without scanning the machine's threads. Kill-on-cancel process-tree handling
 is retained; it is not a security sandbox.
+Release builds use ThinLTO and one code-generation unit to reduce executable
+footprint through whole-program optimization. This is a build setting, not a
+claim that a smaller binary alone establishes latency parity.
 Windows child completion and console cancellation use signalled waits; no
 sleeping console-monitor thread is started for each invocation.
 
