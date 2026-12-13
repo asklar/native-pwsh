@@ -161,7 +161,9 @@ function host() {
     return { platform: os.platform(), release: os.release(), arch: os.arch(), node: process.version,
         logicalProcessors: os.cpus().length, cpuModel: os.cpus()[0]?.model,
         powerPlan: command('powercfg', ['/getactivescheme']),
-        regime: 'Dedicated windows-2025 job/guest; underlying host activity uncontrolled, not an idle-host claim' };
+        regime: process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
+            ? 'Dedicated windows-2025 job/guest; underlying host activity uncontrolled, not an idle-host claim'
+            : 'Local shared Windows host; ambient activity uncontrolled, not a dedicated/idle-host claim' };
 }
 function assertHost() {
     if (process.platform !== 'win32' || process.arch !== 'x64' || process.versions.node.split('.')[0] !== '22')
@@ -238,7 +240,7 @@ function prepare(out) {
                 confirmation: 'Pooled lower95% bound and delta exceed guard; positive direction all3epochs',
                 inconclusive: 'Upper95% bound exceeds guard or material epoch conflicts',
                 strict: 'Any positive latency increase supported by familywise95% intervals fails the merge check, even below the material guard; signed95% intervals remain visible, never called zero or mathematical equality' },
-            priorEvidence: 'Independent hosted control of shared-host waiting; does not replace original positive deltas, failed-to-clear local evidence or fresh local confirmation' };
+            priorEvidence: 'Independent current-build comparison in the recorded execution environment; does not replace earlier positive deltas, failed-to-clear evidence or confirmations' };
         const currentInputs = binaries.find(b => b.id === 'current'), controlInputs = binaries.find(b => b.id === 'control');
         for (const name of ['manifestSHA256', 'lockSHA256', 'buildScriptSHA256', 'toolchainSHA256', 'releaseProfile'])
             assert.deepEqual(currentInputs[name], controlInputs[name], 'Matched current build inputs differ');
@@ -456,13 +458,13 @@ function analyze(observations, options = DESIGN) {
     return { schema: 1, decision, mergeDecision, summaries, contrasts, guards, slowAssociations,
         cpuAccountingValues: [...new Set(observations.map(r => r.cpuMs))].sort((a, b) => a - b),
         limits: 'Paired-round backend-quantile bootstrap; no subtraction/trimming. Familywise95% intervals use Bonferroni tails for16 pooled latency contrasts; ordinary95% intervals/signs remain visible. A supported positive slowdown fails even below the material guard. Passing is not mathematical equality or zero signed impact. CPU units may be coarse; cycles are not time; faults do not distinguish hard/soft.',
-        priorEvidence: 'Independent dedicated hosted guest experiment, not replacement of retained local positive deltas or failed-to-clear evidence' };
+        priorEvidence: 'Independent experiment in the recorded execution environment, not replacement of retained earlier positive deltas or failed-to-clear evidence' };
 }
 function report(s) {
-    const lines = ['# Dedicated hosted noninteractive performance', '', `**Merge check: ${s.mergeDecision}. Material guard: ${s.decision}.**`, '',
+    const lines = ['# Noninteractive performance qualification', '', `**Merge check: ${s.mergeDecision}. Material guard: ${s.decision}.**`, '',
         s.limits, '', s.priorEvidence];
     if (s.provenance) {
-        lines.push('', s.provenance.profileInterpretation, '', '| Backend | Bytes | SHA256 | Actual release profile |',
+        lines.push('', s.provenance.hostBefore.regime, '', s.provenance.profileInterpretation, '', '| Backend | Bytes | SHA256 | Actual release profile |',
             '|---|---:|---|---|');
         for (const b of s.provenance.binaries) {
             const profile = (b.releaseProfile.configured || 'Cargo defaults').replace(/\n/g, '; ').replace(/\|/g, '&#124;');
