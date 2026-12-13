@@ -12,31 +12,58 @@ invocations still start real pwsh, so both native benefit and fallback cost
 matter. The goal is faster agent commands without changing their supported
 PowerShell behavior.
 
-### Latest completed full benchmark
+### Latest full benchmark: current native-pwsh versus real pwsh
+
+| Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
+|---|---:|---:|---:|---:|
+| Native execution | 539 | 20 | 36.4 ms | 541.5 ms |
+| Fallback to pwsh | 95 | 20 | 731.2 ms | 669.8 ms |
+
+Supported commands were **14.88 times faster** by this aggregate. Commands
+requiring fallback added **61.4 ms (9.17%)** compared with running pwsh directly.
+Values are equally weighted arithmetic means of per-command median
+launch-through-completion times, including harness overhead. All 634 commands
+passed exact output, exit-status, filesystem and required-route comparisons.
+There are **12,680 timed samples per backend**: 10,780 on the native route and
+1,900 on the fallback route, with 20 samples per command for each backend.
+
+Measured engine/harness revision:
+[`7538d0a`](https://github.com/asklar/native-pwsh/commit/7538d0a20e72791ba99fdad5ef11b82d860f12b6),
+including the interactive-only editor component and ThinLTO release profile.
+Reference: real pwsh 7.7.1 / .NET 11.0.1, Windows x64, en-US. Every invocation
+used a fresh owned TEMP fixture. Filesystem caches were not flushed. Both
+backends shared a per-command, benchmark-owned module-analysis cache, seeded
+by untimed command discovery and confirmed persisted (541,774 bytes).
+No user cache or profiles were read.
+
+The run used an uncontrolled shared host. Local build/test/timing workloads
+were stopped before it began; only lightweight documentation and coordination
+activity continued. All source and executable input hashes and the power
+policy were unchanged. These are synthetic command measurements, not
+real-agent workload weights, pure startup times, or an overall 95th-percentile
+latency result. Native benefits and fallback costs are reported separately.
+
+The [complete per-command report](benchmarks/windows-x64-7538d0a-warm-20.json)
+contains raw samples, per-command 95th-percentile times, timing components and
+build identity. A 95th-percentile time is the time within which 95% of that
+command's measured runs finished.
+Download the [preloaded offline viewer](benchmarks/windows-x64-7538d0a-warm-20.html)
+and open it locally to explore the results without a server or upload.
+
+### Previous full benchmark: `6311e05`
 
 | Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
 |---|---:|---:|---:|---:|
 | Native execution | 538 | 20 | 68.3 ms | 468.4 ms |
 | Fallback to pwsh | 96 | 20 | 659.0 ms | 574.2 ms |
 
-Native cases were **6.86 times faster** by this aggregate. Fallback added
-**84.8 ms (14.8%)**. Values are equally
-weighted means of per-case median launch-through-completion times, including
-harness overhead. All 634 cases passed; **12,680 timed samples per backend**.
-
-Measured engine/harness revision:
-[`6311e05`](https://github.com/asklar/native-pwsh/commit/6311e05ecfaa6bc08ead571218eaee042fdd0db4).
-Oracle: pwsh 7.7.1, Windows x64, en-US; freshly seeded TEMP fixtures, OS
-filesystem caches not flushed, and a persisted owned module-analysis cache
-shared by both backends. Local development lanes were idle; ambient shared-host load was
-uncontrolled. All source and executable input hashes were unchanged.
-These are synthetic command measurements, not real-agent workload weights or
-pure startup times.
-
-The [complete per-case report](benchmarks/windows-x64-6311e05-warm-20.json)
-contains raw samples, per-case p95 values, timing components and build identity.
-Download the [preloaded offline viewer](benchmarks/windows-x64-6311e05-warm-20.html)
-and open it locally to explore the results without a server or upload.
+That earlier run measured **6.86 times faster** native execution and
+**84.8 ms (14.8%)** fallback overhead. Its
+[raw report](benchmarks/windows-x64-6311e05-warm-20.json) and
+[offline viewer](benchmarks/windows-x64-6311e05-warm-20.html) remain unchanged.
+The two runs used different host-load conditions and revisions; their
+absolute times and speed ratios are not an isolated estimate of the code
+changes' effect. The earlier run retains its original 538/96 route split.
 
 Generate an evidence-linked Markdown summary from a completed report with
 `node tools\benchmark-summary.cjs report.json identity.json`. The command
@@ -84,8 +111,8 @@ restrictions and reference case IDs. A native row declares a required route;
 only an actual successful test run is evidence it passes.
 
 The unchanged historical Version-predicate case now requires native execution.
-The benchmark above retains its original revision's 538/96 route split; it has
-not been relabelled or recomputed using the current catalog routes.
+The latest benchmark uses the current 539/95 route split; the previous report
+has not been relabelled or recomputed using those routes.
 
 ### Remaining work and order
 
@@ -344,10 +371,11 @@ replay through pwsh. Process.Start does not overwrite `$LASTEXITCODE`.
 
 Unknown types, members and overloads fail closed. CLR-specific Environment.Version,
 CurrentDirectory, assembly loading, Add-Type and reflection remain unsupported.
-The editor and completion tables are initialized only for interactive input;
-Windows MSVC builds delay-load its clipboard-only GUI/security DLLs.
-The published benchmark above still refers to its recorded pre-REPL revision;
-REPL/noninteractive performance comparison is a separate verification task.
+The editor and completion tables are initialized only for interactive input.
+On Windows their native DLL is not loaded or required by command invocations.
+The latest full benchmark above includes this editor-isolated revision and
+compares it with real pwsh. The matched REPL/no-REPL comparison is separate
+evidence; the full comparison does not prove universal zero REPL cost.
 
 The CLI uses a complete source string. It must finish parsing and eligibility
 checking before executing any statement. Auto mode delegates unsupported source
