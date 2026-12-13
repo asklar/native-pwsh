@@ -1,0 +1,64 @@
+name: Dedicated noninteractive performance
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  performance:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.100.0"
+      POWERSHELL_UPDATECHECK: "Off"
+      POWERSHELL_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install pinned compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust installation failed' }
+      - name: Mocked tooling checks
+        shell: pwsh
+        run: |
+          node --test tools\verify-noninteractive-perf.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Performance tooling tests failed' }
+      - name: Freeze exact archives, build and qualify before timing
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'native-pwsh-performance'
+          node tools\verify-noninteractive-perf.cjs --prepare $output
+          if ($LASTEXITCODE -ne 0) { throw 'Performance preparation failed; no timing started' }
+      - name: One predefined isolated-guest experiment
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'native-pwsh-performance'
+          $helper = Join-Path $output 'perf-child.exe'
+          & $helper console (Get-Command node).Source "$env:GITHUB_WORKSPACE\tools\verify-noninteractive-perf.cjs" --measure $output
+          if ($LASTEXITCODE -ne 0) { throw 'Performance run failed or signed evidence did not clear the provisional guards' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: native-pwsh-performance-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\native-pwsh-performance\*.json
+            ${{ runner.temp }}\native-pwsh-performance\*.jsonl
+            ${{ runner.temp }}\native-pwsh-performance\*.md
+            ${{ runner.temp }}\native-pwsh-performance\*.log
+            ${{ runner.temp }}\native-pwsh-performance\*.patch
+            ${{ runner.temp }}\native-pwsh-performance\*.tar
+            ${{ runner.temp }}\native-pwsh-performance\bins
+            ${{ runner.temp }}\native-pwsh-performance\perf-child.exe
+          if-no-files-found: error
+          retention-days: 14

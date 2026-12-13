@@ -153,6 +153,22 @@ Only the selected fixed synthetic cases are captured. The complete live
 `cargo test` suite remains available; process, host and runtime-sensitive
 differential checks still use a real pinned oracle.
 
+Manual Windows qualification also runs a separate, dedicated-guest
+noninteractive performance job. It compares exact archived current and main
+release builds, plus a matched current build with only the REPL
+import/module/interactive dispatch removed. Each archive retains its own
+release profile. The predefined 3,456-launch comparison records exact outputs,
+CPU/cycles, process lifetime, spawn time, faults and memory alongside medians
+and p95s; source/binary hashes, raw samples and signed confidence intervals are
+retained as workflow artifacts.
+
+Dispatch with
+`gh workflow run windows.yml --repo asklar/native-pwsh --ref v1-integration`.
+Push/PR qualification does not start performance measurements. A supported
+positive latency increase fails this check even below its material guard;
+passing is not a mathematical zero-impact claim or a replacement for earlier
+evidence or real-workload coverage.
+
 ### Native-only interactive session
 
 Run `native-pwsh.exe` without a command or file from a terminal to start the
