@@ -98,6 +98,14 @@ function releaseProfile(manifest) {
     return { configured: following.slice(0, end < 0 ? following.length : end).join('\n').trim(),
         interpretation: 'Repository release profile used as written, not copied onto historical main' };
 }
+function auditMatchedBinaries(binaries) {
+    const current = binaries.find(b => b.id === 'current'), control = binaries.find(b => b.id === 'control');
+    if (!current || !control) throw new Error('Missing matched backend');
+    for (const name of ['manifestSHA256', 'lockSHA256', 'buildScriptSHA256', 'toolchainSHA256', 'releaseProfile'])
+        assert.deepEqual(current[name], control[name], 'Matched current build inputs differ');
+    if (current.sha256 === control.sha256)
+        throw new Error('Matched control binary is identical; stale/shared build output cannot qualify');
+}
 function imports(file) {
     const b = fs.readFileSync(file), pe = b.readUInt32LE(0x3c), optional = pe + 24;
     const directories = optional + (b.readUInt16LE(optional) === 0x20b ? 112 : 96);
@@ -203,7 +211,7 @@ function prepare(out) {
         fs.writeFileSync(path.join(out, 'control.patch'), diff.stdout);
         const binaries = [];
         for (const [index, id] of BACKENDS.entries()) {
-            const source = path.join(out, `${id}-source`), target = path.join(out, 'build');
+            const source = path.join(out, `${id}-source`), target = path.join(out, 'build', id);
             const buildEnv = { ...env, CARGO_TARGET_DIR: target };
             command('cargo', ['build', '--release', '--locked'], { cwd: source, env: buildEnv, log: path.join(out, `${id}-build.log`) });
             const relative = path.join('bins', `s00${index}`, 'native-pwsh.exe');
@@ -241,9 +249,7 @@ function prepare(out) {
                 inconclusive: 'Upper95% bound exceeds guard or material epoch conflicts',
                 strict: 'Any positive latency increase supported by familywise95% intervals fails the merge check, even below the material guard; signed95% intervals remain visible, never called zero or mathematical equality' },
             priorEvidence: 'Independent current-build comparison in the recorded execution environment; does not replace earlier positive deltas, failed-to-clear evidence or confirmations' };
-        const currentInputs = binaries.find(b => b.id === 'current'), controlInputs = binaries.find(b => b.id === 'control');
-        for (const name of ['manifestSHA256', 'lockSHA256', 'buildScriptSHA256', 'toolchainSHA256', 'releaseProfile'])
-            assert.deepEqual(currentInputs[name], controlInputs[name], 'Matched current build inputs differ');
+        auditMatchedBinaries(binaries);
         manifest.profileInterpretation = 'Each backend uses its own exact archived release profile. Current/main may intentionally differ in release optimization; current/control differ only in main.rs REPL removal. Old local default-profile results are not relabelled.';
         write(out, 'manifest.json', manifest);
         command(helper, ['console', process.execPath, __filename, '--qualify', out], { cwd: ROOT, env, log: path.join(out, 'qualification.log') });
@@ -485,7 +491,7 @@ function report(s) {
     return lines.join('\n');
 }
 
-module.exports = { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, validateObservation, schedule, randomizer, analyze, report, privateOutput };
+module.exports = { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, auditMatchedBinaries, validateObservation, schedule, randomizer, analyze, report, privateOutput };
 if (require.main === module) {
     try {
         if (process.argv.length !== 4 || !['--prepare', '--qualify', '--measure'].includes(process.argv[2]))

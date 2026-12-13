@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, validateObservation,
+const { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, auditMatchedBinaries, validateObservation,
     schedule, randomizer, analyze, report, privateOutput } = require('./verify-noninteractive-perf.cjs');
 
 const creation = 134000000000000000n;
@@ -90,6 +90,16 @@ test('each archived release profile stays independent; currentLTO is not imposed
     const current = releaseProfile('[package]\nname="native"\n[profile.release]\nlto="thin"\ncodegen-units=1\n[dependencies]\nx="1"\n');
     assert.equal(current.configured, 'lto="thin"\ncodegen-units=1');
     assert.equal(releaseProfile('[package]\nname="native"\n').configured, null);
+});
+test('identical cached control images and changed matched inputs cannot qualify', () => {
+    const current = { id: 'current', sha256: 'current', manifestSHA256: 'manifest',
+        lockSHA256: 'lock', buildScriptSHA256: null, toolchainSHA256: 'compiler',
+        releaseProfile: { configured: 'thin' } };
+    const control = { ...current, id: 'control', sha256: 'control' };
+    auditMatchedBinaries([current, control]);
+    assert.throws(() => auditMatchedBinaries([current]), /Missing/);
+    assert.throws(() => auditMatchedBinaries([current, { ...control, sha256: current.sha256 }]), /identical/);
+    assert.throws(() => auditMatchedBinaries([current, { ...control, releaseProfile: {} }]), /inputs differ/);
 });
 test('paired backend quantile intervals distinguish positive effect from zero and material guards', () => {
     const result = analyze(samples(2), options);
