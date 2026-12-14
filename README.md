@@ -50,6 +50,55 @@ command's measured runs finished.
 Download the [preloaded offline viewer](benchmarks/windows-x64-7538d0a-warm-20.html)
 and open it locally to explore the results without a server or upload.
 
+### Native executable launch: `whoami.exe`
+
+Simple executable calls do not start .NET when admitted with `-NoProfile`.
+They still receive whole-command parsing/validation, executable resolution,
+process-tree containment and cancellation handling. Stdin is inherited;
+noninteractive stdout/stderr are forwarded through bounded byte readers.
+This is not yet a bare `CreateProcess` launcher. Omitting `-NoProfile` currently
+delegates to real pwsh so profiles are not silently skipped.
+
+| Invocation | Timed samples | Median | 95% of runs finished within |
+|---|---:|---:|---:|
+| `whoami.exe` directly | 72 | 45.6 ms | 79.1 ms |
+| `native-pwsh.exe -NoProfile -c whoami.exe` | 72 | 83.8 ms | 128.0 ms |
+| `pwsh.exe -NoProfile -c whoami.exe` | 72 | 672.8 ms | 787.1 ms |
+
+For this short external command, native-pwsh was **8.03 times faster** than
+pwsh. It still added **36.5 ms** compared with launching the executable
+directly. That added time is the median of differences within matching
+measurement rounds, not subtraction of the two independently rounded medians
+above. It includes the extra shell process and its work, not just parsing.
+
+Measured runtime: `7538d0a`; real pwsh 7.7.1, Windows x64, release builds.
+Both shell commands also used `-NoLogo -NonInteractive`; native-pwsh was forced
+native-only. The same native counter wrapper measured each process from spawn
+through captured streams and exit completion. These are command completion
+times, not first-byte or pure startup times. Three balanced batches of 24
+runs/backend followed five untimed warmups/backend/batch. Executable/filesystem
+caches were not cleared; module-analysis-cache reuse was disabled in owned
+TEMP. All backends used null stdin, captured stdout/stderr, UTF-8 console
+encoding and a System32-only executable search path to prevent command
+shadowing. Other activity on the shared machine was uncontrolled.
+
+[Raw timing distributions and input hashes](benchmarks/windows-x64-7538d0a-whoami.json)
+and [individual counter samples](benchmarks/windows-x64-7538d0a-whoami-samples.jsonl)
+are separate from the full command catalog above. Actual account output was
+compared exactly in memory and was never recorded, hashed or printed.
+Reproduce the fixed measurement with:
+
+```powershell
+$native = (Resolve-Path .\target\release\native-pwsh.exe).Path
+$pwsh = (Get-Command pwsh -CommandType Application).Source
+$output = Join-Path $env:TEMP ("native-launch-" + [guid]::NewGuid())
+node tools\benchmark-native-launch.cjs --native $native --pwsh $pwsh --output $output
+```
+
+Native child failure follows PowerShell's `-Command` exit behavior: a final
+child exit code of 7 sets `$LASTEXITCODE` to 7, while the shell exits with 1.
+Use `exit $LASTEXITCODE` explicitly when the caller needs that exact code.
+
 ### Previous full benchmark: `6311e05`
 
 | Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
