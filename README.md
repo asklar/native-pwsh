@@ -47,8 +47,10 @@ The [complete per-command report](benchmarks/windows-x64-7538d0a-warm-20.json)
 contains raw samples, per-command 95th-percentile times, timing components and
 build identity. A 95th-percentile time is the time within which 95% of that
 command's measured runs finished.
-Download the [preloaded offline viewer](benchmarks/windows-x64-7538d0a-warm-20.html)
-and open it locally to explore the results without a server or upload.
+To explore the results, open the small reusable
+[benchmark viewer](tools/benchmark-viewer.html) locally and select the JSON
+report. It also accepts incremental JSONL files. Reports are stored as data,
+not duplicated inside generated HTML pages.
 
 ### Native executable launch: `whoami.exe`
 
@@ -108,8 +110,8 @@ Use `exit $LASTEXITCODE` explicitly when the caller needs that exact code.
 
 That earlier run measured **6.86 times faster** native execution and
 **84.8 ms (14.8%)** fallback overhead. Its
-[raw report](benchmarks/windows-x64-6311e05-warm-20.json) and
-[offline viewer](benchmarks/windows-x64-6311e05-warm-20.html) remain unchanged.
+[raw report](benchmarks/windows-x64-6311e05-warm-20.json) remains unchanged
+and opens in the same reusable viewer.
 The two runs used different host-load conditions and revisions; their
 absolute times and speed ratios are not an isolated estimate of the code
 changes' effect. The earlier run retains its original 538/96 route split.
@@ -125,7 +127,9 @@ but without local executable paths, PSHOME or device/account identifiers.
 It refuses changed/missing input identities and never overwrites an existing
 report. Only the fixed synthetic catalog belongs in published evidence.
 Use a `.html` output name with the same export command for a self-contained
-viewer with the report already loaded; `.json` keeps the machine-readable form.
+viewer with the report already loaded when a downloadable attachment is useful.
+Keep generated HTML outside the repository; `.json` is the canonical completed
+report, while `.jsonl` supports incremental progress and individual samples.
 
 ## Project contract and implementation plan
 

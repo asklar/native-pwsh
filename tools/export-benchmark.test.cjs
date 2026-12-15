@@ -50,3 +50,12 @@ test("self-contained viewer embeds data without allowing a source string to clos
   assert.equal(JSON.parse(raw).cases[0].source, input.cases[0].source);
   assert(html.includes('const bundled = $("benchmark-report")'));
 });
+test("PowerShell dollar expressions are embedded literally rather than expanded as replacement patterns", () => {
+  const source = "$` $' $& $$ $1 $Matches['Service']; $Matches[1]";
+  const input = { ...report, cases: [{ ...report.cases[0], source }] };
+  const html = bundledViewer(portable(input, identity));
+  assert.equal((html.match(/<body>/g) || []).length, 1);
+  assert.equal((html.match(/id="benchmark-report"/g) || []).length, 1);
+  const raw = html.match(/<script type="application\/json" id="benchmark-report">([\s\S]*?)<\/script>/)[1];
+  assert.deepEqual(JSON.parse(raw), portable(input, identity));
+});

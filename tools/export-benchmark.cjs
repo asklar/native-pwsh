@@ -66,7 +66,7 @@ function portable(report, identity) {
 function bundledViewer(report) {
   const template = fs.readFileSync(join(__dirname, "benchmark-viewer.html"), "utf8");
   const data = JSON.stringify(report).replace(/</g, "\\u003c");
-  return template.replace("<body>", `<body>\n<script type="application/json" id="benchmark-report">${data}</script>`);
+  return template.replace("<body>", () => `<body>\n<script type="application/json" id="benchmark-report">${data}</script>`);
 }
 
 if (require.main === module) {
