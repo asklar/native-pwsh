@@ -29,6 +29,7 @@ impl Output for StandardOutput {
 
 #[derive(Default)]
 struct Options {
+    version: bool,
     native_only: bool,
     explain: bool,
     source: Option<String>,
@@ -59,7 +60,20 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
     let mut pwsh_arguments = Vec::new();
     let mut no_profile = false;
     let mut noninteractive = false;
+    let mut argument_seen = false;
     while let Some(argument) = arguments.next() {
+        if argument.to_str().is_some_and(|value| {
+            value.eq_ignore_ascii_case("-version") || value.eq_ignore_ascii_case("--version")
+        }) {
+            if argument_seen || arguments.next().is_some() {
+                return Err("-Version and --version must be used alone".into());
+            }
+            return Ok(Options {
+                version: true,
+                ..Options::default()
+            });
+        }
+        argument_seen = true;
         let key = switch_key(&argument);
         match key.as_deref() {
             Some("mode") if !mode_seen => {
@@ -174,6 +188,14 @@ fn explain_metadata(
 }
 
 fn run(options: Options) -> Result<i32, EngineError> {
+    if options.version {
+        writeln!(
+            std::io::stdout().lock(),
+            "native-pwsh {}",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        return Ok(0);
+    }
     let _invocation = process::PhaseTimer::start("invocation");
     if options.repl_candidate && !options.explain && std::io::stdin().is_terminal() {
         return repl::run(options.no_logo);
@@ -242,7 +264,7 @@ fn main() {
             }
         },
         Err(error) => {
-            eprintln!("{error}\nUsage: native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command|-c <source ...>");
+            eprintln!("{error}\nUsage: native-pwsh -Version|--version\n       native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command|-c <source ...>");
             64
         }
     };
@@ -255,6 +277,45 @@ mod tests {
 
     fn parse(arguments: &[&str]) -> Result<Options, String> {
         options(arguments.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn own_version_requires_an_exact_standalone_switch() {
+        for flag in ["-Version", "--version", "-vErSiOn", "--VERSION"] {
+            let parsed = parse(&[flag]).unwrap();
+            assert!(parsed.version);
+            assert!(!parsed.repl_candidate);
+            assert!(parsed.source.is_none());
+            for arguments in [
+                vec!["-nop", flag],
+                vec!["--explain", flag],
+                vec!["--mode", "native-only", flag],
+                vec![flag, "-c", "'never'"],
+                vec![flag, flag],
+            ] {
+                assert!(parse(&arguments).is_err(), "{arguments:?}");
+            }
+        }
+        for flag in ["-v", "-ver", "/Version", "---version", " -Version "] {
+            assert!(!parse(&[flag]).unwrap().version, "{flag}");
+        }
+    }
+
+    #[test]
+    fn version_in_command_tail_is_source_not_a_host_option() {
+        for flag in ["-c", "-Command", "--command"] {
+            let parsed = parse(&["-nop", flag, "Write-Output", "-Version"]).unwrap();
+            assert!(!parsed.version);
+            assert_eq!(parsed.source.as_deref(), Some("Write-Output -Version"));
+            assert!(parsed.invocation_reason.is_none());
+        }
+        let parsed = parse(&["-c", "-Version"]).unwrap();
+        assert!(!parsed.version);
+        assert!(parsed
+            .invocation_reason
+            .as_deref()
+            .unwrap()
+            .contains("profiles"));
     }
 
     #[test]
