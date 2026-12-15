@@ -26,6 +26,10 @@ launch-through-completion times, including harness overhead. All 634 commands
 passed exact output, exit-status, filesystem and required-route comparisons.
 There are **12,680 timed samples per backend**: 10,780 on the native route and
 1,900 on the fallback route, with 20 samples per command for each backend.
+Every sample launches a fresh shell process. For example, `arrays-index-count`
+includes process startup, the array operations, captured output and exit—not
+just time spent evaluating the array operations. Fixture setup and correctness
+comparisons are outside the timer.
 
 Measured engine/harness revision:
 [`7538d0a`](https://github.com/asklar/native-pwsh/commit/7538d0a20e72791ba99fdad5ef11b82d860f12b6),
@@ -100,6 +104,47 @@ node tools\benchmark-native-launch.cjs --native $native --pwsh $pwsh --output $o
 Native child failure follows PowerShell's `-Command` exit behavior: a final
 child exit code of 7 sets `$LASTEXITCODE` to 7, while the shell exits with 1.
 Use `exit $LASTEXITCODE` explicitly when the caller needs that exact code.
+
+### Minimal launch and exit: `-Version`
+
+`native-pwsh.exe -Version` (or `--version`, case-insensitive) prints its own
+package version and exits before engine/context initialization, cancellation
+hooks, editor loading, or fallback. Use this option alone; combining it with
+host options returns an argument error. A `-Version` token after `-c` remains
+part of the source command, not a host option.
+
+| Invocation | Timed samples | Median | 95% of runs finished within |
+|---|---:|---:|---:|
+| `native-pwsh.exe -Version` | 96 | 22.0 ms | 26.2 ms |
+| `pwsh.exe -Version` | 96 | 398.1 ms | 456.7 ms |
+
+This fixed Windows x64 release-build comparison measures minimal
+launch-through-output-and-exit completion, not command execution, first byte
+or an internal startup timer. The measured version implementation was
+`39be316`, integrated as
+[`ecb66cf`](https://github.com/asklar/native-pwsh/commit/ecb66cf).
+Both binaries' exact version output, zero exit status and empty stderr were
+checked. The native output is `native-pwsh 0.1.0`, not PowerShell's version.
+
+Three batches of 32 balanced paired rounds followed five untimed
+warmups/backend/batch. Executable/filesystem caches were warm, stdin was null,
+streams were captured, the UTF-8 console/TEMP were exclusively owned, and other
+shared-host activity was uncontrolled. No profiles ran. This benchmark is
+separate from both the full command catalog and the external-executable
+`whoami.exe` comparison; do not pool their samples.
+
+[Raw distributions and software hashes](benchmarks/windows-x64-39be316-version-launch.json),
+[individual timed samples](benchmarks/windows-x64-39be316-version-launch-samples.jsonl),
+[warmups](benchmarks/windows-x64-39be316-version-launch-warmups.jsonl) and
+[qualification observations](benchmarks/windows-x64-39be316-version-launch-qualification.jsonl)
+are retained. To repeat the fixed measurement after building release binaries:
+
+```powershell
+node tools\benchmark-version-launch.cjs --native $native --pwsh $pwsh --pwsh-version 7.7.1 --output $output
+```
+
+Use explicit absolute paths and a new output directory, as in the
+`whoami.exe` example above; `--pwsh-version` must match the installed reference.
 
 ### Previous full benchmark: `6311e05`
 
@@ -180,7 +225,7 @@ has not been relabelled or recomputed using those routes.
 | Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. Full 634-case, 20-samples/backend warm-cache evidence is linked above. | Measurement published |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
-| Distribution and platforms | Versioned local artifact packaging records revision/compiler/hash and dependency notices; signed distribution, broader Windows cultures/architectures and portable backends remain. | Local packaging; production distribution gated |
+| Distribution and platforms | Native Windows x64 and ARM64 qualification and tag-triggered unsigned ZIP releases record revision/compiler/component hashes and dependency notices. Code signing, broader cultures and portable backends remain. | Native x64/ARM64 qualified; unsigned release automation |
 
 These are work states, **not test-failure icons**. A documented unsupported form
 is expected to delegate in auto mode and be refused before effects in native-only

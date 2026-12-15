@@ -1,30 +1,24 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::path::PathBuf;
+mod support;
+
 use std::process::{Command, Output};
+use support::FreshWorkingDirectory;
 
-struct Workspace(PathBuf);
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn invoke(workspace: &Workspace, arguments: &[&str]) -> Output {
+fn invoke(workspace: &FreshWorkingDirectory, arguments: &[&str]) -> Output {
     let mut command = Command::new(
         workspace
-            .0
+            .path()
             .join("native-pwsh".to_owned() + std::env::consts::EXE_SUFFIX),
     );
     command
         .env_clear()
-        .env("PATH", &workspace.0)
-        .env("TEMP", &workspace.0)
-        .env("TMP", &workspace.0)
+        .env("PATH", workspace.path())
+        .env("TEMP", workspace.path())
+        .env("TMP", workspace.path())
         .env("NATIVE_PWSH_PHASE_TIMINGS", "1")
-        .current_dir(&workspace.0)
+        .current_dir(workspace.path())
         .args(arguments);
     for name in ["SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -36,17 +30,12 @@ fn invoke(workspace: &Workspace, arguments: &[&str]) -> Output {
 
 #[test]
 fn isolated_binary_prints_own_version_without_editor_fallback_or_source_execution() {
-    let workspace = Workspace(
-        std::env::current_dir()
-            .unwrap()
-            .join(format!("version-fixture-{}", std::process::id())),
-    );
-    std::fs::create_dir(&workspace.0).unwrap();
+    let workspace = FreshWorkingDirectory::new().unwrap();
     let executable = workspace
-        .0
+        .path()
         .join("native-pwsh".to_owned() + std::env::consts::EXE_SUFFIX);
     std::fs::copy(env!("CARGO_BIN_EXE_native-pwsh"), &executable).unwrap();
-    assert_eq!(std::fs::read_dir(&workspace.0).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
     let expected = format!("native-pwsh {}\n", env!("CARGO_PKG_VERSION"));
     for flag in ["-Version", "--version", "-vErSiOn", "--VERSION"] {
         let output = invoke(&workspace, &[flag]);
@@ -82,5 +71,5 @@ fn isolated_binary_prints_own_version_without_editor_fallback_or_source_executio
         String::from_utf8_lossy(&output.stdout).trim_end(),
         "-Version"
     );
-    assert!(!workspace.0.join("source-ran.txt").exists());
+    assert!(!workspace.path().join("source-ran.txt").exists());
 }
