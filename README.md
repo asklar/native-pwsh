@@ -244,7 +244,7 @@ and p95s; source/binary hashes, raw samples and signed confidence intervals are
 retained as workflow artifacts.
 
 Dispatch with
-`gh workflow run windows.yml --repo asklar/native-pwsh --ref v1-integration`.
+`gh workflow run windows.yml --repo asklar/native-pwsh --ref main`.
 Push/PR qualification does not start performance measurements. A supported
 positive latency increase fails this check even below its material guard;
 passing is not a mathematical zero-impact claim or a replacement for earlier
@@ -272,6 +272,18 @@ EXE owns received input. Keep matching EXE/DLL versions together: an older DLL
 without this interface fails with a terminal diagnostic rather than running
 a separate engine or falling back. Missing/corrupt editor components do not
 affect command invocations. Editor loading does not display Windows error dialogs.
+
+The editor-only refactor measured at `74381a6` reduced the Windows DLL from
+3.99 MB to 0.43 MB. The EXE grew from 3.75 MB to 3.83 MB because it now owns the
+interactive session loop; their combined disk size fell 45%.
+A fixed 4,608-launch comparison found no statistically supported completion-time
+increase against the previously delivered build. This is not a zero-cost claim:
+median peak working memory increased 32-52 KiB across the four commands, and
+one command's CPU-cycle measurement increased. The separate matched build
+without REPL support still had inconclusive timing comparisons.
+[Raw numeric measurements and signed comparison intervals](benchmarks/windows-x64-74381a6-editor-boundary.json)
+retain those differences and the shared-host conditions. The editor DLL is
+absent from noninteractive imports regardless of the timing uncertainty.
 Variables, admitted static functions, cwd, environment, `$?` and
 `$LASTEXITCODE` survive between submissions:
 
