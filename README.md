@@ -657,9 +657,10 @@ Each release contains:
 Each ZIP includes the matching executable and editor DLL, component hashes,
 source revision/compiler identity and license notices. Publication verifies
 both component hashes and actual PE machine types, not just archive names.
-The binaries are **unsigned**. A publishing failure never overwrites an
-existing release or replaces its assets; first inspect whether a release was
-already created before retrying.
+The binaries are **unsigned**. Assets are first uploaded to a draft, which
+becomes public only after the upload command succeeds. A publishing failure
+never overwrites an existing release or replaces its assets; first inspect
+whether a draft/release was already created before retrying.
 
 After updating both versions, refreshing `Cargo.lock`, committing and pushing
 the qualified source, create an annotated tag and push only that tag:

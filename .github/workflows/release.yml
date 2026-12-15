@@ -91,9 +91,11 @@ jobs:
           The accompanying .sha256 file verifies the ZIP. These artifacts are not code-signed.
           Qualification: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
           "@
-          $arguments = @('release', 'create', $env:RELEASE_TAG, '--verify-tag',
+          $arguments = @('release', 'create', $env:RELEASE_TAG, '--verify-tag', '--draft',
             '--title', "native-pwsh $env:RELEASE_TAG", '--notes', $notes)
           $arguments += @(Get-Content -LiteralPath $env:RELEASE_ASSETS -Raw | ConvertFrom-Json)
           if ($env:RELEASE_PRERELEASE -eq 'true') { $arguments += '--prerelease' }
           gh @arguments
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed; existing releases are never overwritten' }
+          gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Release assets uploaded but release is still a draft; inspect before retrying' }

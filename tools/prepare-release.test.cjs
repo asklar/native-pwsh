@@ -83,6 +83,9 @@ test('publishing waits for both architecture qualification and has narrowly scop
     assert.match(workflow,/uses: \.\/\.github\/workflows\/windows\.yml/);
     assert.equal((workflow.match(/contents: write/g)||[]).length,1);
     assert.match(workflow,/--verify-tag/);assert.match(workflow,/--prerelease/);
+    assert.match(workflow,/'--draft'/);
+    assert.match(workflow,/gh release edit \$env:RELEASE_TAG --draft=false/);
+    assert.ok(workflow.indexOf('gh @arguments')<workflow.indexOf('gh release edit'));
     assert.doesNotMatch(workflow,/--clobber|release delete|continue-on-error|secrets: inherit/);
     assert.match(workflow,/'x64', 'arm64'/);assert.match(workflow,/Get-FileHash/);
     assert.match(qualification,/workflow_call:/);assert.match(qualification,/runner: windows-11-arm/);

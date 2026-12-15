@@ -69,9 +69,18 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
 
 #[test]
 fn editor_dependency_graph_does_not_link_another_engine() {
+    let target = format!("{}-pc-windows-msvc", std::env::consts::ARCH);
     let output = std::process::Command::new("cargo")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["metadata", "--offline", "--locked", "--format-version", "1"])
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            &target,
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
