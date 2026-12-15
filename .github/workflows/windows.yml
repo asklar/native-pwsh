@@ -57,6 +57,12 @@ jobs:
           rustc --version
           cargo --version
           if ((node -p process.arch) -ne $env:RELEASE_ARCH) { throw 'Node host architecture differs from qualification target' }
+      - name: Restore locked dependency metadata for offline qualification
+        shell: pwsh
+        run: |
+          # Cargo metadata can inspect manifests beyond the selected target.
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency restore failed' }
       - name: Download and verify pinned PowerShell oracle
         shell: pwsh
         run: |
