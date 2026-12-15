@@ -53,6 +53,7 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
         if invalid_component {
             std::fs::write(root.join("native_pwsh_repl.dll"), b"not a PE image").unwrap();
         }
+
         let output = std::process::Command::new(&executable)
             .current_dir(root)
             .env("TEMP", root)
@@ -63,5 +64,50 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stdout, b"ready\r\n");
         assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
+fn editor_dependency_graph_does_not_link_another_engine() {
+    let output = std::process::Command::new("cargo")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["metadata", "--offline", "--locked", "--format-version", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let editor = packages
+        .iter()
+        .find(|p| p["name"] == "native-pwsh-repl")
+        .unwrap();
+    let engine = packages
+        .iter()
+        .find(|p| p["name"] == "native-pwsh")
+        .unwrap();
+    let mut pending = vec![editor["id"].as_str().unwrap()];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(package) = pending.pop() {
+        if !visited.insert(package) {
+            continue;
+        }
+        assert_ne!(
+            package,
+            engine["id"].as_str().unwrap(),
+            "editor must call the host, not link the engine"
+        );
+        let node = metadata["resolve"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == package)
+            .unwrap();
+        pending.extend(
+            node["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap()),
+        );
     }
 }

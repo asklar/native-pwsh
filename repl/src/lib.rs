@@ -2,44 +2,27 @@
 // Licensed under the MIT License.
 
 #[cfg(windows)]
+mod abi;
+#[cfg(windows)]
 mod editor;
 
 #[cfg(windows)]
-struct StandardOutput;
-
-#[cfg(windows)]
-impl native_pwsh::Output for StandardOutput {
-    fn write(
-        &mut self,
-        stream: native_pwsh::Stream,
-        bytes: &[u8],
-    ) -> Result<(), native_pwsh::EngineError> {
-        use std::io::Write;
-        match stream {
-            native_pwsh::Stream::Output => {
-                let mut output = std::io::stdout().lock();
-                output.write_all(bytes)?;
-                output.flush()?;
-            }
-            native_pwsh::Stream::Error => {
-                let mut output = std::io::stderr().lock();
-                output.write_all(bytes)?;
-                output.flush()?;
-            }
-        }
-        Ok(())
+#[no_mangle]
+pub extern "C" fn native_pwsh_editor_v2(version: u32, size: usize) -> *const abi::Api {
+    if version != abi::VERSION || size != std::mem::size_of::<abi::Api>() {
+        return std::ptr::null();
     }
+    &editor::API
 }
 
-/// Primitive-only ABI: no Rust-owned values or allocators cross the DLL boundary.
-#[cfg(windows)]
-#[no_mangle]
-pub extern "C" fn native_pwsh_repl_v1(no_logo: i32) -> i32 {
-    match native_pwsh::Context::current().and_then(|context| editor::run(context, no_logo != 0)) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("{error}");
-            1
-        }
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_interface_requests_fail_before_returning_function_pointers() {
+        assert!(native_pwsh_editor_v2(1, std::mem::size_of::<abi::Api>()).is_null());
+        assert!(native_pwsh_editor_v2(abi::VERSION, 0).is_null());
+        assert!(!native_pwsh_editor_v2(abi::VERSION, std::mem::size_of::<abi::Api>()).is_null());
     }
 }

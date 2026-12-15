@@ -305,6 +305,65 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         0
     );
     assert_ne!(unsafe { GetConsoleMode(console.0 .0, &mut output_mode) }, 0);
+    let incompatible = fixture.root.join("incompatible-editor");
+    std::fs::create_dir(&incompatible).unwrap();
+    let isolated = incompatible.join("native-pwsh.exe");
+    std::fs::copy(native, &isolated).unwrap();
+    for corrupt in [false, true] {
+        if corrupt {
+            std::fs::write(
+                incompatible.join("native_pwsh_repl.dll"),
+                b"invalid editor image",
+            )
+            .unwrap();
+        }
+        let output = Command::new(&isolated)
+            .current_dir(&fixture.root)
+            .env("TEMP", &fixture.root)
+            .env("TMP", &fixture.root)
+            .stdin(Stdio::from(input.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot load interactive component"),
+            "{output:?}"
+        );
+    }
+    let legacy_source = incompatible.join("legacy.rs");
+    std::fs::write(
+        &legacy_source,
+        "#[no_mangle] pub extern \"C\" fn native_pwsh_repl_v1(_: i32) -> i32 { 99 }",
+    )
+    .unwrap();
+    let compiled = Command::new("rustc")
+        .current_dir(&incompatible)
+        .args([
+            "--crate-type",
+            "cdylib",
+            "--crate-name",
+            "legacy_editor",
+            "-o",
+        ])
+        .arg(incompatible.join("native_pwsh_repl.dll"))
+        .arg(&legacy_source)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let output = Command::new(&isolated)
+        .current_dir(&fixture.root)
+        .env("TEMP", &fixture.root)
+        .env("TMP", &fixture.root)
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no editor v2 interface"),
+        "{output:?}"
+    );
     let feed = |source: &str| {
         let records: Vec<_> = source
             .encode_utf16()

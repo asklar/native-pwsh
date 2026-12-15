@@ -62,7 +62,9 @@ function packageRelease(root, destination) {
     platform: process.platform, architecture: process.arch,
     rust: command("rustc", ["--version"]), cargo: command("cargo", ["--version"]),
     executable: "native-pwsh.exe", sha256,
-    interactiveComponent: { file: "native_pwsh_repl.dll", sha256: editorSHA256, loading: "Interactive-only; not loaded by command invocations" },
+    interactiveComponent: { file: "native_pwsh_repl.dll", sha256: editorSHA256,
+      interface: "native_pwsh_editor_v2", ownership: "Editor only; execution and session state stay in the executable",
+      loading: "Interactive-only; not loaded by command invocations" },
     signing: "Unsigned local development artifact; not a signed production distribution.",
     qualification: "Packaging does not run tests. Use the recorded conformance and benchmark evidence for this exact revision.",
     notices: ["LICENSE.txt", "third-party-notices.json", "third-party"]

@@ -12,5 +12,4 @@ name = "native_pwsh_repl"
 crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
-native-pwsh = { path = ".." }
 rustyline = { version = "19", default-features = false }

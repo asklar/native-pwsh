@@ -259,6 +259,19 @@ loaded only after interactive routing. Command invocations neither load nor
 require this component, so editor code and dependencies are absent from their
 image. Keep the executable and editor DLL together when distributing the REPL;
 the executable remains the only user-facing entrypoint.
+The executable owns the prompt loop, engine, session state and command
+execution. It asks the DLL for the next edited line, then executes that line
+itself. The DLL contains Rustyline, history, completion display and clipboard
+paste, not a second compiled engine. A synchronous host callback checks whether
+input needs another line; completion names are copied into the editor before
+each read. No session objects, Rust strings or allocators cross the DLL boundary.
+
+The versioned `native_pwsh_editor_v2` interface uses opaque editor handles,
+borrowed UTF-8 slices and function pointers. The DLL frees its editor and the
+EXE owns received input. Keep matching EXE/DLL versions together: an older DLL
+without this interface fails with a terminal diagnostic rather than running
+a separate engine or falling back. Missing/corrupt editor components do not
+affect command invocations. Editor loading does not display Windows error dialogs.
 Variables, admitted static functions, cwd, environment, `$?` and
 `$LASTEXITCODE` survive between submissions:
 
@@ -426,8 +439,9 @@ Unknown types, members and overloads fail closed. CLR-specific Environment.Versi
 CurrentDirectory, assembly loading, Add-Type and reflection remain unsupported.
 The editor and completion tables are initialized only for interactive input.
 On Windows their native DLL is not loaded or required by command invocations.
-The latest full benchmark above includes this editor-isolated revision and
-compares it with real pwsh. The matched REPL/no-REPL comparison is separate
+The full benchmark above records the earlier `7538d0a` engine and editor
+architecture, not the later host-driven editor refactor. The matched
+REPL/no-REPL comparison is separate
 evidence; the full comparison does not prove universal zero REPL cost.
 
 The CLI uses a complete source string. It must finish parsing and eligibility

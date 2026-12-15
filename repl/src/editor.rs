@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use native_pwsh::{process, Context, EngineError, Session};
+use super::abi::{self, Api, Emit, Request, Text, Validate};
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -9,12 +9,13 @@ use rustyline::hint::Hinter;
 use rustyline::history::MemHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Behavior, CompletionType, Config, Editor, Helper};
-use std::io::Write;
+use std::ffi::c_void;
 
 struct ReplHelper {
     commands: Vec<String>,
     variables: Vec<String>,
     maximum: usize,
+    validate: Validate,
 }
 
 impl Helper for ReplHelper {}
@@ -94,115 +95,160 @@ impl Validator for ReplHelper {
         let source = context.input();
         Ok(if source.len() > self.maximum {
             ValidationResult::Invalid(Some("interactive source limit exceeded".into()))
-        } else if Session::needs_more_input(source) {
-            ValidationResult::Incomplete
         } else {
-            ValidationResult::Valid(None)
+            match unsafe { (self.validate)(Text::new(source)) } {
+                0 => ValidationResult::Valid(None),
+                1 => ValidationResult::Incomplete,
+                _ => {
+                    return Err(ReadlineError::Io(std::io::Error::other(
+                        "host input validation failed",
+                    )))
+                }
+            }
         })
     }
 }
 
-fn editor_error(error: ReadlineError) -> EngineError {
-    EngineError::new(format!("interactive input: {error}"))
-}
+type LineEditor = Editor<ReplHelper, MemHistory>;
 
-struct InteractiveOutput<'a> {
-    editor: &'a mut Editor<ReplHelper, MemHistory>,
-}
-
-impl native_pwsh::Output for InteractiveOutput<'_> {
-    fn write(&mut self, stream: native_pwsh::Stream, bytes: &[u8]) -> Result<(), EngineError> {
-        native_pwsh::Output::write(&mut super::StandardOutput, stream, bytes)
+fn create(maximum: usize, validate: Validate) -> Result<LineEditor, String> {
+    if maximum == 0 || maximum > isize::MAX as usize {
+        return Err("invalid interactive source limit".into());
     }
-
-    fn clear_host(&mut self) -> Result<(), EngineError> {
-        self.editor.clear_screen().map_err(editor_error)
-    }
-}
-
-pub(super) fn run(mut context: Context, no_logo: bool) -> Result<i32, EngineError> {
-    context.clear_host = true;
-    context.native_console = true;
-    let mut session = Session::new(context);
     let config = Config::builder()
         .behavior(Behavior::PreferTerm)
         .max_history_size(100)
-        .map_err(editor_error)?
+        .map_err(|e| e.to_string())?
         .completion_type(CompletionType::Circular)
         .bell_style(rustyline::config::BellStyle::None)
         .build();
-    let mut editor = Editor::<ReplHelper, MemHistory>::with_config(config).map_err(editor_error)?;
+    let mut editor = LineEditor::with_config(config).map_err(|e| e.to_string())?;
     editor.set_helper(Some(ReplHelper {
         commands: Vec::new(),
         variables: Vec::new(),
-        maximum: session.context.limits.max_source_bytes,
+        maximum,
+        validate,
     }));
-    if !no_logo {
-        writeln!(
-            std::io::stdout().lock(),
-            "native-pwsh: native-only interactive session; no profiles or pwsh fallback."
-        )?;
+    Ok(editor)
+}
+
+unsafe fn names(data: *const Text, count: usize, maximum: usize) -> Result<Vec<String>, String> {
+    if count > 65536 || (count != 0 && data.is_null()) {
+        return Err("invalid editor completion list".into());
     }
-    loop {
-        session
-            .context
-            .cancelled
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let helper = editor.helper_mut().unwrap();
-        helper.commands = session.command_names().map(str::to_owned).collect();
-        helper
-            .commands
-            .sort_by_key(|name| name.to_ascii_lowercase());
-        helper
-            .commands
-            .dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-        helper.variables = session
-            .variable_names()
-            .map(|name| format!("${name}"))
-            .chain(
-                session
-                    .environment_names()
-                    .map(|name| format!("$env:{name}")),
-            )
-            .collect();
-        helper.variables.sort_by_key(|name| name.to_lowercase());
-        helper
-            .variables
-            .dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-        let prompt = format!("native-pwsh {}> ", session.context.cwd.display());
-        let source = match editor.readline(prompt.as_str()) {
-            Ok(source) => source,
-            Err(ReadlineError::Interrupted) => {
-                writeln!(std::io::stdout().lock(), "^C")?;
-                continue;
+    let list = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, count) }
+    };
+    let mut bytes = 0usize;
+    list.iter()
+        .map(|value| {
+            let value = unsafe { value.as_str() }?;
+            bytes = bytes
+                .checked_add(value.len())
+                .filter(|n| *n <= maximum)
+                .ok_or("editor completion byte limit exceeded")?;
+            Ok(value.to_owned())
+        })
+        .collect()
+}
+
+fn boundary<T>(
+    emit: Emit,
+    output: *mut c_void,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Option<T> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+        .unwrap_or_else(|_| Err("interactive editor panicked".into()));
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            unsafe {
+                emit(output, Text::new(&error));
             }
-            Err(ReadlineError::Eof) => return Ok(0),
-            Err(error) => return Err(editor_error(error)),
-        };
-        if source.trim().is_empty() {
-            continue;
-        }
-        if source.len() <= 16 * 1024 {
-            editor
-                .add_history_entry(source.as_str())
-                .map_err(editor_error)?;
-        }
-        // The editor owns Ctrl+C and console modes only while reading input.
-        // Execution uses the existing cancellation/job lifecycle instead.
-        #[cfg(windows)]
-        let _console = process::ConsoleCancellation::install(&session.context)?;
-        match session.execute(
-            &source,
-            &mut InteractiveOutput {
-                editor: &mut editor,
-            },
-        ) {
-            Ok(result) if result.exited => return Ok(result.completion.exit_code),
-            Ok(_) => {}
-            Err(error) => eprintln!("{error}"),
+            None
         }
     }
 }
+
+unsafe extern "C" fn create_api(
+    maximum: usize,
+    validate: Validate,
+    emit: Emit,
+    output: *mut c_void,
+) -> *mut c_void {
+    boundary(emit, output, || create(maximum, validate)).map_or(std::ptr::null_mut(), |editor| {
+        Box::into_raw(Box::new(editor)).cast()
+    })
+}
+
+unsafe extern "C" fn read_api(
+    handle: *mut c_void,
+    request: *const Request,
+    emit: Emit,
+    output: *mut c_void,
+) -> i32 {
+    boundary(emit, output, || {
+        let editor =
+            unsafe { handle.cast::<LineEditor>().as_mut() }.ok_or("missing editor handle")?;
+        let request = unsafe { request.as_ref() }.ok_or("missing editor request")?;
+        let maximum = editor.helper().unwrap().maximum;
+        let prompt = unsafe { request.prompt.as_str() }?;
+        if prompt.len() > maximum {
+            return Err("interactive prompt limit exceeded".into());
+        }
+        let helper = editor.helper_mut().unwrap();
+        helper.commands = unsafe { names(request.commands, request.command_count, maximum) }?;
+        helper.variables = unsafe { names(request.variables, request.variable_count, maximum) }?;
+        match editor.readline(prompt) {
+            Ok(source) => {
+                if source.len() > maximum {
+                    return Err("interactive source limit exceeded".into());
+                }
+                if !source.trim().is_empty() && source.len() <= 16 * 1024 {
+                    editor
+                        .add_history_entry(source.as_str())
+                        .map_err(|e| e.to_string())?;
+                }
+                unsafe {
+                    emit(output, Text::new(&source));
+                }
+                Ok(abi::LINE)
+            }
+            Err(ReadlineError::Interrupted) => Ok(abi::INTERRUPTED),
+            Err(ReadlineError::Eof) => Ok(abi::EOF),
+            Err(error) => Err(format!("interactive input: {error}")),
+        }
+    })
+    .unwrap_or(abi::ERROR)
+}
+
+unsafe extern "C" fn clear_api(handle: *mut c_void, emit: Emit, output: *mut c_void) -> i32 {
+    boundary(emit, output, || {
+        let editor =
+            unsafe { handle.cast::<LineEditor>().as_mut() }.ok_or("missing editor handle")?;
+        editor.clear_screen().map_err(|e| e.to_string())?;
+        Ok(abi::LINE)
+    })
+    .unwrap_or(abi::ERROR)
+}
+
+unsafe extern "C" fn destroy_api(handle: *mut c_void) {
+    if !handle.is_null() {
+        // This handle was allocated by create_api in this same component.
+        drop(unsafe { Box::from_raw(handle.cast::<LineEditor>()) });
+    }
+}
+
+pub(super) static API: Api = Api {
+    version: abi::VERSION,
+    size: std::mem::size_of::<Api>(),
+    create: create_api,
+    read: read_api,
+    clear: clear_api,
+    destroy: destroy_api,
+};
 
 #[cfg(test)]
 mod tests {
@@ -214,6 +260,7 @@ mod tests {
             commands: vec!["Get-Content".into(), "Get-ChildItem".into(), "greet".into()],
             variables: vec!["$local".into(), "$env:NATIVE_TEST".into()],
             maximum: 1024,
+            validate: complete,
         };
         let history = MemHistory::new();
         let context = rustyline::Context::new(&history);
@@ -254,5 +301,50 @@ mod tests {
             "$env:NATIVE_TEST"
         );
         assert!(helper.complete("'$lo", 4, &context).unwrap().1.is_empty());
+    }
+
+    unsafe extern "C" fn complete(_: Text) -> i32 {
+        0
+    }
+
+    #[test]
+    fn completion_lists_are_copied_and_checked_before_use() {
+        let source = String::from("$env:雪");
+        let list = [Text::new(&source)];
+        let names = unsafe { super::names(list.as_ptr(), 1, 128) }.unwrap();
+        drop(source);
+        assert_eq!(names, ["$env:雪"]);
+        assert!(unsafe { super::names(std::ptr::null(), 1, 128) }.is_err());
+        let source = "too long";
+        assert!(unsafe { super::names([Text::new(source)].as_ptr(), 1, 2) }.is_err());
+        let invalid = [Text {
+            data: std::ptr::null(),
+            len: 1,
+        }];
+        assert!(unsafe { super::names(invalid.as_ptr(), 1, 128) }.is_err());
+    }
+
+    unsafe extern "C" fn capture(output: *mut c_void, text: Text) {
+        unsafe { &mut *output.cast::<String>() }.push_str(unsafe { text.as_str() }.unwrap());
+    }
+
+    #[test]
+    fn interface_errors_and_panics_return_diagnostics_without_unwinding_into_host() {
+        let mut error = String::new();
+        let output = (&mut error as *mut String).cast();
+        assert_eq!(
+            unsafe { read_api(std::ptr::null_mut(), std::ptr::null(), capture, output) },
+            abi::ERROR
+        );
+        assert!(error.contains("missing editor handle"));
+        error.clear();
+        assert!(boundary::<()>(capture, output, || panic!("test-only editor fault")).is_none());
+        assert_eq!(error, "interactive editor panicked");
+        error.clear();
+        assert!(unsafe { create_api(0, complete, capture, output) }.is_null());
+        assert!(error.contains("invalid interactive source limit"));
+        unsafe {
+            destroy_api(std::ptr::null_mut());
+        }
     }
 }

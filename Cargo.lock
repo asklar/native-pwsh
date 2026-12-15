@@ -196,7 +196,6 @@ dependencies = [
 name = "native-pwsh-repl"
 version = "0.1.0"
 dependencies = [
- "native-pwsh",
  "rustyline",
 ]
 
