@@ -1,0 +1,99 @@
+name: Versioned Windows release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Validate tag against both package versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node tools/prepare-release.cjs "$RELEASE_TAG"
+
+  qualify:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    needs: [version, qualify]
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: native-pwsh-windows-*-${{ github.sha }}
+          path: ${{ runner.temp }}\native-pwsh-qualified-releases
+      - name: Verify both native architectures and prepare versioned ZIPs
+        id: package
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          QUALIFIED_REVISION: ${{ github.sha }}
+        run: |
+          $assets = @()
+          foreach ($architecture in @('x64', 'arm64')) {
+            $package = Join-Path $env:RUNNER_TEMP "native-pwsh-qualified-releases\native-pwsh-windows-$architecture-$env:QUALIFIED_REVISION"
+            node tools\prepare-release.cjs $env:RELEASE_TAG $package $env:QUALIFIED_REVISION $architecture
+            if ($LASTEXITCODE -ne 0) { throw "Qualified $architecture release package validation failed" }
+            $name = "native-pwsh-$env:RELEASE_TAG-windows-$architecture.zip"
+            $zip = Join-Path $env:RUNNER_TEMP $name
+            if (Test-Path -LiteralPath $zip) { throw 'Release archive destination already exists' }
+            Compress-Archive -Path "$package\*" -DestinationPath $zip -CompressionLevel Optimal
+            $checksum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText("$zip.sha256", "$checksum  $name`n", [Text.UTF8Encoding]::new($false))
+            $assets += $zip, "$zip.sha256"
+          }
+          $assetList = Join-Path $env:RUNNER_TEMP 'native-pwsh-release-assets.json'
+          [IO.File]::WriteAllText($assetList, ($assets | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+          "assets=$assetList" >> $env:GITHUB_OUTPUT
+      - name: Publish new unsigned release without replacing existing assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+          RELEASE_PRERELEASE: ${{ steps.package.outputs.prerelease }}
+          RELEASE_ASSETS: ${{ steps.package.outputs.assets }}
+        run: |
+          $notes = @"
+          Unsigned native Windows x64 and ARM64 development builds of native-pwsh $env:RELEASE_VERSION.
+
+          Extract the ZIP and keep native-pwsh.exe and native_pwsh_repl.dll together.
+          The editor DLL is loaded only for interactive use. No .NET runtime is required
+          on the native path; unsupported commands still require real PowerShell.
+
+          Includes component hashes, source revision, compiler identity and license notices.
+          The accompanying .sha256 file verifies the ZIP. These artifacts are not code-signed.
+          Qualification: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+          "@
+          $arguments = @('release', 'create', $env:RELEASE_TAG, '--verify-tag',
+            '--title', "native-pwsh $env:RELEASE_TAG", '--notes', $notes)
+          $arguments += @(Get-Content -LiteralPath $env:RELEASE_ASSETS -Raw | ConvertFrom-Json)
+          if ($env:RELEASE_PRERELEASE -eq 'true') { $arguments += '--prerelease' }
+          gh @arguments
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed; existing releases are never overwritten' }

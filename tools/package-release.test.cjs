@@ -8,7 +8,7 @@ const os = require("node:os");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 
-function fixture(dirty = false, missingNotice = false, dependency = {}, externalTarget = false) {
+function fixture(dirty = false, missingNotice = false, dependency = {}, externalTarget = false, architecture = "x64") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-pwsh-package-test-"));
   const repo = path.join(root, "source");
   fs.mkdirSync(repo);
@@ -44,7 +44,7 @@ function fixture(dirty = false, missingNotice = false, dependency = {}, external
   vm.runInNewContext(source, {
     module, exports: module.exports,
     require: name => name === "node:child_process" ? { spawnSync: invoke } : require(name),
-    process: { platform: "win32", arch: "x64" }
+    process: { platform: "win32", arch: architecture }
   });
   return { root, repo, packageRelease: module.exports.packageRelease,
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
@@ -69,6 +69,13 @@ test("incomplete command/editor bundles cannot produce a successful package", ()
     const destination = path.join(f.root, "package");
     assert.throws(() => f.packageRelease(f.repo, destination), /native_pwsh_repl\.dll/);
     assert(!fs.existsSync(destination));
+  } finally { f.cleanup(); }
+});
+test("native ARM64 packages record their actual architecture", () => {
+  const f = fixture(false, false, {}, false, "arm64");
+  try {
+    const metadata = f.packageRelease(f.repo, path.join(f.root, "package"));
+    assert.equal(metadata.architecture, "arm64");
   } finally { f.cleanup(); }
 });
 test("local package preserves exact binary/license data and records committed identity", () => {

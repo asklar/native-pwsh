@@ -633,6 +633,46 @@ retains an unsigned commit-labelled artifact. A workflow file is not proof
 that a particular run passed; inspect its actual result before using an
 artifact as qualified evidence. No signed release is created automatically.
 
+### Versioned Windows releases
+
+Pushing a version tag such as `v0.1.0` starts the
+[release workflow](.github/workflows/release.yml). The tag must match the
+`[package].version` in both `Cargo.toml` and `repl\Cargo.toml`; a mismatch fails
+before the build. Preview versions such as `v0.2.0-preview.1` become GitHub
+prereleases. Normal pushes and pull requests build and test but do not publish
+releases.
+
+Qualification runs natively on Windows x64 (`windows-2025`) and Windows ARM64
+(`windows-11-arm`), each with its own Rust 1.100.0 toolchain and checksum-pinned
+PowerShell 7.7.1 reference for that architecture. Both must pass the full live
+differential suite, editor/ABI checks and packaging before either ZIP is
+published. The fixed captured-reference execution is x64-only and is skipped
+on ARM64; ARM64 still runs the live paired catalog, not an emulated x64 build.
+
+Each release contains:
+
+- `native-pwsh-v<VERSION>-windows-x64.zip` and its `.sha256` checksum file.
+- `native-pwsh-v<VERSION>-windows-arm64.zip` and its `.sha256` checksum file.
+
+Each ZIP includes the matching executable and editor DLL, component hashes,
+source revision/compiler identity and license notices. Publication verifies
+both component hashes and actual PE machine types, not just archive names.
+The binaries are **unsigned**. A publishing failure never overwrites an
+existing release or replaces its assets; first inspect whether a release was
+already created before retrying.
+
+After updating both versions, refreshing `Cargo.lock`, committing and pushing
+the qualified source, create an annotated tag and push only that tag:
+
+```powershell
+git tag -a v0.1.0 -m "native-pwsh v0.1.0"
+git push origin v0.1.0
+```
+
+These are maintainer commands, not automatic version bumps. The workflow does
+not create tags or promote an unqualified local build. Its GitHub token has
+write access only in the final publishing job; build/test jobs stay read-only.
+
 Tests use synthetic disposable fixtures, not private agent histories. Differential
 tests must assert native-only routing when testing native semantics; an auto-mode
 test passing through pwsh is not evidence that a cmdlet is implemented natively.

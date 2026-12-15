@@ -22,6 +22,7 @@ function packageRelease(root, destination) {
     return result.stdout.trim();
   };
   if (process.platform !== "win32") throw new Error("The current qualified release package is Windows-only.");
+  if (!["x64", "arm64"].includes(process.arch)) throw new Error("Windows release architecture must be x64 or arm64.");
   if (fs.existsSync(destination)) throw new Error("Package destination already exists; it will not be overwritten.");
   if (command("git", ["status", "--porcelain"])) throw new Error("Release packaging requires a clean committed source tree.");
   const revision = command("git", ["rev-parse", "HEAD"]);
