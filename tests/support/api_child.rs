@@ -1,6 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+fn publish_pid(root: &std::path::Path, name: &str) {
+    let staging=root.join(format!("{name}.{}.tmp",std::process::id()));
+    std::fs::write(&staging,std::process::id().to_string()).unwrap();
+    // Existence must mean the complete PID is readable, not merely that the
+    // writer has created the file. The observer may run on another CPU.
+    std::fs::rename(staging,root.join(name)).unwrap();
+}
+
 fn main() {
     let root = std::path::PathBuf::from(std::env::var_os("NPWSH_API_OWNED_ROOT").unwrap());
     assert!(root.is_absolute());
@@ -8,7 +16,7 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if std::env::var("NPWSH_PIPE_HELPER").as_deref()==Ok("1") {
         use std::io::{Read,Write};
-        std::fs::write(root.join(format!("{}.pid",args[0])),std::process::id().to_string()).unwrap();
+        publish_pid(&root,&format!("{}.pid",args[0]));
         let code=args.get(1).and_then(|value|value.parse::<i32>().ok()).unwrap_or(0);
         match args[0].as_str() {
             "emit"=>{
@@ -68,7 +76,7 @@ fn main() {
         std::env::var("NPWSH_API_CHILD_VALUE").unwrap());
     std::fs::write(root.join("observation"), observation).unwrap();
     if std::env::var("NPWSH_API_WAIT").as_deref() == Ok("1") {
-        std::fs::write(root.join("ready"), std::process::id().to_string()).unwrap();
+        publish_pid(&root,"ready");
         loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
     }
     std::process::exit(37);

@@ -533,6 +533,15 @@ fn native_stdin_matches_outputencoding_and_handles_early_consumer_exit() {
     let ready = fixture.path().join("ready");
     std::thread::scope(|scope| {
         scope.spawn(move || {
+            struct CancelOnExit<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for CancelOnExit<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // A failing readiness/PID assertion must fail the test, not strand
+            // its writer forever inside a full pipe.
+            let _cancel_on_exit = CancelOnExit(&cancelled);
             use std::time::{Duration, Instant};
             let deadline = Instant::now() + Duration::from_secs(10);
             while !ready.exists() {
