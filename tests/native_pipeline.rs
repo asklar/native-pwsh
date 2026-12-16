@@ -313,6 +313,121 @@ fn literal_scriptblock_strings_feed_native_stdin_like_pwsh() {
 }
 
 #[test]
+fn alternating_native_cmdlet_groups_match_pwsh_and_preserve_the_final_sink() {
+    let (fixture, context, executable) = pipeline_fixture();
+    std::fs::write(
+        fixture.path().join("emit-bytes"),
+        "beta\r\nalpha\n\n雪-🦀\rtail",
+    )
+    .unwrap();
+    let oracle = native_pwsh::process::resolve_fallback(
+        &context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    let emit = native(&executable, "emit");
+    let copy = native(&executable, "copy");
+    let record = native(&executable, "record");
+    for pipeline in [
+        format!("{emit} | Where-Object {{ $_ -like '*alpha*' }} | {record}"),
+        format!("{emit} | Select-Object -First 0 | {record}"),
+        format!("{emit} | {copy} | Select-Object -First 3 | {copy} | {record}"),
+        format!("{emit} | Select-Object -First 4 | {copy} | Sort-Object | {copy} | Where-Object {{ $_ -like '*beta*' }} | {record}"),
+        format!("{} | Where-Object {{ $_ -like '*' }} | {record}", native(&executable, "emit 7")),
+        format!("$lines = {emit} | Where-Object {{ $_ -like '*alpha*' }} | {copy}; $lines"),
+    ] {
+        let source = format!("'once' >> 'trace.txt'; {pipeline}; \"$LASTEXITCODE/$?\"");
+        let expected = Command::new(&oracle)
+            .current_dir(fixture.path()).envs(&context.environment)
+            .args(["-nop", "-noni", "-c", &source]).output().unwrap();
+        let recorded = fixture.path().join("received-bytes");
+        let bytes = if recorded.exists() {
+            let bytes = std::fs::read(&recorded).unwrap();
+            std::fs::remove_file(&recorded).unwrap();
+            Some(bytes)
+        } else { None };
+        let mut session = Session::new(context.clone());
+        let mut output = CapturedOutput::default();
+        let result = session.execute(&source, &mut output).unwrap();
+        assert_eq!(Some(result.completion.exit_code), expected.status.code(), "{source}");
+        assert_eq!(output.stdout, expected.stdout, "{source}");
+        assert_eq!(output.stderr, expected.stderr, "{source}");
+        if let Some(bytes) = bytes {
+            assert_eq!(std::fs::read(&recorded).unwrap(), bytes, "{source}");
+            std::fs::remove_file(&recorded).unwrap();
+        }
+        assert_eq!(std::fs::read(fixture.path().join("trace.txt")).unwrap(), b"once\r\nonce\r\n", "{source}");
+        std::fs::remove_file(fixture.path().join("trace.txt")).unwrap();
+    }
+}
+
+#[test]
+fn native_group_source_wait_drains_downstream_output_and_streams_input() {
+    use native_pwsh::{EngineError, Output, Stream};
+    for mode in ["gated-lines", "gated-eof"] {
+        let (fixture, mut context, executable) = pipeline_fixture();
+        std::fs::write(
+            fixture.path().join("emit-bytes"),
+            vec![b'x'; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        context.cancelled = cancel.clone();
+        let (done, wait) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            if wait
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+            {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        struct Wake {
+            root: std::path::PathBuf,
+            bytes: Vec<u8>,
+        }
+        impl Output for Wake {
+            fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                assert_eq!(stream, Stream::Output);
+                self.bytes.extend_from_slice(bytes);
+                if self.bytes.len() == 2 * 1024 * 1024 {
+                    std::fs::write(self.root.join("input-ack"), b"ready")?;
+                }
+                Ok(())
+            }
+        }
+        let source = format!(
+            "'once' >> 'trace.txt'; {} | Where-Object {{ $_ -like '*' }} | {}",
+            native(&executable, mode),
+            native(&executable, "duplex 0 observe")
+        );
+        let mut output = Wake {
+            root: fixture.path().into(),
+            bytes: Vec::new(),
+        };
+        let result = Session::new(context).execute(&source, &mut output);
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        assert_eq!(result.unwrap().completion.exit_code, 0);
+        assert_eq!(output.bytes.len(), 2 * 1024 * 1024);
+        assert!(output.bytes.iter().all(|byte| *byte == b'x'));
+        assert_eq!(
+            std::fs::read(fixture.path().join("received-bytes")).unwrap(),
+            b"first\r\nsecond\r\n"
+        );
+        assert_eq!(
+            std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+            b"once\r\n"
+        );
+    }
+}
+
+#[test]
 fn native_stdin_rejects_unqualified_formats_and_source_before_any_effects() {
     let (fixture, context, executable) = pipeline_fixture();
     let copy = native(&executable, "copy");
@@ -476,7 +591,7 @@ fn native_json_documents_and_unsupported_downstream_work_are_preflighted() {
             native(&executable, "emit")
         ),
         format!(
-            "{} | Where-Object {{ $true }} | {}",
+            "{} | Where-Object {{ $true }} | {} | definitely-not-a-supported-command.exe",
             native(&executable, "emit"),
             native(&executable, "copy")
         ),
@@ -500,6 +615,11 @@ fn cancellation_stops_every_native_stage_without_replaying_the_prefix() {
     let (fixture, context, executable) = pipeline_fixture();
     let mut session = Session::new(context);
     for pipeline in [
+        format!(
+            "{} | Where-Object {{ $_ -like '*' }} | {}",
+            native(&executable, "wait-lines"),
+            native(&executable, "copy")
+        ),
         format!(
             "{} | {} | Where-Object {{ $_ -like '*never*' }}",
             native(&executable, "wait-lines"),
@@ -560,7 +680,7 @@ fn cancellation_stops_every_native_stage_without_replaying_the_prefix() {
     }
     assert_eq!(
         std::fs::read(fixture.path().join("trace.txt")).unwrap(),
-        b"once\r\nonce\r\n"
+        b"once\r\nonce\r\nonce\r\n"
     );
 }
 

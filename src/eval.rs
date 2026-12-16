@@ -147,18 +147,17 @@ pub(crate) fn is_native(command: &Command) -> bool {
     spec(&name).is_none() && crate::intrinsics::spec(&name).is_none()
 }
 
-pub(crate) fn native_span(pipeline: &Pipeline) -> Result<Option<(usize, usize)>, EngineError> {
-    let mut span = None;
+pub(crate) fn native_spans(pipeline: &Pipeline) -> Vec<std::ops::Range<usize>> {
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, stage) in pipeline.stages.iter().enumerate() {
         if matches!(stage,Stage::Command(command) if is_native(command)) {
-            span=Some(match span {
-                None=>(index,index+1),
-                Some((start,end)) if index==end=>(start,index+1),
-                Some(_)=>return Err(EngineError::new("multiple native/object conversion boundaries in one pipeline are not qualified")),
-            });
+            match spans.last_mut() {
+                Some(span) if span.end == index => span.end += 1,
+                _ => spans.push(index..index + 1),
+            }
         }
     }
-    Ok(span)
+    spans
 }
 
 pub fn execute(
@@ -1440,7 +1439,8 @@ impl Evaluator<'_> {
 
     fn pipeline(&mut self, pipeline: &Pipeline, capture: bool) -> Result<Run, EngineError> {
         if !capture && pipeline.redirections.is_empty() {
-            if let Some((start, end)) = native_span(pipeline)? {
+            if let Some(span) = native_spans(pipeline).last() {
+                let (start, end) = (span.start, span.end);
                 if start > 0 && end == pipeline.stages.len() {
                     let commands = self.native_commands(&pipeline.stages[start..end], true)?;
                     self.flush_output()?;
@@ -1601,9 +1601,10 @@ impl Evaluator<'_> {
                             result
                         }
                     } else {
-                        let (_, end) = native_span(pipeline)?.ok_or_else(|| {
-                            EngineError::new("native pipeline layout unavailable")
-                        })?;
+                        let end = native_spans(pipeline)
+                            .first()
+                            .ok_or_else(|| EngineError::new("native pipeline layout unavailable"))?
+                            .end;
                         if end - index > 1 || end < pipeline.stages.len() || capture {
                             let mut result = self.native_segment(
                                 pipeline,
@@ -1860,6 +1861,7 @@ impl Evaluator<'_> {
         let mut pending = vec![source.values.into_iter()];
         while !pending.is_empty() {
             self.step()?;
+            sink.poll_native_output(self.output)?;
             let index = pending.len() - 1;
             let Some(item) = pending[index].next() else {
                 if index == 0 {
@@ -1928,7 +1930,9 @@ impl Evaluator<'_> {
                     }
                     if let Some(reader) = &mut native {
                         use crate::process::pipeline::LineEvent;
-                        match reader.next(self.context)? {
+                        match reader
+                            .next_with(self.context, || sink.poll_native_output(self.output))?
+                        {
                             LineEvent::Output(line) => {
                                 let value = Value::String(line);
                                 self.account(&value)?;
@@ -2103,7 +2107,7 @@ impl Evaluator<'_> {
         pipeline: &Pipeline,
         span: std::ops::Range<usize>,
         source: Run,
-        sink: crate::sinks::PreparedSink,
+        mut sink: crate::sinks::PreparedSink,
         capture: bool,
         success: bool,
     ) -> Result<Run, EngineError> {
@@ -2156,7 +2160,7 @@ impl Evaluator<'_> {
         }
         let mut values = Vec::new();
         let completion = loop {
-            match native.next(self.context)? {
+            match native.next_with(self.context, || sink.poll_native_output(self.output))? {
                 LineEvent::Output(line) => {
                     let value = Value::String(line);
                     self.account(&value)?;
@@ -2169,7 +2173,7 @@ impl Evaluator<'_> {
         };
         self.last_exit = Some(completion.last_exit);
         tail.stages[0] = Stage::Expression(Expr::Literal(Value::Array(values)));
-        let result = self.pipeline(&tail, capture)?;
+        let result = self.pipeline_to(&tail, capture, Some(sink))?;
         self.success &= success && completion.success;
         Ok(result)
     }

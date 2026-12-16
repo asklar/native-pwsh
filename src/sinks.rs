@@ -172,6 +172,22 @@ impl PreparedSink {
         self.native.as_ref().and_then(|native| native.completion)
     }
 
+    pub(crate) fn poll_native_output(
+        &mut self,
+        output: &mut dyn Output,
+    ) -> Result<(), EngineError> {
+        if let Some(native) = &mut self.native {
+            native.process.drain_output(
+                &native.context,
+                &mut NativeOutput {
+                    output,
+                    streaming: self.streaming,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn write_structured_output(
         &mut self,
         values: &[Value],

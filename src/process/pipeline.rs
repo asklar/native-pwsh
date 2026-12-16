@@ -207,33 +207,42 @@ impl NativePipeline {
         self.input.take();
     }
 
+    pub(crate) fn drain_output(
+        &mut self,
+        context: &Context,
+        output: &mut dyn Output,
+    ) -> Result<(), EngineError> {
+        use std::sync::mpsc::TryRecvError;
+        for _ in 0..8 {
+            context.check_cancelled()?;
+            match self
+                .receiver
+                .as_ref()
+                .ok_or_else(|| EngineError::new("native pipeline is closed"))?
+                .try_recv()
+            {
+                Ok(chunk) => {
+                    let chunk = self.account_chunk(chunk?, context.limits.max_output_bytes)?;
+                    output.write(chunk.stream, &chunk.bytes)?;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_input(
         &mut self,
         bytes: &[u8],
         context: &Context,
         output: &mut dyn Output,
     ) -> Result<(), EngineError> {
-        use std::sync::mpsc::{TryRecvError, TrySendError};
+        use std::sync::mpsc::TrySendError;
         for bytes in bytes.chunks(8192) {
             let mut pending = bytes.to_vec();
             loop {
                 context.check_cancelled()?;
-                for _ in 0..8 {
-                    context.check_cancelled()?;
-                    let event = self
-                        .receiver
-                        .as_ref()
-                        .ok_or_else(|| EngineError::new("native pipeline is closed"))?
-                        .try_recv();
-                    match event {
-                        Ok(chunk) => {
-                            let chunk =
-                                self.account_chunk(chunk?, context.limits.max_output_bytes)?;
-                            output.write(chunk.stream, &chunk.bytes)?;
-                        }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                    }
-                }
+                self.drain_output(context, output)?;
                 let Some(sender) = &self.input else {
                     // PowerShell drains upstream after an application closes stdin.
                     return Ok(());
@@ -304,6 +313,14 @@ impl NativePipeline {
     }
 
     pub(crate) fn finish(&mut self, context: &Context) -> Result<Completion, EngineError> {
+        self.finish_with(context, || Ok(()))
+    }
+
+    fn finish_with(
+        &mut self,
+        context: &Context,
+        mut idle: impl FnMut() -> Result<(), EngineError>,
+    ) -> Result<Completion, EngineError> {
         self.close_input();
         if let Some(completion) = self.completion {
             return Ok(completion);
@@ -313,7 +330,7 @@ impl NativePipeline {
             success: true,
         };
         for child in &mut self.children {
-            let status = child.wait(context)?;
+            let status = child.wait_with(context, &mut idle)?;
             let code = super::exit_code(status)?;
             completion.last_exit = code;
             completion.success &= code == 0;
@@ -536,9 +553,14 @@ impl NativeLines {
         }
     }
 
-    pub(crate) fn next(&mut self, context: &Context) -> Result<LineEvent, EngineError> {
+    pub(crate) fn next_with(
+        &mut self,
+        context: &Context,
+        mut idle: impl FnMut() -> Result<(), EngineError>,
+    ) -> Result<LineEvent, EngineError> {
         loop {
             context.check_cancelled()?;
+            idle()?;
             if let Some(completion) = self.pipeline.prefix_completion()? {
                 return Ok(LineEvent::Progress(completion));
             }
@@ -562,7 +584,10 @@ impl NativeLines {
                     self.active = true;
                     continue;
                 }
-                return self.pipeline.finish(context).map(LineEvent::Complete);
+                return self
+                    .pipeline
+                    .finish_with(context, &mut idle)
+                    .map(LineEvent::Complete);
             }
             let event = if prefix_ready && !self.prefix_output.is_empty() {
                 let chunk = self.prefix_output.pop_front().unwrap();
@@ -608,7 +633,8 @@ impl NativeLines {
                 ReadEvent::Closed => {
                     self.eof = true;
                     if !prefix_ready {
-                        self.pipeline.children[self.pipeline.prefix_next].wait(context)?;
+                        self.pipeline.children[self.pipeline.prefix_next]
+                            .wait_with(context, &mut idle)?;
                     }
                 }
                 ReadEvent::Pending => {}

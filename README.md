@@ -285,7 +285,7 @@ has not been relabelled or recomputed using those routes.
 | Operators and binding | Shared regex/captures, presence/Not, explicit integer-width/Double/JSON type identities and standalone InputObject forms implemented. Unqualified .NET regex/culture/CLR domains and unsupported binding combinations still delegate. | Implemented bounded contract |
 | Other cmdlet parameters | ICU Sort-Object, finite Double Measure statistics, typed calculated Select fields and runtime Unicode file/pipeline Select-String implemented. Full parameter-set/common-parameter compatibility is not claimed. | Implemented bounded contract |
 | Language | Static nonrecursive functions/simple parameters/defaults, caller scopes, return streams, bounded for/while/do, local break/continue and runtime foreach/indexing implemented. Advanced functions/closures/dynamic execution remain excluded. | Implemented bounded contract |
-| Streams and lifecycle | On-demand Get-Content lines, native byte chains, object formatting into native stdin, native stdout-to-string cmdlet pipelines, bounded backpressure, output-failure latching and contained cancellation implemented. Alternating native/object/native groups and native-pipeline redirections remain excluded. | Implemented bounded contract |
+| Streams and lifecycle | On-demand Get-Content lines, native byte chains, object formatting into native stdin, alternating native/cmdlet/native groups, bounded backpressure, output-failure latching and contained cancellation implemented. Native-pipeline redirections remain excluded. | Implemented bounded contract |
 | Evidence and benchmark UX | Offline/preloaded viewer, incremental JSONL, portable raw evidence, phase diagnostics, owned warm/disabled module-cache experiments and local artifact tooling implemented. Full 634-case, 20-samples/backend warm-cache evidence is linked above. | Measurement published |
 | Real workload coverage | Separately authorized, privacy-scoped command corpus and held-out task evaluation. Synthetic cases do not establish this coverage. | Authorization required |
 | Production host integration | Separate approval/policy identity, sandbox/lifecycle integration, telemetry and rollback in the actual agent host. | Separately scoped |
@@ -526,6 +526,7 @@ records for supported cmdlets or assignment capture:
 ```powershell
 cmd.exe /d /c echo native | findstr.exe native
 where.exe pwsh.exe | Select-Object -First 1
+cmd.exe /d /c echo native | Where-Object { $_ -like '*native*' } | more.com
 $lines = cmd.exe /d /c echo captured
 $lines | Sort-Object
 ```
@@ -550,9 +551,13 @@ completion and `$LASTEXITCODE` behavior. Cancellation still terminates the
 entire contained chain. A producer that never exits can therefore require
 cancellation even when a later cmdlet has enough records.
 
-Only one consecutive native group per pipeline is admitted. Alternating
-native-to-cmdlet-to-native pipelines, native-pipeline redirections/merged
-stderr reject before effects. Filesystem
+Native groups can be separated by admitted cmdlets. Native-to-cmdlet-to-native
+streaming drains the downstream process even while waiting for upstream output;
+stdin backpressure cannot prevent concurrent stdout/stderr draining.
+Sorting, capture and non-streaming compound tails still impose bounded batch
+barriers. Each cmdlet's existing argument and value-domain qualification still
+applies; this is not full PowerShell language coverage.
+Native-pipeline redirections/merged stderr still reject before effects. Filesystem
 proofs are invalidated at the native boundary; an external program cannot
 silently invalidate a later listing's preflight snapshot.
 The `more` function spelling is qualified here only for the zero-argument

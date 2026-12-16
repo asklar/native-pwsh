@@ -40,8 +40,41 @@ fn main() {
                 std::io::stdout().write_all(&std::fs::read(root.join("emit-bytes")).unwrap()).unwrap();
                 std::io::stdout().flush().unwrap();
                 let mut bytes=Vec::new();
+                if args.get(2).map(String::as_str)==Some("observe") {
+                    let mut first=[0u8;1];
+                    std::io::stdin().read_exact(&mut first).unwrap();
+                    bytes.extend_from_slice(&first);
+                    std::fs::write(root.join("first-input"),b"ready").unwrap();
+                }
                 std::io::stdin().read_to_end(&mut bytes).unwrap();
                 std::fs::write(root.join("received-bytes"),bytes).unwrap();
+            }
+            "gated-lines"=>{
+                let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+                for (marker,line) in [("input-ack",b"first\r\n".as_slice()),("first-input",b"second\r\n")] {
+                    while !root.join(marker).exists() {
+                        assert!(std::time::Instant::now()<deadline,"native group handshake timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    std::io::stdout().write_all(line).unwrap();
+                    std::io::stdout().flush().unwrap();
+                }
+            }
+            "gated-eof"=>{
+                std::io::stdout().write_all(b"first\r\nsecond\r\n").unwrap();
+                std::io::stdout().flush().unwrap();
+                #[cfg(windows)]
+                {
+                    #[link(name="kernel32")]
+                    extern "system" {fn GetStdHandle(kind:u32)->*mut std::ffi::c_void;fn CloseHandle(handle:*mut std::ffi::c_void)->i32;}
+                    // SAFETY: close only this fixture child's two captured output handles.
+                    unsafe {CloseHandle(GetStdHandle(-11i32 as u32));CloseHandle(GetStdHandle(-12i32 as u32));}
+                }
+                let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+                while !root.join("input-ack").exists() {
+                    assert!(std::time::Instant::now()<deadline,"native group completion timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             "witness"=>{
                 let mut first=[0u8;1];

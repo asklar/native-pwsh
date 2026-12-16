@@ -3428,22 +3428,27 @@ impl Validator<'_> {
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline, display: bool) -> Result<Shape, Unsupported> {
-        let native_span =
-            crate::eval::native_span(pipeline).map_err(|error| Unsupported::new(error.message))?;
-        let streamed_native_input = native_span.is_some_and(|(start, end)| {
-            start > 0
-                && end == pipeline.stages.len()
-                && (start == 1 || crate::eval::has_streaming_stages(&pipeline.stages[..start]))
+        let native_spans = crate::eval::native_spans(pipeline);
+        let streamed_native_input = native_spans.last().is_some_and(|span| {
+            span.start > 0
+                && span.end == pipeline.stages.len()
+                && (span.start == 1
+                    || crate::eval::has_streaming_stages(&pipeline.stages[..span.start]))
         });
-        if let Some((start, end)) = native_span {
-            if end - start > self.context.limits.max_depth.min(64)
+        if !native_spans.is_empty() {
+            if native_spans.iter().map(|span| span.len()).sum::<usize>()
+                > self.context.limits.max_depth.min(64)
                 || !pipeline.redirections.is_empty()
             {
                 return Err(Unsupported::new(
                     "native pipeline stage count/redirection form is not qualified",
                 ));
             }
-            if end < pipeline.stages.len() || !display {
+            if native_spans
+                .iter()
+                .any(|span| span.end < pipeline.stages.len())
+                || !display
+            {
                 crate::process::pipeline::validate_text_profile()
                     .map_err(|error| Unsupported::new(error.message))?;
             }
@@ -3545,8 +3550,7 @@ impl Validator<'_> {
                         shape,
                         CommandUsage {
                             piped: index > 0,
-                            external: native_span
-                                .is_some_and(|(start, end)| index >= start && index < end)
+                            external: native_spans.iter().any(|span| span.contains(&index))
                                 && pipeline.redirections.is_empty(),
                             merged_write_error,
                             direct_display: display
@@ -3576,9 +3580,7 @@ impl Validator<'_> {
             };
             proven_input = match stage {
                 Stage::Expression(expr) => constant_expr(expr, &self.constants),
-                Stage::Block(script)
-                    if native_span.is_some_and(|(start, _)| start == index + 1) =>
-                {
+                Stage::Block(script) if native_spans.iter().any(|span| span.start == index + 1) => {
                     constant_script(script, &self.constants)
                 }
                 Stage::Command(command)
@@ -3698,7 +3700,7 @@ impl Validator<'_> {
         if merged_write_error {
             shape = Shape::ErrorRecord;
         }
-        if native_span.is_some() {
+        if !native_spans.is_empty() {
             self.filesystem_changed = true;
             if shape == Shape::NativeBytes {
                 shape = Shape::Text;
@@ -7680,13 +7682,12 @@ mod tests {
     }
 
     #[test]
-    fn native_admission_preserves_lookup_and_conversion_boundaries() {
+    fn native_admission_preserves_lookup_and_redirection_boundaries() {
         let context = Context::current().unwrap();
         for source in [
             "$env:PATH='changed'; cmd.exe /c echo",
             "$env:PATHEXT='.BAD'; cmd.exe /c echo",
             "Set-Location '.'; cmd.exe /c echo",
-            "cmd.exe /c echo | Where-Object { $true } | cmd.exe /c echo",
             "cmd.exe /c echo > 'not-created'",
             "cmd.exe /c echo | ForEach-Object { Get-ChildItem }",
             "cmd.exe /c echo; Get-ChildItem",
@@ -7696,6 +7697,11 @@ mod tests {
                 "{source}"
             );
         }
+        assert!(validate(
+            &parse("cmd.exe /c echo | Where-Object { $true } | cmd.exe /c echo").unwrap(),
+            &context
+        )
+        .is_ok());
         let script = parse("tool.exe -CaseSensitive").unwrap();
         let Statement::Pipeline(pipeline) = &script.statements[0] else {
             panic!()

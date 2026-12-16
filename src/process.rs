@@ -582,9 +582,17 @@ impl ManagedChild {
     }
 
     fn wait(&mut self, context: &Context) -> Result<ExitStatus, EngineError> {
+        self.wait_with(context, || Ok(()))
+    }
+
+    fn wait_with(
+        &mut self,
+        context: &Context,
+        mut idle: impl FnMut() -> Result<(), EngineError>,
+    ) -> Result<ExitStatus, EngineError> {
         let _wait = PhaseTimer::start("process.wait");
         #[cfg(windows)]
-        windows::wait_for_exit(&self.child, context)?;
+        windows::wait_for_exit(&self.child, context, &mut idle)?;
         loop {
             context.check_cancelled()?;
             if let Some(status) = self.child.try_wait()? {
@@ -594,7 +602,10 @@ impl ManagedChild {
                 return Ok(status);
             }
             #[cfg(not(windows))]
-            std::thread::sleep(Duration::from_millis(20));
+            {
+                idle()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -761,7 +772,11 @@ mod windows {
         }
     }
 
-    pub(super) fn wait_for_exit(child: &Child, context: &Context) -> Result<(), EngineError> {
+    pub(super) fn wait_for_exit(
+        child: &Child,
+        context: &Context,
+        mut idle: impl FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let mut handles = [child.as_raw_handle(), std::ptr::null_mut()];
         let count = if CONSOLE_ACTIVE.load(Ordering::Acquire) {
             handles[1] = CONSOLE_EVENT.get().unwrap().as_raw_handle();
@@ -771,6 +786,7 @@ mod windows {
         };
         loop {
             context.check_cancelled()?;
+            idle()?;
             // Retain bounded checks for callers using Context's public atomic token.
             // Process exit and console cancellation wake immediately, without a polling tax.
             // SAFETY: the child and process-lifetime event handles remain live for this call.
