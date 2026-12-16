@@ -744,9 +744,21 @@ scan. Normal CLI and REPL filesystem streams do not impose cumulative
 result-count, traversal-work or formatted-output-byte quotas. Drained inputs
 release both value-count and byte reservations; callback-retained state stays
 charged. Cancellation, sink backpressure and per-input work limits remain.
-Active sorted-directory buffers, individual output chunks and traversal depth
-are still bounded (16 MiB and depth 64 by default); very wide or deep trees
-can still reach those limits. External sorting/spill support is not implemented.
+Wide shell listings use bounded in-memory sort chunks and disk-backed stable
+merges rather than retaining a complete directory. Output keeps directory-first
+ICU ordering; object recursion keeps discovery order and `-Name` recursion keeps
+collated order. Snapshot attributes, sizes and timestamps survive spilling.
+Ancestors keep disk cursors instead of in-memory child lists or open readers.
+Shell traversal uses an iterative stack without the parser's depth-64 ceiling;
+explicit `-Depth` still applies. Traversal frames grow with path depth, subject
+to platform path/OS resources, not the parser or embedding depth budget.
+Scratch runs use an exclusively owned temporary workspace, removed after normal
+completion, early stop, errors or cancellation. Disk failures are reported
+explicitly. A workspace is kept outside the source when possible; if the source
+includes the temporary root, only this invocation's exact owned scratch
+workspace is excluded, never user-created files with a similar name.
+Individual entries, output chunks and per-input callback work remain bounded;
+capture, embedding, syntax and native API ownership budgets are unchanged.
 Library contexts keep finite cumulative quotas by default, including contexts
 created with `Context::current()` or `Context::from_snapshot()`. Shell streaming
 is a separate explicit opt-in via `Context::shell_filesystem_streaming`, enabled

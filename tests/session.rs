@@ -521,6 +521,7 @@ fn recursive_display_reports_runtime_directory_changes_after_preflight() {
     }
     let fixture = listing_fixture();
     let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
     session.context.limits.max_output_bytes = 64 * 1024;
     let plan = native_pwsh::plan("dir -recurse", &session.context).unwrap();
     let moved = fixture.path().with_extension("moved");
@@ -885,7 +886,7 @@ fn shell_streaming_scopes_count_work_and_output_exemptions_to_filesystem_display
 
 #[cfg(windows)]
 #[test]
-fn shell_streaming_preserves_live_directory_depth_and_later_statement_limits() {
+fn shell_streaming_preserves_individual_entry_and_syntax_limits() {
     let fixture = listing_fixture();
     let mut session = session(&fixture);
     session.context.shell_filesystem_streaming = true;
@@ -894,7 +895,7 @@ fn shell_streaming_preserves_live_directory_depth_and_later_statement_limits() {
         .execute("gci -recurse", &mut CapturedOutput::default())
         .unwrap_err()
         .to_string()
-        .contains("retained-byte"));
+        .contains("byte budget"));
     session.context.limits.max_output_bytes = 64 * 1024;
     session.context.limits.max_depth = 0;
     assert!(session
@@ -902,4 +903,202 @@ fn shell_streaming_preserves_live_directory_depth_and_later_statement_limits() {
         .unwrap_err()
         .to_string()
         .contains("depth"));
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_external_sort_matches_in_memory_and_pinned_oracle_bytes_and_cleans_runs() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let temporary = FreshWorkingDirectory::new().unwrap();
+    for directory in ["z-dir", "a_dir", "a-dir", "資料"] {
+        let path = fixture.path().join(directory);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("leaf.txt"), b"x").unwrap();
+    }
+    for index in 0..96 {
+        let prefix = ["a_b", "a-b", "é", "Ｅ", "雪", "alpha"][index % 6];
+        std::fs::write(
+            fixture.path().join(format!("{prefix}-{index:03}.txt")),
+            b"payload",
+        )
+        .unwrap();
+    }
+    let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        session.context.set_env(name, Some(temporary.path().into()));
+    }
+    let oracle = native_pwsh::process::resolve_fallback(
+        &session.context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    for source in [
+        "gci -recurse",
+        "gci -recurse -Name",
+        "gci -recurse | Where-Object -Property Length -gt 0",
+        "gci -recurse -File -Filter *.txt",
+        "gci -Depth 0 -Name",
+    ] {
+        session.context.limits.max_output_bytes = 16 * 1024 * 1024;
+        let memory = submit(&mut session, source);
+        session.context.limits.max_output_bytes = 64 * 1024;
+        let spilled = submit(&mut session, source);
+        assert_eq!(spilled, memory, "{source}");
+        assert_eq!(
+            std::fs::read_dir(temporary.path()).unwrap().count(),
+            0,
+            "preflight/runtime cleanup: {source}"
+        );
+        let expected = Command::new(&oracle)
+            .current_dir(fixture.path())
+            .envs(&session.context.environment)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                source,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(expected.status.code(), Some(0), "{expected:?}");
+        assert!(expected.stderr.is_empty(), "{expected:?}");
+        assert_eq!(spilled.as_bytes(), expected.stdout, "{source}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_spill_cleans_after_early_stop_sink_failure_cancel_and_later_unsupported() {
+    struct Interrupt {
+        temporary: std::path::PathBuf,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        saw_spill: bool,
+    }
+    impl Output for Interrupt {
+        fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if stream == Stream::Output && !bytes.is_empty() {
+                self.saw_spill |= std::fs::read_dir(&self.temporary)?.next().is_some();
+                if let Some(cancel) = &self.cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    return Err(EngineError::new("owned forced-spill sink failure"));
+                }
+            }
+            Ok(())
+        }
+    }
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let temporary = FreshWorkingDirectory::new().unwrap();
+    for index in 0..80 {
+        std::fs::write(fixture.path().join(format!("file-{index:03}.txt")), b"x").unwrap();
+    }
+    let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
+    session.context.limits.max_output_bytes = 64 * 1024;
+    session
+        .context
+        .set_env("TMP", Some(temporary.path().into()));
+    for cancel in [false, true] {
+        let mut output = Interrupt {
+            temporary: temporary.path().into(),
+            cancel: cancel.then(|| session.context.cancelled.clone()),
+            saw_spill: false,
+        };
+        let error = session.execute("$x=7; gci; $x=8", &mut output).unwrap_err();
+        assert!(matches!(error, SessionError::Execution(_)), "{error}");
+        assert!(
+            output.saw_spill,
+            "small configured budget must use disk-backed output"
+        );
+        session
+            .context
+            .cancelled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+        assert_eq!(submit(&mut session, "$x").trim(), "7");
+    }
+    assert!(!submit(&mut session, "gci | Select-Object -First 1").is_empty());
+    assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+    let mut output = CapturedOutput::default();
+    let error = session
+        .execute("$x=9; gci; [Unsupported.Type]::Call()", &mut output)
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+
+    let invalid = temporary.path().join("not-a-directory");
+    std::fs::write(&invalid, b"sentinel").unwrap();
+    session
+        .context
+        .set_env("TMP", Some(invalid.into_os_string()));
+    let error = session.execute("$x=9; gci", &mut output).unwrap_err();
+    assert!(
+        error.to_string().contains("filesystem listing spill:"),
+        "{error}"
+    );
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+    assert_eq!(
+        std::fs::read(temporary.path().join("not-a-directory")).unwrap(),
+        b"sentinel"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_filesystem_depth_is_independent_of_syntax_and_embedding_depth() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let temporary = FreshWorkingDirectory::new().unwrap();
+    let mut path = fixture.path().to_path_buf();
+    for _ in 0..80 {
+        path.push("d");
+        std::fs::create_dir(&path).unwrap();
+    }
+    std::fs::write(path.join("leaf.txt"), b"x").unwrap();
+    let mut session = session(&fixture);
+    session
+        .context
+        .set_env("TMP", Some(temporary.path().into()));
+    let source = "gci -recurse -File -Name";
+    let error = session
+        .execute(source, &mut CapturedOutput::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("depth"), "{error}");
+    session.context.shell_filesystem_streaming = true;
+    let actual = submit(&mut session, source);
+    assert_eq!(actual.matches("leaf.txt").count(), 1);
+    assert_eq!(actual.trim().split('\\').count(), 81);
+    let oracle = native_pwsh::process::resolve_fallback(
+        &session.context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    let expected = Command::new(oracle)
+        .current_dir(fixture.path())
+        .envs(&session.context.environment)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            source,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(expected.status.code(), Some(0), "{expected:?}");
+    assert_eq!(actual.as_bytes(), expected.stdout);
+    assert!(expected.stderr.is_empty());
+    assert_eq!(submit(&mut session, "gci -Depth 64 -File -Name"), "");
+    let capture = session
+        .execute("$all=@(gci -recurse)", &mut CapturedOutput::default())
+        .unwrap_err();
+    assert!(capture.to_string().contains("depth"), "{capture}");
+    assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
 }

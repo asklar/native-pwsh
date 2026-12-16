@@ -11,6 +11,9 @@ use std::fs::{self, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+mod shell;
+mod spill;
+
 pub fn spec(name: &str) -> Option<CommandSpec> {
     use ParameterKind::{Switch as S, Value as V};
     let (parameters, max_positionals): (&'static [(&'static str, ParameterKind)], usize) =
@@ -289,6 +292,12 @@ pub(crate) fn validate_stream_source(
                     validate_display_metadata(&entry.metadata)?;
                 }
             }
+            EntryEvent::Snapshot(entry, name) => {
+                ascii &= name_is_printable_ascii(&name);
+                if display && !names {
+                    entry.validate_display()?;
+                }
+            }
             EntryEvent::Error(_) => {
                 return Err(Unsupported::new(
                     "cannot inspect filesystem enumeration metadata",
@@ -307,6 +316,7 @@ pub(crate) enum ChildItemEvent {
 enum EntryEvent {
     Entry(Entry),
     Error(String),
+    Snapshot(spill::Row, String),
 }
 
 struct DirectoryFrame {
@@ -320,6 +330,7 @@ struct DirectoryFrame {
 /// An owned, synchronous producer. No Context borrow survives a pull, so a
 /// callback can run before the next directory is touched.
 pub(crate) struct ChildItemSource {
+    shell: Option<Box<shell::Traversal>>,
     args: BoundArgs,
     root: PathBuf,
     initial: Option<PathBuf>,
@@ -358,6 +369,16 @@ impl ChildItemSource {
         }
         let paths = listing_paths(&args, &[], context, &mut budget)?;
         let source = read_source("get-childitem", &paths[0], &args, context, &mut budget)?;
+        let shell = if context.shell_filesystem_streaming {
+            Some(Box::new(shell::Traversal::new(
+                args.clone(),
+                source.path.clone(),
+                context,
+                ListingBudget::new(context),
+            )?))
+        } else {
+            None
+        };
         let filter = args
             .get("filter")
             .map(scalar_string)
@@ -365,6 +386,7 @@ impl ChildItemSource {
             .map(|pattern| FilterPattern::parse(&pattern, &mut budget))
             .transpose()?;
         Ok(Self {
+            shell,
             args,
             root: source.path.clone(),
             initial: Some(source.path),
@@ -465,6 +487,9 @@ impl ChildItemSource {
     }
 
     fn next_entry(&mut self, context: &Context) -> Result<Option<EntryEvent>, EngineError> {
+        if let Some(shell) = &mut self.shell {
+            return shell.next(context);
+        }
         context.check_cancelled()?;
         self.budget.retained -= std::mem::take(&mut self.result_bytes);
         if let Some(path) = self.initial.take() {
@@ -553,6 +578,13 @@ impl ChildItemSource {
                     } else {
                         item_record(&entry.path, &entry.metadata)?
                     }),
+                    EntryEvent::Snapshot(entry, name) => {
+                        ChildItemEvent::Value(if self.args.flag("name") {
+                            Value::String(name)
+                        } else {
+                            entry.value()?
+                        })
+                    }
                 })
             })
             .transpose()
