@@ -949,7 +949,13 @@ fn verify_prompt_sweep(
     assert_idle();
 
     let executing = label();
-    feed("cmd.exe /d /c timeout /t 2 /nobreak\r");
+    let command_started = fixture.root.join("animation-command-started");
+    stage.set("command execution marker");
+    feed(&format!(
+        "'ready' > '{}'; cmd.exe /d /c timeout /t 2 /nobreak\r",
+        command_started.to_string_lossy().replace('\'', "''")
+    ));
+    wait(&|| command_started.exists());
     wait(&|| {
         attributes(executing, "native-pwsh".len())
             .iter()
