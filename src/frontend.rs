@@ -3541,6 +3541,7 @@ impl Validator<'_> {
                             None
                         },
                         merged_write_error,
+                        display && pipeline.stages.len() == 1 && pipeline.redirections.is_empty(),
                     )?;
                     // Proven pipeline input is an over-approximation after
                     // filtering. Do not infer that a callback actually ran.
@@ -3834,6 +3835,7 @@ impl Validator<'_> {
         external: bool,
         proven_input: Option<&Value>,
         merged_write_error: bool,
+        direct_display: bool,
     ) -> Result<Shape, Unsupported> {
         let name = crate::intrinsics::canonical(&command.name);
         if self.expression_depth > 0 && name == "write-error" && !merged_write_error {
@@ -4258,6 +4260,7 @@ impl Validator<'_> {
         if filesystem_command(&name) {
             self.filesystem(&name, &validation_args)?;
         }
+        let mut streamed_display = false;
         if crate::intrinsics::filesystem::spec(&name).is_some() {
             if piped {
                 return Err(Unsupported::new(
@@ -4296,12 +4299,21 @@ impl Validator<'_> {
                     "listing after filesystem or lookup mutations requires pwsh preflight",
                 ));
             }
-            crate::intrinsics::filesystem::validate(&validation_command, self.context)?;
+            streamed_display = direct_display
+                && name == "get-childitem"
+                && crate::intrinsics::filesystem::validate_stream_display(
+                    &validation_command,
+                    self.context,
+                )?;
+            if !streamed_display {
+                crate::intrinsics::filesystem::validate(&validation_command, self.context)?;
+            }
             if name == "set-location" {
                 self.lookup_changed = true;
             }
-            if matches!(name.as_str(), "get-item" | "new-item")
-                || (name == "get-childitem" && !args.literal_flag("name"))
+            if !streamed_display
+                && (matches!(name.as_str(), "get-item" | "new-item")
+                    || (name == "get-childitem" && !args.literal_flag("name")))
             {
                 let bytes =
                     command_proof_cost(&validation_command, &self.constants).ok_or_else(|| {
@@ -4724,6 +4736,8 @@ impl Validator<'_> {
             "measure-object" => Ok(Shape::MeasureRecord),
             "get-childitem" => Ok(if args.literal_flag("name") {
                 Shape::Text
+            } else if streamed_display {
+                Shape::FileRecord
             } else if crate::intrinsics::filesystem::names_are_ascii(
                 &validation_command,
                 self.context,

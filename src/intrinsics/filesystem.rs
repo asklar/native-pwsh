@@ -228,6 +228,96 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
     Ok(())
 }
 
+/// Only direct display of a single literal source can discard each result.
+/// Wildcard root resolution and pipelines retain their bounded batch contract.
+pub(crate) fn stream_display_eligible(args: &BoundArgs) -> bool {
+    if args.get("include").is_some() || args.get("exclude").is_some() {
+        return false;
+    }
+    let source = args
+        .get("literalpath")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.positional.first());
+    match source {
+        None => true,
+        Some(Value::String(path)) => {
+            args.get("literalpath").is_some() || !has_provider_wildcards(path)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_stream_display(
+    command: &Command,
+    context: &Context,
+) -> Result<bool, Unsupported> {
+    let mut budget = ListingBudget::new(context);
+    let args = static_arguments(command, context, &mut budget)?;
+    if !stream_display_eligible(&args) {
+        return Ok(false);
+    }
+    if !cfg!(windows) {
+        return Err(Unsupported::new(
+            "native filesystem display is currently Windows-only",
+        ));
+    }
+    let mut inspect = |entry: &Entry| {
+        if !args.flag("name") {
+            validate_display_metadata(&entry.metadata)
+                .map_err(|error| EngineError::new(error.reason))?;
+        }
+        Ok(())
+    };
+    let (_, output) = read_query_with(
+        "get-childitem",
+        &args,
+        &[],
+        context,
+        &mut budget,
+        Some(&mut inspect),
+    )
+    .map_err(|error| Unsupported::new(error.message))?;
+    if !output.errors.is_empty() {
+        return Err(Unsupported::new(
+            "cannot inspect filesystem enumeration metadata",
+        ));
+    }
+    Ok(true)
+}
+
+pub(crate) fn display(
+    args: &BoundArgs,
+    context: &Context,
+    emit: &mut dyn FnMut(Value) -> Result<(), EngineError>,
+) -> Result<CommandOutput, EngineError> {
+    validate_args("get-childitem", args)?;
+    if !stream_display_eligible(args) {
+        return Err(EngineError::new(
+            "filesystem streaming display form is not qualified",
+        ));
+    }
+    let mut budget = ListingBudget::new(context);
+    let mut visit = |entry: &Entry| {
+        let value = if args.flag("name") {
+            Value::String(entry.name.clone())
+        } else {
+            validate_display_metadata(&entry.metadata)
+                .map_err(|error| EngineError::new(error.reason))?;
+            item_record(&entry.path, &entry.metadata)?
+        };
+        emit(value)
+    };
+    let (_, output) = read_query_with(
+        "get-childitem",
+        args,
+        &[],
+        context,
+        &mut budget,
+        Some(&mut visit),
+    )?;
+    Ok(output)
+}
+
 fn validate_display_metadata(metadata: &Metadata) -> Result<(), Unsupported> {
     if is_link(metadata) {
         return Err(Unsupported::new(
@@ -847,6 +937,7 @@ fn resolve_location(
         context,
         budget,
         collator: Some(listing_profile(context)?),
+        emit: None,
         filter: None,
         include: Vec::new(),
         exclude: Vec::new(),
@@ -1419,6 +1510,7 @@ struct ReadQuery<'a> {
     resolving: bool,
     path_manual: bool,
     normalized_pattern: bool,
+    emit: Option<&'a mut dyn FnMut(&Entry) -> Result<(), EngineError>>,
 }
 
 fn read_query(
@@ -1427,6 +1519,17 @@ fn read_query(
     input: &[Value],
     context: &Context,
     budget: &mut ListingBudget,
+) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
+    read_query_with(name, args, input, context, budget, None)
+}
+
+fn read_query_with<'a>(
+    name: &str,
+    args: &'a BoundArgs,
+    input: &[Value],
+    context: &'a Context,
+    budget: &'a mut ListingBudget,
+    emit: Option<&'a mut dyn FnMut(&Entry) -> Result<(), EngineError>>,
 ) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
     if name != "get-childitem" {
         path_values(args, input, false)?;
@@ -1472,6 +1575,7 @@ fn read_query(
         resolving: false,
         path_manual: false,
         normalized_pattern: false,
+        emit,
     };
     let mut sources = Vec::new();
     for path in paths {
@@ -1874,15 +1978,23 @@ impl ReadQuery<'_> {
         if self.entries.len() >= self.context.limits.max_values {
             return Err(EngineError::new("filesystem result count limit exceeded"));
         }
+        let retained = self.budget.retained;
         reserve_listing_result(path, self.args, self.budget)?;
         self.budget.reserve(name.len())?;
-        self.entries.push(Entry {
+        let entry = Entry {
             path: path.into(),
             metadata: metadata.clone(),
             key: Vec::new(),
             name,
             order: 0,
-        });
+        };
+        if let Some(emit) = &mut self.emit {
+            emit(&entry)?;
+            // The entry and its formatted object are gone before the next row.
+            self.budget.retained = retained;
+        } else {
+            self.entries.push(entry);
+        }
         Ok(())
     }
 }
@@ -2518,6 +2630,8 @@ mod windows_icu {
             if written != needed as i32 {
                 return Err(EngineError::new("native ICU sort-key generation failed"));
             }
+            drop(wide);
+            budget.retained -= utf16_length.saturating_mul(4);
             Ok(key)
         }
     }
@@ -2720,6 +2834,7 @@ impl ReadQuery<'_> {
             }
         };
         let mut entries = Vec::new();
+        let mut scratch_bytes = 0usize;
         for entry in iterator {
             self.context.check_cancelled()?;
             self.visited += 1;
@@ -2781,6 +2896,7 @@ impl ReadQuery<'_> {
             }
             // Account for full-path/name buffers, the retained result copy,
             // Vec growth, and stable-sort scratch before allocation.
+            let before = self.budget.retained;
             self.budget.reserve(
                 path_bytes
                     .saturating_mul(6)
@@ -2795,6 +2911,7 @@ impl ReadQuery<'_> {
                     EngineError::new("native ICU listing capability was not established")
                 })?
                 .sort_key(file_name(&path)?, self.budget)?;
+            scratch_bytes += self.budget.retained - before;
             entries.push(Entry {
                 path,
                 metadata,
@@ -2834,11 +2951,17 @@ impl ReadQuery<'_> {
                 // enumeration order; engine -Name recursion uses collated names.
                 entries.sort_by_key(|entry| entry.order);
             }
-            for entry in entries {
+            for entry in &entries {
                 if is_directory(&entry.metadata) && !is_link(&entry.metadata) {
                     self.directory(root, &entry.path, pattern, depth + 1)?;
                 }
             }
+        }
+        if self.emit.is_some() {
+            // Ancestor directory buffers remain charged while descending;
+            // only this directory's dropped buffers and sort keys are released.
+            drop(entries);
+            self.budget.retained -= scratch_bytes;
         }
         Ok(())
     }
@@ -4012,6 +4135,88 @@ mod tests {
             assert!(output.errors.is_empty());
             assert_eq!(output.values.len(), 12);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn streaming_listing_releases_directory_buffers_at_an_exact_live_byte_boundary() {
+        let fixture = Fixture::new();
+        for directory in 0..16 {
+            let path = fixture.0.join(format!("directory-{directory:02}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..4 {
+                fs::write(path.join(format!("file-{file}.txt")), b"x").unwrap();
+            }
+        }
+        let mut context = fixture.context();
+        let args = arguments(".", &[("recurse", Value::Bool(true))]);
+        let command = Command {
+            name: "get-childitem".into(),
+            arguments: vec![Argument::Named("recurse".into(), None)],
+        };
+        let expected = execute("get-childitem", &args, &[], &mut context)
+            .unwrap()
+            .values;
+        assert_eq!(expected.len(), 80);
+        context.limits.max_output_bytes = 64 * 1024;
+        assert!(validate(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("retained-byte"));
+        assert!(validate_stream_display(&command, &context).unwrap());
+        let mut actual = Vec::new();
+        display(&args, &context, &mut |value| {
+            actual.push(value);
+            Ok(())
+        })
+        .unwrap();
+        for property in ["Name", "FullName", "PSIsContainer"] {
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.property(property))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|value| value.property(property))
+                    .collect::<Vec<_>>(),
+                "{property}"
+            );
+        }
+
+        let (mut low, mut high) = (0, context.limits.max_output_bytes);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            context.limits.max_output_bytes = middle;
+            if validate_stream_display(&command, &context).is_ok() {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        context.limits.max_output_bytes = low;
+        assert!(validate_stream_display(&command, &context).unwrap());
+        context.limits.max_output_bytes = low - 1;
+        let error = validate_stream_display(&command, &context).unwrap_err();
+        assert!(error.reason.contains("retained-byte"), "{error}");
+        context.limits.max_output_bytes = 64 * 1024;
+        context.limits.max_values = 79;
+        assert!(validate_stream_display(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("count"));
+        context.limits.max_values = 100_000;
+        context.limits.max_steps = 79;
+        assert!(validate_stream_display(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("count"));
+        context.limits.max_steps = 1_000_000;
+        context.limits.max_depth = 0;
+        assert!(validate_stream_display(&command, &context)
+            .unwrap_err()
+            .reason
+            .contains("depth"));
     }
 
     #[cfg(windows)]

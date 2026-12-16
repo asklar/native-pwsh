@@ -352,3 +352,225 @@ fn large_retained_values_and_per_submission_limits_do_not_poison_the_session() {
     assert!(submit(&mut session, "$x").trim().parse::<i32>().unwrap() > 1);
     assert_eq!(submit(&mut session, "42").trim(), "42");
 }
+
+#[cfg(windows)]
+fn listing_fixture() -> FreshWorkingDirectory {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    for directory in 0..16 {
+        let path = fixture.path().join(format!("directory-{directory:02}"));
+        std::fs::create_dir(&path).unwrap();
+        for file in 0..4 {
+            std::fs::write(path.join(format!("file-{file}.txt")), b"x").unwrap();
+        }
+    }
+    fixture
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_display_streams_below_collection_budget_and_matches_pwsh_bytes() {
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    let oracle = native_pwsh::process::resolve_fallback(
+        &session.context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    for source in [
+        "dir -recurse",
+        "dir -recurse -Name",
+        "dir -recurse -File",
+        "dir -Depth 0 -Directory",
+        "dir -recurse -Filter *.txt",
+        "dir -LiteralPath . -recurse -Force",
+    ] {
+        session.context.limits.max_output_bytes = 16 * 1024 * 1024;
+        let buffered = submit(
+            &mut session,
+            &format!("{source} | Where-Object {{ $true }}"),
+        );
+        session.context.limits.max_output_bytes = 64 * 1024;
+        let streamed = submit(&mut session, source);
+        assert_eq!(streamed, buffered, "{source}");
+        let expected = Command::new(&oracle)
+            .current_dir(fixture.path())
+            .envs(&session.context.environment)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                source,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(expected.status.code(), Some(0), "{expected:?}");
+        assert!(expected.stderr.is_empty(), "{expected:?}");
+        assert_eq!(streamed.as_bytes(), expected.stdout, "{source}");
+    }
+    for source in [
+        "$items = @(dir -recurse)",
+        "dir -recurse | Sort-Object Name",
+        "dir -recurse > listing.txt",
+        "dir -recurse -Path .\\*",
+    ] {
+        let mut output = CapturedOutput::default();
+        let error = session.execute(source, &mut output).unwrap_err();
+        assert!(
+            matches!(error, SessionError::Unsupported(_)),
+            "{source}: {error}"
+        );
+        assert!(
+            error.to_string().contains("retained-byte"),
+            "{source}: {error}"
+        );
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{source}"
+        );
+        assert!(!fixture.path().join("listing.txt").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_display_preflights_later_unsupported_constructs_before_any_effect() {
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    submit(&mut session, "$x=7");
+    let mut output = CapturedOutput::default();
+    let error = session
+        .execute(
+            "$x=9; dir -recurse; 'bad' > touched.txt; [Unsupported.Type]::Call()",
+            &mut output,
+        )
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+    assert!(!error.to_string().contains("retained-byte"), "{error}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(!fixture.path().join("touched.txt").exists());
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_display_stops_on_sink_failure_or_cancellation_without_replay() {
+    struct Interrupt {
+        writes: usize,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    }
+    impl Output for Interrupt {
+        fn write(&mut self, _: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.writes += 1;
+            if let Some(cancel) = &self.cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            } else {
+                Err(EngineError::new("owned listing sink failure"))
+            }
+        }
+    }
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    for cancel in [false, true] {
+        let mut output = Interrupt {
+            writes: 0,
+            cancel: cancel.then(|| session.context.cancelled.clone()),
+        };
+        let error = session
+            .execute("$x=7; dir -recurse; $x=8", &mut output)
+            .unwrap_err();
+        assert!(matches!(error, SessionError::Execution(_)), "{error}");
+        assert_eq!(
+            output.writes, 1,
+            "must stop pulling at the first failed/cancelled write"
+        );
+        session
+            .context
+            .cancelled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(submit(&mut session, "$?").trim(), "False");
+        assert_eq!(submit(&mut session, "$x").trim(), "7");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_display_reports_runtime_directory_changes_after_preflight() {
+    struct RemoveChild {
+        child: Option<std::path::PathBuf>,
+        output: CapturedOutput,
+    }
+    impl Output for RemoveChild {
+        fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if !bytes.is_empty() {
+                if let Some(child) = self.child.take() {
+                    std::fs::remove_dir_all(child)?;
+                }
+            }
+            self.output.write(stream, bytes)
+        }
+    }
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    let plan = native_pwsh::plan("dir -recurse", &session.context).unwrap();
+    let moved = fixture.path().with_extension("moved");
+    std::fs::rename(fixture.path(), &moved).unwrap();
+    let mut output = CapturedOutput::default();
+    let result = native_pwsh::execute(plan, &mut session.context, &mut output);
+    std::fs::rename(&moved, fixture.path()).unwrap();
+    assert_eq!(result.unwrap().exit_code, 1);
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with("Get-ChildItem:"), "{error}");
+    assert_eq!(error.matches("Get-ChildItem:").count(), 1);
+
+    let mut during_output = RemoveChild {
+        child: Some(fixture.path().join("directory-00")),
+        output: CapturedOutput::default(),
+    };
+    let completion = session.execute("dir -recurse", &mut during_output).unwrap();
+    assert_eq!(completion.completion.exit_code, 1);
+    let stdout = String::from_utf8(during_output.output.stdout).unwrap();
+    let stderr = String::from_utf8(during_output.output.stderr).unwrap();
+    assert_eq!(stdout.matches("file-0.txt").count(), 15);
+    assert_eq!(stderr.matches("Get-ChildItem:").count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_display_keeps_the_total_output_quota_despite_releasing_objects() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    for parent in 0..8 {
+        for directory in 0..8 {
+            let path = fixture
+                .path()
+                .join(format!("parent-{parent}"))
+                .join(format!("directory-{directory}"));
+            std::fs::create_dir_all(&path).unwrap();
+            for file in 0..32 {
+                std::fs::write(path.join(format!("ordinary-file-{file:02}.txt")), b"").unwrap();
+            }
+        }
+    }
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 128 * 1024;
+    native_pwsh::plan("dir -recurse", &session.context).unwrap();
+    let mut output = CapturedOutput::default();
+    let error = session
+        .execute("$x=7; dir -recurse; $x=8", &mut output)
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Execution(_)), "{error}");
+    assert!(error.to_string().contains("byte limit"), "{error}");
+    assert!(!output.stdout.is_empty());
+    assert!(output.stdout.len() + output.stderr.len() <= session.context.limits.max_output_bytes);
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+}

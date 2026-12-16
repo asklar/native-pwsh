@@ -678,6 +678,14 @@ not an ASCII-only filename guard or ordinal approximation. Unicode filenames
 are covered by paired sorting/display cases. GCI supports bounded recursive
 enumeration, provider Unicode/escaped/intermediate patterns and distinct Win32
 `-Filter` semantics, Depth, Include/Exclude and hidden items.
+Direct `Get-ChildItem`/`dir` display (including `-Recurse` and `-Name`) streams
+one result at a time for an omitted path or one literal path. Preflight still
+checks the complete traversal and later statements before execution. Memory is
+bounded by active directory buffers and one output object, rather than all
+recursive results; traversal, depth, cancellation and total output limits remain.
+Captures such as `@(dir -Recurse)`, multi-stage pipelines, redirections, path
+arrays, wildcard paths and Include/Exclude forms keep bounded batch collection
+and can still reject a large result before executing any source effects.
 Sort-Object without a property orders admitted filesystem objects by their
 full-path string keys, preserving the original objects for downstream filters.
 Default ordering is resolved through shared type metadata: an explicit

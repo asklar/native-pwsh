@@ -1419,6 +1419,63 @@ impl Evaluator<'_> {
                         let args = self.bind(command, command_spec)?;
                         self.success = true;
                         if index == 0
+                            && name == "get-childitem"
+                            && !capture
+                            && pipeline.stages.len() == 1
+                            && pipeline.redirections.is_empty()
+                            && crate::intrinsics::filesystem::stream_display_eligible(&args)
+                        {
+                            let context = &*self.context;
+                            let steps = &mut self.steps;
+                            let output = &mut *self.output;
+                            let session = &mut self.output_session;
+                            let values = self.values;
+                            let value_bytes = self.value_bytes;
+                            let result = crate::intrinsics::filesystem::display(
+                                &args,
+                                context,
+                                &mut |value| {
+                                    context.check_cancelled()?;
+                                    *steps = steps
+                                        .checked_add(1)
+                                        .filter(|steps| *steps <= context.limits.max_steps)
+                                        .ok_or_else(|| {
+                                            EngineError::new("execution step limit exceeded")
+                                        })?;
+                                    let (count, bytes) = size(&value, context.limits.max_depth)?;
+                                    if count > context.limits.max_values.saturating_sub(values)
+                                        || bytes
+                                            > context
+                                                .limits
+                                                .max_output_bytes
+                                                .saturating_sub(value_bytes)
+                                    {
+                                        return Err(EngineError::new(
+                                            "filesystem display value limit exceeded",
+                                        ));
+                                    }
+                                    sink.write_structured_chunk(
+                                        std::slice::from_ref(&value),
+                                        &[],
+                                        session,
+                                        output,
+                                    )
+                                },
+                            )?;
+                            self.success = result.errors.is_empty();
+                            let mut errors = Vec::new();
+                            for message in result.errors {
+                                errors.push(self.error_record("Get-ChildItem", message, false)?);
+                            }
+                            sink.write_structured_output(
+                                &[],
+                                &errors,
+                                &mut self.output_session,
+                                self.output,
+                            )?;
+                            return Ok(Run::default());
+                        }
+                        if index == 0
                             && name == "get-content"
                             && !args.flag("raw")
                             && (pipeline.stages.len() == 1 || has_streaming_tail(pipeline))
