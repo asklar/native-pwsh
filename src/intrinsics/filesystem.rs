@@ -231,7 +231,10 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
 /// Only direct display of a single literal source can discard each result.
 /// Wildcard root resolution and pipelines retain their bounded batch contract.
 pub(crate) fn stream_display_eligible(args: &BoundArgs) -> bool {
-    if args.get("include").is_some() || args.get("exclude").is_some() {
+    if crate::intrinsics::environment::handles(args)
+        || args.get("include").is_some()
+        || args.get("exclude").is_some()
+    {
         return false;
     }
     let source = args
