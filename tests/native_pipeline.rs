@@ -37,6 +37,117 @@ fn native(executable: &std::path::Path, args: &str) -> String {
 }
 
 #[test]
+fn literal_scriptblock_strings_feed_native_stdin_like_pwsh() {
+    let (fixture, context, executable) = pipeline_fixture();
+    let oracle = native_pwsh::process::resolve_fallback(
+        &context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    let copy = native(&executable, "copy");
+    let record = native(&executable, "record");
+    for (producer, bytes) in [
+        ("& {\n'hello'\n}", "hello\r\n"),
+        ("& { 'first'; ''; 'last' }", "first\r\n\r\nlast\r\n"),
+        ("& { 'one','two' }", "one\r\ntwo\r\n"),
+        ("& { '雪-🦀' }", "雪-🦀\r\n"),
+        ("& { 'line1\nline2' }", "line1\nline2\r\n"),
+        ("& {}", ""),
+        ("$message='known'; & { $message }", "known\r\n"),
+    ] {
+        let source = format!(
+            "'once' >> 'trace.txt'; 'before'; {producer} | {copy} | {record}; 'after'; $?; $LASTEXITCODE"
+        );
+        let expected = Command::new(&oracle)
+            .current_dir(fixture.path())
+            .envs(&context.environment)
+            .args(["-nop", "-noni", "-c", &source])
+            .output()
+            .unwrap();
+        assert_eq!(expected.status.code(), Some(0), "{source}: {expected:?}");
+        assert_eq!(
+            std::fs::read(fixture.path().join("received-bytes")).unwrap(),
+            bytes.as_bytes(),
+            "{source}"
+        );
+        std::fs::remove_file(fixture.path().join("received-bytes")).unwrap();
+        let mut session = Session::new(context.clone());
+        let mut output = CapturedOutput::default();
+        let actual = session.execute(&source, &mut output).unwrap();
+        assert_eq!(
+            Some(actual.completion.exit_code),
+            expected.status.code(),
+            "{source}"
+        );
+        assert_eq!(output.stdout, expected.stdout, "{source}");
+        assert_eq!(output.stderr, expected.stderr, "{source}");
+        assert_eq!(
+            std::fs::read(fixture.path().join("received-bytes")).unwrap(),
+            bytes.as_bytes(),
+            "{source}"
+        );
+        assert_eq!(
+            std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+            b"once\r\nonce\r\n",
+            "{source}"
+        );
+        std::fs::remove_file(fixture.path().join("trace.txt")).unwrap();
+    }
+}
+
+#[test]
+fn scriptblock_native_stdin_rejects_unproven_values_before_any_effects() {
+    let (fixture, context, executable) = pipeline_fixture();
+    let copy = native(&executable, "copy");
+    let mut session = Session::new(context);
+    let producers = [
+        "& { 42 }",
+        "& { 'hello'; 42 }",
+        "& { 'hello',42 }",
+        "& { @{name='hello'} }",
+        "& { { 'hello' } }",
+        "& { $env:NPWSH_UNPROVEN_INPUT }",
+        "& { $message='hello'; $message }",
+        "& { 'hello'; 'bad' > 'inside.txt' }",
+        "& { Write-Host 'bad'; 'hello' }",
+        "& { 'hello'; definitely-not-a-supported-command }",
+    ];
+    for producer in producers
+        .into_iter()
+        .map(str::to_owned)
+        .chain([format!("& {{ '{}' }}", "x".repeat(16 * 1024))])
+    {
+        let mut output = CapturedOutput::default();
+        let source = format!("'bad' > 'prefix.txt'; {producer} | {copy}");
+        assert!(
+            matches!(
+                session.execute(&source, &mut output),
+                Err(native_pwsh::SessionError::Unsupported(_))
+            ),
+            "{source}"
+        );
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{source}"
+        );
+        for file in ["prefix.txt", "inside.txt", "copy.pid"] {
+            assert!(!fixture.path().join(file).exists(), "{source}: {file}");
+        }
+    }
+    let source = format!(
+        "'bad' > 'prefix.txt'; & {{\n'hello'\n}} | {copy} | definitely-not-a-supported-command"
+    );
+    assert!(matches!(
+        session.execute(&source, &mut CapturedOutput::default()),
+        Err(native_pwsh::SessionError::Unsupported(_))
+    ));
+    assert!(!fixture.path().join("prefix.txt").exists());
+    assert!(!fixture.path().join("copy.pid").exists());
+}
+
+#[test]
 fn native_byte_chains_preserve_binary_data_without_engine_text_buffering() {
     let (fixture, mut context, executable) = pipeline_fixture();
     let bytes: Vec<u8> = (0..2 * 1024 * 1024)
@@ -184,55 +295,68 @@ fn cancellation_stops_every_native_stage_without_replaying_the_prefix() {
     use std::time::{Duration, Instant};
     let (fixture, context, executable) = pipeline_fixture();
     let mut session = Session::new(context);
-    let source = format!(
-        "'once' >> 'trace.txt'; {} | {} | Where-Object {{ $_ -like '*never*' }}",
-        native(&executable, "wait-lines"),
-        native(&executable, "copy")
-    );
-    let cancelled = session.context.cancelled.clone();
-    let root = fixture.path().to_owned();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !root.join("wait-lines.pid").exists() || !root.join("copy.pid").exists() {
-                if Instant::now() >= deadline {
-                    cancelled.store(true, Ordering::Relaxed);
-                    panic!("native chain failed to start both owned stages");
+    for pipeline in [
+        format!(
+            "{} | {} | Where-Object {{ $_ -like '*never*' }}",
+            native(&executable, "wait-lines"),
+            native(&executable, "copy")
+        ),
+        format!(
+            "& {{\n'hello'\n}} | {} | {}",
+            native(&executable, "copy"),
+            native(&executable, "wait-lines")
+        ),
+    ] {
+        let source = format!("'once' >> 'trace.txt'; {pipeline}");
+        let cancelled = session.context.cancelled.clone();
+        let root = fixture.path().to_owned();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !root.join("wait-lines.pid").exists() || !root.join("copy.pid").exists() {
+                    if Instant::now() >= deadline {
+                        cancelled.store(true, Ordering::Relaxed);
+                        panic!("native chain failed to start both owned stages");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut std::ffi::c_void;
-                fn WaitForSingleObject(handle: *mut std::ffi::c_void, timeout: u32) -> u32;
-                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-            }
-            let handles = ["wait-lines.pid", "copy.pid"].map(|file| {
-                let id: u32 = std::fs::read_to_string(root.join(file))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                // SAFETY: observe only PIDs written by this test's owned helpers.
-                let handle = unsafe { OpenProcess(0x0010_0000, 0, id) };
-                assert!(!handle.is_null());
-                handle
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut std::ffi::c_void;
+                    fn WaitForSingleObject(handle: *mut std::ffi::c_void, timeout: u32) -> u32;
+                    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+                }
+                let handles = ["wait-lines.pid", "copy.pid"].map(|file| {
+                    let id: u32 = std::fs::read_to_string(root.join(file))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    // SAFETY: observe only PIDs written by this test's owned helpers.
+                    let handle = unsafe { OpenProcess(0x0010_0000, 0, id) };
+                    assert!(!handle.is_null());
+                    handle
+                });
+                cancelled.store(true, Ordering::Relaxed);
+                for handle in handles {
+                    // SAFETY: both owned process handles remain live until closed below.
+                    let result = unsafe { WaitForSingleObject(handle, 5000) };
+                    unsafe { CloseHandle(handle) };
+                    assert_eq!(result, 0, "cancelled native chain left a stage running");
+                }
             });
-            cancelled.store(true, Ordering::Relaxed);
-            for handle in handles {
-                // SAFETY: both owned process handles remain live until closed below.
-                let result = unsafe { WaitForSingleObject(handle, 5000) };
-                unsafe { CloseHandle(handle) };
-                assert_eq!(result, 0, "cancelled native chain left a stage running");
-            }
+            assert!(matches!(
+                session.execute(&source, &mut CapturedOutput::default()),
+                Err(native_pwsh::SessionError::Execution(_))
+            ));
         });
-        assert!(matches!(
-            session.execute(&source, &mut CapturedOutput::default()),
-            Err(native_pwsh::SessionError::Execution(_))
-        ));
-    });
+        for file in ["wait-lines.pid", "copy.pid"] {
+            std::fs::remove_file(fixture.path().join(file)).unwrap();
+        }
+        session.context.cancelled.store(false, Ordering::Relaxed);
+    }
     assert_eq!(
         std::fs::read(fixture.path().join("trace.txt")).unwrap(),
-        b"once\r\n"
+        b"once\r\nonce\r\n"
     );
 }
 
@@ -418,6 +542,7 @@ fn content_pipes_to_more_and_more_com_match_real_pwsh() {
     )
     .unwrap();
     for source in [
+        "& {\n'hello'\n} | more.com",
         "gc license.txt|more.com",
         "gc license.txt|more",
         "gc empty.txt|more.com; $?; $LASTEXITCODE",

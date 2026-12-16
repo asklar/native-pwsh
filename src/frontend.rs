@@ -3423,6 +3423,11 @@ impl Validator<'_> {
             };
             proven_input = match stage {
                 Stage::Expression(expr) => constant_expr(expr, &self.constants),
+                Stage::Block(script)
+                    if native_span.is_some_and(|(start, _)| start == index + 1) =>
+                {
+                    constant_script(script, &self.constants)
+                }
                 Stage::Command(command)
                     if crate::intrinsics::canonical(&command.name) == "where-object" =>
                 {

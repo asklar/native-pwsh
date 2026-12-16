@@ -405,7 +405,16 @@ a native command or a consecutive group of native commands:
 ```powershell
 gc license.txt | more.com
 gc license.txt | more
+& {
+    'hello'
+} | more.com
 ```
+
+Literal scriptblock producers also qualify when the existing bounded constant
+proof establishes string-only output (including string lists and an empty
+block). Unknown or mixed/non-string output does not qualify through this proof;
+assignments, redirections and host-message commands inside the block are not
+constant output. The entire invocation is still checked before any effects.
 
 In the Windows REPL, native programs inherit the host's standard handles, so
 console programs and pagers can interact normally; console modes are restored
