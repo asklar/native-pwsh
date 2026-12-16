@@ -204,7 +204,19 @@ mod tests {
     fn literal_files_follow_session_cwd_without_changing_process_cwd() {
         let fixture = Fixture::new();
         let process_cwd = std::env::current_dir().unwrap();
-        assert_eq!(choices(&fixture.0, "gc al"), ["alpha.txt"]);
+        for command in [
+            "gc",
+            "Get-Content",
+            "gci",
+            "Get-ChildItem",
+            "custom-tool.exe",
+        ] {
+            assert_eq!(
+                choices(&fixture.0, &format!("{command} al")),
+                ["alpha.txt"],
+                "{command}"
+            );
+        }
         assert_eq!(choices(&fixture.0.join("sub"), "gc af"), ["after.txt"]);
         assert!(choices(&fixture.0.join("sub"), "gc al").is_empty());
         assert_eq!(choices(&fixture.0, "gc sub/af"), ["sub/after.txt"]);

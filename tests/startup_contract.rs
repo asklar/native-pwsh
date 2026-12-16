@@ -51,6 +51,13 @@ fn uuid(text: &str) -> bool {
         })
 }
 
+fn provider_path(path: &std::path::Path) -> String {
+    // TEMP can use an 8.3 alias; the provider reports the resolved long path.
+    let path = path.canonicalize().unwrap();
+    let path = path.to_str().unwrap();
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+}
+
 #[test]
 fn exact_startup_shapes_have_truthful_process_version_count_identity_and_location() {
     let fixture = FreshWorkingDirectory::new().unwrap();
@@ -97,7 +104,7 @@ fn exact_startup_shapes_have_truthful_process_version_count_identity_and_locatio
                 assert_eq!(fields.len(), 6);
                 assert!(uuid(fields[4]), "{text}");
                 assert!(identities.insert(fields[4].to_owned()), "{text}");
-                assert_eq!(fields[5], fixture.path().to_str().unwrap());
+                assert_eq!(fields[5], provider_path(fixture.path()));
             } else {
                 assert_eq!(fields.len(), 4);
             }
@@ -141,8 +148,8 @@ fn current_location_is_a_snapshot_but_new_access_follows_native_location_changes
     assert_eq!(
         lines,
         [
-            fixture.path().to_str().unwrap(),
-            fixture.path().join("child").to_str().unwrap(),
+            provider_path(fixture.path()),
+            provider_path(&fixture.path().join("child")),
         ]
     );
 }

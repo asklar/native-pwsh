@@ -263,6 +263,29 @@ fn filesystem_v1_catalog_matches_pinned_pwsh_with_native_only_positives() {
 }
 
 #[test]
+fn unsupported_console_overloads_still_delegate_once() {
+    let executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
+    let oracle = std::env::var_os("PWSH_TEST_ORACLE").expect("pin the development oracle");
+    let mut sandbox = Sandbox::new().unwrap();
+    for id in ["cli-fallback-source", "fallback-dotnet-once"] {
+        let case = cases().iter().find(|case| case.id == id).unwrap();
+        let actual = sandbox.run(executable, case, Backend::Native).unwrap();
+        let expected = sandbox
+            .run(Path::new(&oracle), case, Backend::Pwsh)
+            .unwrap();
+        compare(case, &actual, &expected).unwrap();
+        for observation in [&actual, &expected] {
+            assert_eq!(observation.exit_code, Some(17), "{id}");
+            assert_eq!(
+                observation.filesystem["work\\trace.txt"]["bytes"],
+                serde_json::json!(b"once\r\n".as_slice()),
+                "{id}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_case_matrix_matches_pwsh_without_fallback_masking_native_gaps() {
     let native_executable = Path::new(env!("CARGO_BIN_EXE_native-pwsh"));
     let oracle = std::env::var_os("PWSH_TEST_ORACLE").unwrap_or_else(|| "pwsh".into());
