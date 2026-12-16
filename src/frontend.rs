@@ -1389,7 +1389,11 @@ impl Parser {
                 }
                 match &next.kind {
                     TokenKind::Dot if next.bare_dot => Some("..".to_owned()),
-                    TokenKind::Word(path) if path.starts_with(".\\") || path.starts_with("./") => {
+                    TokenKind::Word(path)
+                        if !path.starts_with('.')
+                            || path.starts_with(".\\")
+                            || path.starts_with("./") =>
+                    {
                         Some(format!(".{path}"))
                     }
                     _ => None,
@@ -7048,6 +7052,10 @@ mod tests {
             ("-Path '.'", Some("Path"), Some(".")),
             ("-LiteralPath \".\"", Some("LiteralPath"), Some(".")),
             ("..", None, Some("..")),
+            (".github", None, Some(".github")),
+            ("-Path .github", Some("Path"), Some(".github")),
+            ("-LiteralPath .config\\child", Some("LiteralPath"), Some(".config\\child")),
+            (".Name", None, Some(".Name")),
             ("-Path ..", Some("Path"), Some("..")),
             ("-LiteralPath ..", Some("LiteralPath"), Some("..")),
             ("'..'", None, Some("..")),
@@ -7101,7 +7109,6 @@ mod tests {
             ". .\\script.ps1",
             ". 'script.ps1'",
             ". { 'x' }",
-            "gci .Name",
             "gci .[0]",
             "gci ...",
             "gci ..Name",

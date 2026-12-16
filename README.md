@@ -649,6 +649,9 @@ Get-Item/Test-Path support qualified wildcard/path-array forms; Set-Location
 resolves matching containers without silently choosing the first of several
 matches or changing the parent process cwd. Link-following, advanced attributes,
 unsupported common parameters and directory copying still delegate upfront.
+Command arguments accept unquoted dot-prefixed relative paths such as
+`cd .github` and `Set-Location -LiteralPath .config\child`; expression member
+access and dot-sourcing eligibility are unchanged.
 
 JSON supports bounded runtime file/config data, nested/array property access,
 ordered objects/AsHashtable and key identity/order rules, finite Double,

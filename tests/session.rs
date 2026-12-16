@@ -109,6 +109,37 @@ fn unsupported_submission_cannot_mutate_state_define_functions_or_touch_files() 
 }
 
 #[test]
+fn dot_prefixed_directory_arguments_preserve_session_location_and_preflight() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    std::fs::create_dir(fixture.path().join(".github")).unwrap();
+    std::fs::create_dir(fixture.path().join(".github").join(".config")).unwrap();
+    let mut session = session(&fixture);
+    for (source, relative) in [
+        ("cd .github", ".github"),
+        ("Set-Location -LiteralPath .config", ".github\\.config"),
+        ("cd ..", ".github"),
+        ("cd .", ".github"),
+        ("cd ..", ""),
+        ("cd .github\\.config", ".github\\.config"),
+    ] {
+        assert_eq!(submit(&mut session, source), "");
+        assert_eq!(
+            std::fs::canonicalize(&session.context.cwd).unwrap(),
+            std::fs::canonicalize(fixture.path().join(relative)).unwrap(),
+            "{source}"
+        );
+    }
+    let before = session.context.cwd.clone();
+    let mut output = CapturedOutput::default();
+    assert!(matches!(
+        session.execute("cd ..; [Unsupported.Type]::Call()", &mut output),
+        Err(SessionError::Unsupported(_))
+    ));
+    assert_eq!(session.context.cwd, before);
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
+#[test]
 fn sessions_are_independent_and_status_matches_powershell_submission_boundaries() {
     let fixture = FreshWorkingDirectory::new().unwrap();
     let mut first = session(&fixture);
