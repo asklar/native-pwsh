@@ -208,6 +208,7 @@ pub(crate) fn execute_stateful(
         block_depth: 0,
         values: 0,
         value_bytes: 0,
+        retained_revision: 0,
     };
     let result = (|| {
         let retained = evaluator.locals.iter().try_fold(
@@ -375,6 +376,7 @@ struct Evaluator<'a> {
     block_depth: usize,
     values: usize,
     value_bytes: usize,
+    retained_revision: u64,
 }
 
 impl Evaluator<'_> {
@@ -460,6 +462,14 @@ impl Evaluator<'_> {
                 .ok_or_else(|| EngineError::new("stream environment byte size overflow"))?;
         }
         Ok(bytes)
+    }
+
+    fn retained_state_changed(&mut self) -> Result<(), EngineError> {
+        self.retained_revision = self
+            .retained_revision
+            .checked_add(1)
+            .ok_or_else(|| EngineError::new("retained-state revision limit exceeded"))?;
+        Ok(())
     }
 
     fn reserve(&mut self, count: usize, bytes: usize) -> Result<(), EngineError> {
@@ -996,6 +1006,7 @@ impl Evaluator<'_> {
             Variable::Env(name) | Variable::Local(name) => name,
         };
         self.reserve(0, name.len())?;
+        self.retained_state_changed()?;
         match variable {
             Variable::Env(name) => {
                 if name.is_empty() || name.contains(['=', '\0']) {
@@ -1483,6 +1494,11 @@ impl Evaluator<'_> {
                             }
                             output
                         } else {
+                            if crate::intrinsics::environment::handles(&args)
+                                && crate::intrinsics::environment::mutates(&name)
+                            {
+                                self.retained_state_changed()?;
+                            }
                             let mut result = crate::intrinsics::execute(
                                 &name,
                                 &args,
@@ -1721,8 +1737,13 @@ impl Evaluator<'_> {
             stages.push((name, args, first));
         }
         let mut result = Run::default();
-        let ephemeral = if matches!(&source, StreamSource::FileSystem(_)) && !capture {
-            Some((self.value_bytes, self.stream_retained_bytes()?))
+        let mut ephemeral = if matches!(&source, StreamSource::FileSystem(_)) && !capture {
+            Some((
+                self.value_bytes,
+                self.stream_retained_bytes()?,
+                self.retained_revision,
+                0usize,
+            ))
         } else {
             None
         };
@@ -1745,13 +1766,19 @@ impl Evaluator<'_> {
             let index = pending.len() - 1;
             let Some(item) = pending[index].next() else {
                 if index == 0 {
-                    if let Some((base, retained)) = ephemeral {
+                    if let Some((base, retained, revision, growth)) = &mut ephemeral {
                         // All frames for the preceding input have drained. Only
                         // callback-retained state survives; work/output counters
                         // remain cumulative and are never reset here.
-                        let growth = self.stream_retained_bytes()?.saturating_sub(retained);
+                        // $_ has been restored. Only durable binding changes
+                        // invalidate the snapshot; native API handles retain
+                        // their separate heap budget rather than owned fields.
+                        if *revision != self.retained_revision {
+                            *growth = self.stream_retained_bytes()?.saturating_sub(*retained);
+                            *revision = self.retained_revision;
+                        }
                         self.value_bytes = base
-                            .checked_add(growth)
+                            .checked_add(*growth)
                             .filter(|bytes| *bytes <= self.context.limits.max_output_bytes)
                             .ok_or_else(|| {
                                 EngineError::new("stream retained byte limit exceeded")
@@ -3813,6 +3840,7 @@ pub(crate) fn prove_transform(
         block_depth: 0,
         values: 0,
         value_bytes: 0,
+        retained_revision: 0,
     };
     let (result, flow) = evaluator.transform(name, args, input)?;
     if !result.errors.is_empty()
@@ -4957,6 +4985,7 @@ mod tests {
             block_depth: 0,
             values: 0,
             value_bytes: 0,
+            retained_revision: 0,
         }
     }
 
@@ -4987,6 +5016,62 @@ mod tests {
         assert!(!kept.is_empty() && kept.len() < 80);
         assert!(output.stdout.is_empty());
         assert!(!state.success);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filesystem_stream_retention_cache_tracks_environment_assignment_and_provider_writes() {
+        let payload = "x".repeat(1000);
+        for update in [
+            format!("$env:NATIVE_RETAINED += '{payload}'"),
+            format!(
+                "Set-Item -LiteralPath Env:NATIVE_RETAINED -Value ($env:NATIVE_RETAINED + '{payload}')"
+            ),
+        ] {
+            let mut context = context();
+            for directory in 0..16 {
+                let path = context.cwd.join(format!("directory-{directory:02}"));
+                std::fs::create_dir(&path).unwrap();
+                for file in 0..4 {
+                    std::fs::write(path.join(format!("file-{file}.txt")), b"x").unwrap();
+                }
+            }
+            context.set_env("NATIVE_RETAINED", Some("".into()));
+            context.limits.max_output_bytes = 64 * 1024;
+            let script =
+                crate::frontend::parse(&format!("gci -recurse | ForEach-Object {{ {update} }}"))
+                    .unwrap();
+            let error = execute(&script, &mut context, &mut CapturedOutput::default()).unwrap_err();
+            assert!(error.message.contains("byte limit"), "{error}");
+            let retained = context.env("NATIVE_RETAINED").unwrap().len();
+            assert!(retained > 0 && retained < 20_000, "{retained}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filesystem_stream_retention_cache_keeps_implicit_regex_captures() {
+        let mut context = context();
+        let path = context.cwd.join("child");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("file.txt"), b"x").unwrap();
+        let script = crate::frontend::parse(
+            "gci -recurse | ForEach-Object { $_.Name -match '(child|file)' }",
+        )
+        .unwrap();
+        let mut state = ExecutionState::default();
+        execute_stateful(
+            &script,
+            &mut context,
+            &mut CapturedOutput::default(),
+            &mut state,
+        )
+        .unwrap();
+        let Value::Object(captures) = &state.locals["matches"] else {
+            panic!()
+        };
+        assert_eq!(captures.fields["0"], Value::String("file".into()));
+        assert_eq!(captures.fields["1"], Value::String("file".into()));
     }
 
     #[test]
