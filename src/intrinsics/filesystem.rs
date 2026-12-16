@@ -231,9 +231,9 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
 /// Wildcard root resolution and manual Include/Exclude recursion still use
 /// bounded collection. A simple source can yield to display or safe transforms.
 pub(crate) fn stream_source_eligible(args: &BoundArgs) -> bool {
-    if args.get("include").is_some()
+    if crate::intrinsics::environment::handles(args)
+        || args.get("include").is_some()
         || args.get("exclude").is_some()
-        || crate::intrinsics::environment::handles(args)
     {
         return false;
     }
