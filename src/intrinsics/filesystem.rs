@@ -1496,6 +1496,8 @@ fn read_source(
     })
 }
 
+type EntryVisitor<'a> = &'a mut dyn FnMut(&Entry) -> Result<(), EngineError>;
+
 struct ReadQuery<'a> {
     args: &'a BoundArgs,
     context: &'a Context,
@@ -1510,7 +1512,7 @@ struct ReadQuery<'a> {
     resolving: bool,
     path_manual: bool,
     normalized_pattern: bool,
-    emit: Option<&'a mut dyn FnMut(&Entry) -> Result<(), EngineError>>,
+    emit: Option<EntryVisitor<'a>>,
 }
 
 fn read_query(
@@ -1529,7 +1531,7 @@ fn read_query_with<'a>(
     input: &[Value],
     context: &'a Context,
     budget: &'a mut ListingBudget,
-    emit: Option<&'a mut dyn FnMut(&Entry) -> Result<(), EngineError>>,
+    emit: Option<EntryVisitor<'a>>,
 ) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
     if name != "get-childitem" {
         path_values(args, input, false)?;

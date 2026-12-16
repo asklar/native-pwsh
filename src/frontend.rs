@@ -1856,6 +1856,13 @@ fn validate_with_state(
     Ok(())
 }
 
+struct CommandUsage {
+    piped: bool,
+    external: bool,
+    merged_write_error: bool,
+    direct_display: bool,
+}
+
 impl Validator<'_> {
     fn native_scalar_type(&self, value: &Expr) -> Option<crate::native_api::ResultType> {
         use crate::native_api::ResultType;
@@ -3527,9 +3534,16 @@ impl Validator<'_> {
                     let shape = self.command(
                         command,
                         shape,
-                        index > 0,
-                        native_span.is_some_and(|(start, end)| index >= start && index < end)
-                            && pipeline.redirections.is_empty(),
+                        CommandUsage {
+                            piped: index > 0,
+                            external: native_span
+                                .is_some_and(|(start, end)| index >= start && index < end)
+                                && pipeline.redirections.is_empty(),
+                            merged_write_error,
+                            direct_display: display
+                                && pipeline.stages.len() == 1
+                                && pipeline.redirections.is_empty(),
+                        },
                         if exact_input
                             || !matches!(
                                 crate::intrinsics::canonical(&command.name).as_str(),
@@ -3540,8 +3554,6 @@ impl Validator<'_> {
                         } else {
                             None
                         },
-                        merged_write_error,
-                        display && pipeline.stages.len() == 1 && pipeline.redirections.is_empty(),
                     )?;
                     // Proven pipeline input is an over-approximation after
                     // filtering. Do not infer that a callback actually ran.
@@ -3831,12 +3843,15 @@ impl Validator<'_> {
         &mut self,
         command: &Command,
         input: Shape,
-        piped: bool,
-        external: bool,
+        usage: CommandUsage,
         proven_input: Option<&Value>,
-        merged_write_error: bool,
-        direct_display: bool,
     ) -> Result<Shape, Unsupported> {
+        let CommandUsage {
+            piped,
+            external,
+            merged_write_error,
+            direct_display,
+        } = usage;
         let name = crate::intrinsics::canonical(&command.name);
         if self.expression_depth > 0 && name == "write-error" && !merged_write_error {
             return Err(Unsupported::new(
