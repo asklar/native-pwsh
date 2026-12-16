@@ -694,17 +694,19 @@ Host policy integration and production deployment require separate qualification
 
 For an explicitly unsigned local artifact, run
 `node tools\package-release.cjs <new-directory-outside-checkout>` from a clean
-committed revision. It uses `cargo build --release --locked` and includes the
-executable and interactive-only editor DLL, their hashes, source
-revision/compiler identity, compatibility inventory,
-viewer, lockfile and dependency license notices. It never overwrites an
+committed revision. It uses `cargo build --release --locked` and produces
+exactly five files: the executable, interactive-only editor DLL, short runtime
+README, consolidated license file and build identity. The identity records
+component hashes, source revision/compiler information and hashes/byte ranges
+for every embedded project/dependency notice. It never overwrites an
 existing destination or publishes a release. This is a traceable local package,
 not proof of bit-for-bit reproducible builds or signed production readiness.
 The clipboard-win 5.5.0 archive omits its declared BSL-1.0 license file.
 Its [pinned upstream license](https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE)
 is included under `third-party\clipboard-win-5.5.0\LICENSE`; packaging verifies
 the reviewed dependency identity and exact license hash, and records that
-provenance in its notice inventory. Other missing or changed notices still fail.
+provenance in `build-identity.json`. The complete notice text is embedded in the
+package's `LICENSE.txt`. Other missing or changed notices still fail.
 The Windows qualification workflow pins Rust and verifies the PowerShell
 oracle archive checksum, runs native/differential and tooling tests, then
 retains an unsigned commit-labelled artifact. A workflow file is not proof
@@ -713,7 +715,7 @@ artifact as qualified evidence. No signed release is created automatically.
 
 ### Versioned Windows releases
 
-Pushing a version tag such as `v0.1.0` starts the
+Pushing a version tag such as `v0.1.1` starts the
 [release workflow](.github/workflows/release.yml). The tag must match the
 `[package].version` in both `Cargo.toml` and `repl\Cargo.toml`; a mismatch fails
 before the build. Preview versions such as `v0.2.0-preview.1` become GitHub
@@ -732,9 +734,20 @@ Each release contains:
 - `native-pwsh-v<VERSION>-windows-x64.zip` and its `.sha256` checksum file.
 - `native-pwsh-v<VERSION>-windows-arm64.zip` and its `.sha256` checksum file.
 
-Each ZIP includes the matching executable and editor DLL, component hashes,
-source revision/compiler identity and license notices. Publication verifies
-both component hashes and actual PE machine types, not just archive names.
+Each ZIP contains exactly:
+
+- `native-pwsh.exe`
+- `native_pwsh_repl.dll`
+- `README.md`
+- `LICENSE.txt` (including complete dependency licenses/notices)
+- `build-identity.json`
+
+Benchmark data/viewers/charts, test inventory and lockfiles stay in the source
+repository, not the runtime download. Build identity uses package schema v2.
+A packaging-only replacement changes the ZIP checksum, not the recorded binary
+hashes or source tag; always verify the current download's checksum. Publication verifies component
+hashes, actual PE machine types, the five-file layout and every embedded license
+segment, not just archive names.
 The binaries are **unsigned**. Assets are first uploaded to a draft, which
 becomes public only after the upload command succeeds. A publishing failure
 never overwrites an existing release or replaces its assets; first inspect
@@ -744,8 +757,8 @@ After updating both versions, refreshing `Cargo.lock`, committing and pushing
 the qualified source, create an annotated tag and push only that tag:
 
 ```powershell
-git tag -a v0.1.0 -m "native-pwsh v0.1.0"
-git push origin v0.1.0
+git tag -a v0.1.1 -m "native-pwsh v0.1.1"
+git push origin v0.1.1
 ```
 
 These are maintainer commands, not automatic version bumps. The workflow does

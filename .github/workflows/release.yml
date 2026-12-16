@@ -87,7 +87,9 @@ jobs:
           The editor DLL is loaded only for interactive use. No .NET runtime is required
           on the native path; unsupported commands still require real PowerShell.
 
-          Includes component hashes, source revision, compiler identity and license notices.
+          Each ZIP contains only the executable, editor DLL, README, LICENSE.txt and build identity.
+          LICENSE.txt combines the project and complete dependency license/notice text.
+          Build identity includes component hashes, source revision and compiler identity.
           The accompanying .sha256 file verifies the ZIP. These artifacts are not code-signed.
           Qualification: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
           "@

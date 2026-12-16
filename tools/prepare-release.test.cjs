@@ -15,15 +15,19 @@ function fixture(architecture) {
     const root=fs.mkdtempSync(path.join(os.tmpdir(),'native-pwsh-release-test-'));
     const pe=Buffer.alloc(128);pe.writeUInt16LE(0x5a4d,0);pe.writeUInt32LE(64,0x3c);
     pe.writeUInt32LE(0x4550,64);pe.writeUInt16LE(architecture==='arm64'?0xaa64:0x8664,68);
-    const identity={schema:'native-pwsh-local-package-v1',version:'0.1.0',revision,platform:'win32',architecture,
+    const license=Buffer.from('fixture project license\nfixture dependency notice');
+    const projectBytes=Buffer.byteLength('fixture project license');
+    const dependencyBytes=Buffer.byteLength('fixture dependency notice');
+    const notices=[{name:'fixture-dependency',version:'1.0.0',notices:[
+        {name:'LICENSE-MIT',offset:projectBytes+1,bytes:dependencyBytes,sha256:hash(license.subarray(projectBytes+1))}]}];
+    const identity={schema:'native-pwsh-local-package-v2',version:'0.1.0',revision,platform:'win32',architecture,
         executable:'native-pwsh.exe',sha256:hash(pe),
-        interactiveComponent:{file:'native_pwsh_repl.dll',sha256:hash(pe),interface:'native_pwsh_editor_v2'}};
+        interactiveComponent:{file:'native_pwsh_repl.dll',sha256:hash(pe),interface:'native_pwsh_editor_v2'},
+        notices:['LICENSE.txt'],licenses:{file:'LICENSE.txt',sha256:hash(license),
+            project:{offset:0,bytes:projectBytes,sha256:hash(license.subarray(0,projectBytes))},dependencies:notices}};
     for(const name of ['native-pwsh.exe','native_pwsh_repl.dll'])fs.writeFileSync(path.join(root,name),pe);
-    for(const name of ['LICENSE.txt','Cargo.lock','README.md','coverage.json','benchmark-viewer.html'])fs.writeFileSync(path.join(root,name),'fixed fixture');
-    const notices=[{name:'fixture-dependency',version:'1.0.0',files:['LICENSE-MIT']}];
-    fs.mkdirSync(path.join(root,'third-party','fixture-dependency-1.0.0'),{recursive:true});
-    fs.writeFileSync(path.join(root,'third-party','fixture-dependency-1.0.0','LICENSE-MIT'),'fixture license');
-    fs.writeFileSync(path.join(root,'third-party-notices.json'),JSON.stringify(notices));
+    fs.writeFileSync(path.join(root,'README.md'),'fixed fixture');
+    fs.writeFileSync(path.join(root,'LICENSE.txt'),license);
     fs.writeFileSync(path.join(root,'build-identity.json'),JSON.stringify(identity));
     return {root,identity,notices,cleanup:()=>fs.rmSync(root,{recursive:true})};
 }
@@ -63,14 +67,18 @@ test('wrong machine type cannot be relabelled as another architecture even with 
         assert.throws(()=>validatePackage(f.root,{version:'0.1.0',tag:'v0.1.0'},revision,'arm64'),/architecture differs/);
     }finally{f.cleanup();}
 });
-test('missing files, legacy editor APIs and unsafe or incomplete notice inventories fail closed',()=>{
-    for(const mutation of ['license','interface','notice','traversal','revision']){
+test('missing files, legacy editor APIs, extra files and changed or omitted license segments fail closed',()=>{
+    for(const mutation of ['license','license-bytes','interface','notice','segment','out-of-bounds','revision','extra','directory']){
         const f=fixture('x64');
         try{
             if(mutation==='license')fs.unlinkSync(path.join(f.root,'LICENSE.txt'));
+            if(mutation==='license-bytes')fs.appendFileSync(path.join(f.root,'LICENSE.txt'),'changed');
             if(mutation==='interface'){f.identity.interactiveComponent.interface='native_pwsh_repl_v1';fs.writeFileSync(path.join(f.root,'build-identity.json'),JSON.stringify(f.identity));}
-            if(mutation==='notice')fs.writeFileSync(path.join(f.root,'third-party-notices.json'),'[]');
-            if(mutation==='traversal'){f.notices[0].files=['..\\outside'];fs.writeFileSync(path.join(f.root,'third-party-notices.json'),JSON.stringify(f.notices));}
+            if(mutation==='notice'){f.identity.licenses.dependencies=[];fs.writeFileSync(path.join(f.root,'build-identity.json'),JSON.stringify(f.identity));}
+            if(mutation==='segment'){f.notices[0].notices[0].offset=0;fs.writeFileSync(path.join(f.root,'build-identity.json'),JSON.stringify(f.identity));}
+            if(mutation==='out-of-bounds'){f.notices[0].notices[0].bytes=Number.MAX_SAFE_INTEGER;fs.writeFileSync(path.join(f.root,'build-identity.json'),JSON.stringify(f.identity));}
+            if(mutation==='extra')fs.writeFileSync(path.join(f.root,'unwanted.txt'),'extra');
+            if(mutation==='directory')fs.mkdirSync(path.join(f.root,'unwanted'));
             assert.throws(()=>validatePackage(f.root,{version:'0.1.0',tag:'v0.1.0'},mutation==='revision'?'short':revision,'x64'));
         }finally{f.cleanup();}
     }

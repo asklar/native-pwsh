@@ -47,7 +47,7 @@ function fixture(dirty = false, missingNotice = false, dependency = {}, external
     require: name => name === "node:child_process" ? { spawnSync: invoke } : require(name),
     process: { platform: "win32", arch: architecture }
   });
-  return { root, repo, packageRelease: module.exports.packageRelease,
+  return { root, repo, packageRelease: module.exports.packageRelease, writePackage: module.exports.writePackage,
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 test("package uses Cargo's actual target directory instead of a stale checkout binary", () => {
@@ -79,22 +79,55 @@ test("native ARM64 packages record their actual architecture", () => {
     assert.equal(metadata.architecture, "arm64");
   } finally { f.cleanup(); }
 });
-test("local package preserves exact binary/license data and records committed identity", () => {
+test("package contains exactly five files with every project and dependency notice preserved", () => {
   const f = fixture();
   try {
+    const additional = Buffer.from("extra \u00a9 fixture notice\r\n");
+    fs.writeFileSync(path.join(f.repo, "dependency", "NOTICE"), additional);
     const destination = path.join(f.root, "package");
     const metadata = f.packageRelease(f.repo, destination);
     assert.equal(metadata.revision, "a".repeat(40));
     assert.equal(metadata.sha256, crypto.createHash("sha256").update("fixture binary").digest("hex"));
     assert.match(metadata.signing, /Unsigned/);
-    assert.equal(fs.readFileSync(path.join(destination, "benchmarks", "launch-comparison.svg"), "utf8"), "<svg></svg>");
-    assert.equal(fs.readFileSync(path.join(destination, "third-party", "fixture-dependency-1.2.3", "LICENSE-MIT"), "utf8"),
-      "preserve dependency notice");
-    const notices = fs.readFileSync(path.join(destination, "third-party-notices.json"), "utf8");
-    assert(!notices.includes(f.root));
-    assert.equal(JSON.parse(notices)[0].license, "MIT");
+    assert.deepEqual(fs.readdirSync(destination).sort(), ["LICENSE.txt", "README.md", "build-identity.json", "native-pwsh.exe", "native_pwsh_repl.dll"]);
+    const license=fs.readFileSync(path.join(destination,"LICENSE.txt"));
+    assert.equal(license.subarray(0,metadata.licenses.project.bytes).toString(),"fixture project license");
+    const segments=metadata.licenses.dependencies[0].notices;
+    const notice=segments.find(record=>record.name==="LICENSE-MIT");
+    assert.equal(license.subarray(notice.offset,notice.offset+notice.bytes).toString(),"preserve dependency notice");
+    const extra=segments.find(record=>record.name==="NOTICE");
+    assert.deepEqual(license.subarray(extra.offset,extra.offset+extra.bytes),additional);
+    assert.equal(metadata.licenses.sha256,crypto.createHash("sha256").update(license).digest("hex"));
+    assert(!JSON.stringify(metadata).includes(f.root));
+    const readme=fs.readFileSync(path.join(destination,"README.md"),"utf8");
+    assert.match(readme,/native-pwsh 0\.1\.0/);
+    assert.match(readme,/native_pwsh_repl\.dll/);
+    assert.doesNotMatch(readme,/benchmarks\/|coverage\.json|Cargo\.lock/);
     assert.throws(() => f.packageRelease(f.repo, destination), /not be overwritten/);
   } finally { f.cleanup(); }
+});
+test("repackaging preserves supplied binary identity and source revision instead of relabelling a rebuild", () => {
+  const f=fixture();
+  try {
+    const original=f.packageRelease(f.repo,path.join(f.root,"original"));
+    original.revision="b".repeat(40);
+    original.architecture="arm64";
+    original.repackaging={originalArchiveSHA256:"c".repeat(64),packagerRevision:"d".repeat(40)};
+    const destination=path.join(f.root,"repacked");
+    const actual=f.writePackage(destination,original,
+      path.join(f.repo,"target","release","native-pwsh.exe"),
+      path.join(f.repo,"target","release","native_pwsh_repl.dll"),
+      fs.readFileSync(path.join(f.repo,"LICENSE.txt")),
+      [{name:"fixture-dependency",version:"1.2.3",license:"MIT",
+        directory:path.join(f.repo,"dependency"),files:["LICENSE-MIT"]}]);
+    assert.equal(actual.revision,original.revision);
+    assert.equal(actual.sha256,original.sha256);
+    assert.equal(actual.interactiveComponent.sha256,original.interactiveComponent.sha256);
+    assert.equal(actual.repackaging.packagerRevision,"d".repeat(40));
+    assert.match(fs.readFileSync(path.join(destination,"README.md"),"utf8"),/Windows arm64/);
+    for (const name of ["native-pwsh.exe","native_pwsh_repl.dll"])
+      assert.deepEqual(fs.readFileSync(path.join(destination,name)),fs.readFileSync(path.join(f.root,"original",name)));
+  } finally {f.cleanup();}
 });
 test("dirty trees and dependencies without required notices cannot produce a successful package", () => {
   for (const [dirty, missingNotice] of [[true, false], [false, true]]) {
@@ -126,10 +159,12 @@ test("missing clipboard archive notice uses only the exact reviewed upstream lic
         assert(!fs.existsSync(destination));
       } else {
         f.packageRelease(f.repo, destination);
-        assert.deepEqual(fs.readFileSync(path.join(destination, "third-party", "clipboard-win-5.5.0", "LICENSE")), license);
-        const notice = JSON.parse(fs.readFileSync(path.join(destination, "third-party-notices.json")))[0];
+        const bundled=fs.readFileSync(path.join(destination,"LICENSE.txt"));
+        const notice = JSON.parse(fs.readFileSync(path.join(destination, "build-identity.json"))).licenses.dependencies[0];
         assert.match(notice.noticeSource, /a71229f8eab05000491982a0e6b4b3e66b3e0c6c\/LICENSE$/);
-        assert.equal(notice.noticeSHA256, crypto.createHash("sha256").update(license).digest("hex"));
+        const segment=notice.notices[0];
+        assert.deepEqual(bundled.subarray(segment.offset,segment.offset+segment.bytes),license);
+        assert.equal(segment.sha256, crypto.createHash("sha256").update(license).digest("hex"));
       }
     } finally { f.cleanup(); }
   }

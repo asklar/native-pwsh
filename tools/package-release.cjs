@@ -4,6 +4,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
+const { Buffer } = require("node:buffer");
+
+const PACKAGE_FILES = Object.freeze(["LICENSE.txt", "README.md", "build-identity.json", "native-pwsh.exe", "native_pwsh_repl.dll"]);
+const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 
 const reviewedNotices = {
   "clipboard-win@5.5.0": {
@@ -59,7 +63,7 @@ function packageRelease(root, destination) {
       return { name: package.name, version: package.version, license: package.license, directory, files, ...noticeSource };
     });
   const metadata = {
-    schema: "native-pwsh-local-package-v1", version, revision,
+    version, revision,
     platform: process.platform, architecture: process.arch,
     rust: command("rustc", ["--version"]), cargo: command("cargo", ["--version"]),
     executable: "native-pwsh.exe", sha256,
@@ -67,32 +71,79 @@ function packageRelease(root, destination) {
       interface: "native_pwsh_editor_v2", ownership: "Editor only; execution and session state stay in the executable",
       loading: "Interactive-only; not loaded by command invocations" },
     signing: "Unsigned local development artifact; not a signed production distribution.",
-    qualification: "Packaging does not run tests. Use the recorded conformance and benchmark evidence for this exact revision.",
-    notices: ["LICENSE.txt", "third-party-notices.json", "third-party"]
+    qualification: "Packaging does not run tests. Use the recorded conformance and benchmark evidence for this exact revision."
+  };
+  return writePackage(destination, metadata, exe, editor, fs.readFileSync(path.join(root, "LICENSE.txt")), dependencies);
+}
+
+function writePackage(destination, identity, exe, editor, projectLicense, dependencies) {
+  const { version, revision, architecture } = identity;
+  const licenseParts = [projectLicense];
+  let licenseOffset = projectLicense.length;
+  const append = bytes => { licenseParts.push(bytes); licenseOffset += bytes.length; };
+  const licenses = { file: "LICENSE.txt",
+    project: { offset: 0, bytes: projectLicense.length, sha256: digest(projectLicense) },
+    dependencies: [] };
+  for (const dependency of dependencies) {
+    const record = { name: dependency.name, version: dependency.version, license: dependency.license, notices: [],
+      ...(dependency.noticeSource ? { noticeSource: dependency.noticeSource } : {}) };
+    append(Buffer.from(`\n\n==== ${dependency.name} ${dependency.version} (${dependency.license || "see notices"}) ====\n`));
+    for (const file of dependency.files) {
+      append(Buffer.from(`\n--- ${file} ---\n`));
+      const notice = fs.readFileSync(path.join(dependency.directory, file));
+      record.notices.push({ name: file, offset: licenseOffset, bytes: notice.length, sha256: digest(notice) });
+      append(notice);
+    }
+    licenses.dependencies.push(record);
+  }
+  const bundledLicense = Buffer.concat(licenseParts);
+  licenses.sha256 = digest(bundledLicense);
+  const readme = `# native-pwsh ${version} for Windows ${architecture}
+
+Unsigned experimental native PowerShell-compatible subset.
+
+## Run
+
+Open a terminal in this directory:
+
+\`\`\`powershell
+.\\native-pwsh.exe -Version
+.\\native-pwsh.exe
+.\\native-pwsh.exe -NoProfile -NonInteractive -Command "'ready'"
+\`\`\`
+
+With no command, terminal input starts the native-only REPL. Keep
+\`native_pwsh_repl.dll\` beside the EXE for interactive use. Type \`exit\` to leave;
+Ctrl+C cancels the current input or command.
+
+Command mode requires explicit \`-NoProfile\` for native execution. Unsupported
+commands delegate to an installed real \`pwsh\`; use \`--mode native-only\` before
+\`-Command\` to reject unsupported commands instead. The native path requires
+no .NET runtime. Version output uses standalone \`-Version\` or \`--version\`.
+
+## Package
+
+- \`native-pwsh.exe\`: engine and command entrypoint.
+- \`native_pwsh_repl.dll\`: interactive-only editor; not loaded by command mode.
+- \`README.md\`: this guide.
+- \`LICENSE.txt\`: project license and complete dependency license/notice text.
+- \`build-identity.json\`: source revision, compiler, component hashes and
+  integrity records for each embedded license/notice.
+
+Source revision: \`${revision}\`. Binaries are unsigned, not a signed production distribution.
+Full documentation and benchmark evidence: https://github.com/asklar/native-pwsh#readme
+`;
+  const metadata = {
+    ...identity, schema: "native-pwsh-local-package-v2",
+    notices: ["LICENSE.txt"], licenses
   };
   // Exclusive mkdir gives this invocation cleanup ownership, even if a later copy fails.
   fs.mkdirSync(destination);
   try {
-    for (const [source, target] of [
-      [exe, "native-pwsh.exe"], [editor, "native_pwsh_repl.dll"], [path.join(root, "README.md"), "README.md"],
-      [path.join(root, "LICENSE.txt"), "LICENSE.txt"],
-      [path.join(root, "Cargo.lock"), "Cargo.lock"],
-      [path.join(root, "test-support", "coverage.json"), "coverage.json"],
-      [path.join(root, "benchmarks", "launch-comparison.svg"), "benchmarks/launch-comparison.svg"],
-      [path.join(root, "tools", "benchmark-viewer.html"), "benchmark-viewer.html"]
-    ]) {
-      fs.mkdirSync(path.dirname(path.join(destination, target)), { recursive: true });
+    for (const [source, target] of [[exe, "native-pwsh.exe"], [editor, "native_pwsh_repl.dll"]])
       fs.copyFileSync(source, path.join(destination, target), fs.constants.COPYFILE_EXCL);
-    }
-    fs.mkdirSync(path.join(destination, "third-party"));
-    for (const dependency of dependencies) {
-      const target = path.join(destination, "third-party", `${dependency.name}-${dependency.version}`);
-      fs.mkdirSync(target);
-      for (const file of dependency.files)
-        fs.copyFileSync(path.join(dependency.directory, file), path.join(target, file), fs.constants.COPYFILE_EXCL);
-    }
-    fs.writeFileSync(path.join(destination, "third-party-notices.json"), JSON.stringify(
-      dependencies.map(({ directory, ...dependency }) => dependency), null, 2) + "\n", { flag: "wx" });
+    fs.writeFileSync(path.join(destination, "README.md"), readme, { flag: "wx" });
+    fs.writeFileSync(path.join(destination, "LICENSE.txt"), bundledLicense, { flag: "wx" });
     fs.writeFileSync(path.join(destination, "build-identity.json"), JSON.stringify(metadata, null, 2) + "\n", { flag: "wx" });
     return metadata;
   } catch (error) {
@@ -113,4 +164,4 @@ if (require.main === module) {
     console.log(JSON.stringify({ destination: absolute, ...metadata }, null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { packageRelease };
+module.exports = { packageRelease, writePackage, PACKAGE_FILES };

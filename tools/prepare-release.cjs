@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const ROOT = path.resolve(__dirname, '..');
+const { PACKAGE_FILES } = require('./package-release.cjs');
 
 function packageVersion(manifest) {
     const section = manifest.replace(/\r\n/g, '\n').match(/^\[package\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/m);
@@ -40,7 +41,10 @@ function validatePackage(directory, release, revision, architecture) {
         return fs.readFileSync(file);
     };
     const identity = JSON.parse(read('build-identity.json'));
-    if (identity.schema !== 'native-pwsh-local-package-v1' || identity.version !== release.version
+    const files=fs.readdirSync(directory);
+    if (files.length!==PACKAGE_FILES.length || files.some(file=>!PACKAGE_FILES.includes(file)))
+        throw new Error('Release package must contain exactly the five runtime files');
+    if (identity.schema !== 'native-pwsh-local-package-v2' || identity.version !== release.version
         || identity.revision !== revision || identity.platform !== 'win32' || identity.architecture !== architecture)
         throw new Error('Downloaded package version, platform or qualified revision differs');
     const editor = identity.interactiveComponent;
@@ -57,19 +61,27 @@ function validatePackage(directory, release, revision, architecture) {
             || bytes.readUInt16LE(pe+4)!==(architecture==='arm64'?0xaa64:0x8664))
             throw new Error(`Qualified component architecture differs: ${file}`);
     }
-    for (const file of ['LICENSE.txt', 'Cargo.lock', 'README.md', 'coverage.json', 'benchmark-viewer.html']) read(file);
-    const notices = JSON.parse(read('third-party-notices.json'));
-    if (!Array.isArray(notices) || notices.length === 0) throw new Error('Dependency notices are missing');
-    for (const notice of notices) {
-        if (typeof notice.name !== 'string' || typeof notice.version !== 'string'
-            || !/^[A-Za-z0-9_-]+$/.test(notice.name) || !/^[0-9A-Za-z.+-]+$/.test(notice.version)
-            || !Array.isArray(notice.files) || notice.files.length === 0)
-            throw new Error('Malformed dependency notice inventory');
-        for (const file of notice.files) {
-            if (typeof file !== 'string' || /[\\/:]/.test(file) || file === '.' || file === '..')
-                throw new Error('Unsafe dependency notice filename');
-            read(path.join('third-party', `${notice.name}-${notice.version}`, file));
-        }
+    read('README.md');
+    const license=read('LICENSE.txt'),bundle=identity.licenses;
+    const digest=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+    if (!bundle || bundle.file!=='LICENSE.txt' || digest(license)!==bundle.sha256
+        || !Array.isArray(bundle.dependencies) || bundle.dependencies.length===0
+        || !Array.isArray(identity.notices) || identity.notices.length!==1 || identity.notices[0]!=='LICENSE.txt')
+        throw new Error('Consolidated dependency license inventory is missing or changed');
+    function segment(record) {
+        if (!record || !Number.isSafeInteger(record.offset) || record.offset<0
+            || !Number.isSafeInteger(record.bytes) || record.bytes<1
+            || record.offset>license.length-record.bytes
+            || digest(license.subarray(record.offset,record.offset+record.bytes))!==record.sha256)
+            throw new Error('An embedded project or dependency notice differs from its source');
+    }
+    segment(bundle.project);
+    for (const dependency of bundle.dependencies) {
+        if (typeof dependency.name!=='string' || !/^[A-Za-z0-9_-]+$/.test(dependency.name)
+            || typeof dependency.version!=='string' || !/^[0-9A-Za-z.+-]+$/.test(dependency.version)
+            || !Array.isArray(dependency.notices) || dependency.notices.length===0)
+            throw new Error('Malformed embedded dependency notices');
+        dependency.notices.forEach(segment);
     }
     return identity;
 }
