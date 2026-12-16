@@ -8,6 +8,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { validatePublication } = require('./export-benchmark.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const DESIGN = Object.freeze({ epochs: 3, rounds: 384, warmups: 5, bootstrap: 10000, seed: 0x13824c1 });
@@ -491,13 +492,124 @@ function report(s) {
     return lines.join('\n');
 }
 
-module.exports = { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, auditMatchedBinaries, validateObservation, schedule, randomizer, analyze, report, privateOutput };
+function performancePublication(manifest, metadata, summary, raw, warmups, design = DESIGN) {
+    if (!metadata.complete || !metadata.frozenBeforeAfterVerified || !metadata.fixtureRemoved
+        || metadata.retained !== design.epochs * design.rounds * BACKENDS.length * CASES.length
+        || raw.length !== metadata.retained
+        || warmups.length !== design.epochs * design.warmups * BACKENDS.length * CASES.length)
+        throw new Error('Only complete, verified performance observations can be exported');
+    if (typeof metadata.hostBefore?.powerPlan !== 'string' || typeof metadata.hostAfter?.powerPlan !== 'string')
+        throw new Error('Recorded power-policy comparison is missing');
+    assert.deepEqual(manifest.cases, CASES, 'Only the fixed synthetic cases may be exported');
+    assert.deepEqual(manifest.design, design, 'Publication design differs');
+    const numericFields = ['sequence', 'outerWallMs', ...COUNTERS];
+    function sample(row) {
+        const workload = CASES.find(c => c.id === row.case);
+        if (!workload || !BACKENDS.includes(row.backend)) throw new Error('Unexpected public sample route');
+        const observed = validateObservation(Object.fromEntries(
+            ['status', ...COUNTERS, ...EXACT, 'stdoutHex', 'stderrHex'].map(key => [key, row[key]])), workload);
+        const result = { case: workload.id, backend: row.backend };
+        for (const key of numericFields) {
+            if (!Number.isFinite(row[key]) || row[key] < 0) throw new Error('Invalid public numeric sample');
+            result[key] = row[key];
+        }
+        for (const key of ['epoch', 'round', 'position']) {
+            if (row[key] !== null && (!Number.isSafeInteger(row[key]) || row[key] < 0))
+                throw new Error('Invalid public sample order');
+            result[key] = row[key];
+        }
+        for (const key of EXACT) result[key] = observed[key];
+        return { ...result, status: observed.status, streamsValidated: true };
+    }
+    const metrics = ['childWallMs', 'lifecycleMs', 'cpuMs', 'cycleCount', 'pageFaults',
+        'peakWorkingSetBytes', 'workingSetBytes', 'peakPagefileBytes', 'spawnMs'];
+    const decisions = ['confirmed-material-regression', 'no-material-regression-observed',
+        'cannot-rule-out-material-regression', 'measurable-slowdown-observed', 'no-measurable-slowdown-observed'];
+    const labels = new Set([...CASES.map(c => c.id), ...BACKENDS, ...metrics, ...decisions,
+        'pooled', 'median', 'p95', 'positive-increase-supported', 'negative-decrease-supported', 'signed-effect-unresolved']);
+    const keys = new Set(['case', 'epoch', 'backend', 'metrics', ...metrics, 'n', 'median', 'p95',
+        'min', 'max', 'raw', 'baseline', 'metric', 'medianDifference', 'p95Difference', 'median95', 'p9595',
+        'medianFamily95', 'p95Family95', 'delta', 'ci', 'family95', 'threshold', 'epochDeltas', 'conflict', 'decision', 'sign',
+        'descriptiveThresholdMs', 'notAPerformanceGuard', 'slowN', 'ordinaryN', 'slow', 'ordinary']);
+    function analysis(value) {
+        if (value === null || typeof value === 'boolean') return value;
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+        if (typeof value === 'string' && labels.has(value)) return value;
+        if (Array.isArray(value)) return value.map(analysis);
+        if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => {
+            if (!keys.has(key)) throw new Error('Unexpected analysis field in public export');
+            return [key, analysis(child)];
+        }));
+        throw new Error('Unexpected analysis value in public export');
+    }
+    if (!decisions.includes(summary.decision) || !decisions.includes(summary.mergeDecision))
+        throw new Error('Unknown qualification outcome');
+    const publicSummary = { schema: 1, decision: summary.decision, mergeDecision: summary.mergeDecision,
+        limits: 'Signed paired backend-quantile/resource intervals; no sample trimming. CPU accounting may be coarse; cycles are not time. Passing is not mathematical equality or zero impact.',
+        priorEvidence: 'This export preserves the recorded outcome, including failure to clear a performance guard.' };
+    for (const key of ['summaries', 'contrasts', 'guards', 'slowAssociations', 'cpuAccountingValues'])
+        publicSummary[key] = analysis(summary[key]);
+    const revisions = {};
+    for (const key of ['current', 'main']) {
+        if (!/^[a-f0-9]{40,64}$/.test(manifest.revisions[key])) throw new Error('Invalid public revision');
+        revisions[key] = manifest.revisions[key];
+    }
+    assert.deepEqual(manifest.binaries.map(image => image.id).sort(), [...BACKENDS].sort(), 'Image identities are incomplete');
+    const images = manifest.binaries.map(image => {
+        if (!BACKENDS.includes(image.id) || !Number.isSafeInteger(image.bytes) || image.bytes < 1)
+            throw new Error('Invalid public image identity');
+        const result = { backend: image.id, bytes: image.bytes };
+        for (const key of ['sha256', 'manifestSHA256', 'lockSHA256', 'buildScriptSHA256', 'toolchainSHA256']) {
+            if (image[key] !== null && !/^[a-f0-9]{64}$/i.test(image[key])) throw new Error('Invalid public input hash');
+            result[key] = image[key];
+        }
+        return result;
+    });
+    const measurementCode = {};
+    for (const key of ['harnessSHA256', 'helperSHA256', 'helperSourceSHA256', 'controlPatchSHA256']) {
+        if (!/^[a-f0-9]{64}$/i.test(manifest[key])) throw new Error('Measurement code hash is missing');
+        measurementCode[key] = manifest[key];
+    }
+    measurementCode.publicationToolSHA256 = sha(__filename);
+    const publication = { schema: 'native-pwsh-performance-publication-v1', revisions, images,
+        measurementCode, design, cases: CASES.map(({ id, command }) => ({ id, command })),
+        analysis: publicSummary, raw: raw.map(sample), warmups: warmups.map(sample),
+        host: { platform: 'windows', architecture: 'x64',
+            executionEnvironment: metadata.hostBefore?.regime?.startsWith('Dedicated windows-2025')
+                ? 'Dedicated hosted guest; underlying activity uncontrolled'
+                : 'Local shared host; ambient activity uncontrolled',
+            powerPolicyUnchanged: metadata.hostBefore?.powerPlan === metadata.hostAfter?.powerPlan },
+        conditions: 'Warm caches; private UTF-8 console; captured streams and null stdin; owned temporary fixtures. Source/archive/image hashes verified before and after the run. All exact output/status checks passed.',
+        privacy: 'Only fixed case labels, software hashes, numeric measurements and qualification outcomes are exported. No output payloads, environment values, device/account identifiers, logs, source archives or binaries.' };
+    validatePublication(publication);
+    return publication;
+}
+
+function publish(out) {
+    const destination = path.join(out, 'publication');
+    if (fs.existsSync(destination)) throw new Error('Public output already exists');
+    fs.mkdirSync(destination);
+    try {
+        const publication = performancePublication(json(path.join(out, 'manifest.json')),
+            json(path.join(out, 'metadata.json')), json(path.join(out, 'summary.json')),
+            rows(path.join(out, 'raw.jsonl')), rows(path.join(out, 'warmups.jsonl')));
+        write(destination, 'performance.json', publication);
+        fs.writeFileSync(path.join(destination, 'report.md'), report(publication.analysis));
+    } catch {
+        write(destination, 'failure.json', { schema: 'native-pwsh-performance-publication-v1',
+            status: 'failed', reason: 'Preparation, measurement or privacy-checked export did not complete. Private diagnostics are not uploaded.' });
+        throw new Error('Privacy-checked performance export failed; private diagnostics were not uploaded');
+    }
+}
+
+module.exports = { DESIGN, CASES, BACKENDS, childEnvironment, controlSource, releaseProfile, auditMatchedBinaries, validateObservation, schedule, randomizer, analyze, report, privateOutput, performancePublication };
 if (require.main === module) {
     try {
-        if (process.argv.length !== 4 || !['--prepare', '--qualify', '--measure'].includes(process.argv[2]))
-            throw new Error('Usage: node tools\\verify-noninteractive-perf.cjs --prepare|--qualify|--measure <RUNNER_TEMP output>');
+        if (process.argv.length !== 4 || !['--prepare', '--qualify', '--measure', '--publish'].includes(process.argv[2]))
+            throw new Error('Usage: node tools\\verify-noninteractive-perf.cjs --prepare|--qualify|--measure|--publish <RUNNER_TEMP output>');
         const out = privateOutput(process.argv[3]);
         if (process.argv[2] === '--prepare') prepare(out);
+        else if (process.argv[2] === '--publish') publish(out);
         else run(out, process.argv[2] === '--qualify');
     } catch (error) {
         console.error(error.message);

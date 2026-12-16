@@ -47,18 +47,20 @@ jobs:
           $helper = Join-Path $output 'perf-child.exe'
           & $helper console (Get-Command node).Source "$env:GITHUB_WORKSPACE\tools\verify-noninteractive-perf.cjs" --measure $output
           if ($LASTEXITCODE -ne 0) { throw 'Performance run failed or signed evidence did not clear the provisional guards' }
+      - name: Export only privacy-checked numeric evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'native-pwsh-performance'
+          node tools\verify-noninteractive-perf.cjs --publish $output
+          if ($LASTEXITCODE -ne 0) { throw 'Public export failed; private logs, attempts and source archives are not uploaded' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: native-pwsh-performance-${{ github.sha }}
           path: |
-            ${{ runner.temp }}\native-pwsh-performance\*.json
-            ${{ runner.temp }}\native-pwsh-performance\*.jsonl
-            ${{ runner.temp }}\native-pwsh-performance\*.md
-            ${{ runner.temp }}\native-pwsh-performance\*.log
-            ${{ runner.temp }}\native-pwsh-performance\*.patch
-            ${{ runner.temp }}\native-pwsh-performance\*.tar
-            ${{ runner.temp }}\native-pwsh-performance\bins
-            ${{ runner.temp }}\native-pwsh-performance\perf-child.exe
+            ${{ runner.temp }}\native-pwsh-performance\publication\performance.json
+            ${{ runner.temp }}\native-pwsh-performance\publication\report.md
+            ${{ runner.temp }}\native-pwsh-performance\publication\failure.json
           if-no-files-found: error
           retention-days: 14

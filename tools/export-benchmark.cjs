@@ -4,11 +4,43 @@ const fs = require("node:fs");
 const { basename, win32, join } = require("node:path");
 const { summarize } = require("./benchmark-summary.cjs");
 
+function validatePublication(value) {
+  const privateKey = /^(?:user(?:name|id)?|account(?:name|id)?|computername|hostname|sessionid|workspace|token|secret|password|credentials?|stdout(?:hex)?|stderr(?:hex)?)$/i;
+  const privateText = /(?:^|[^a-z0-9+.-])[a-z]:[\\/]|(?:^|[\s"'])\\\\[^\\\s]+\\[^\\\s]+|(?:^|[\s"'])\/(?:Users|home|tmp|private|var)\/|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+  function visit(item) {
+    if (typeof item === "string" && privateText.test(item))
+      throw new Error("Publication refused: retained text contains a private path or credential candidate.");
+    if (Array.isArray(item)) item.forEach(visit);
+    else if (item && typeof item === "object") {
+      for (const [key, child] of Object.entries(item)) {
+        if (privateKey.test(key.replace(/[-_\s]/g, "")))
+          throw new Error("Publication refused: retained metadata contains an account, device, session, credential or captured-output field.");
+        visit(key);
+        visit(child);
+      }
+    }
+  }
+  visit(value);
+}
+
 function portable(report, identity) {
   // Validate complete paired evidence before preparing anything for publication.
   summarize(JSON.stringify(report), identity);
   const executableName = value => typeof value === "string" ? win32.basename(value) : null;
-  const { Home, ...oracle } = report.oracleIdentity || {};
+  const oracle = {};
+  const version = "\\d+(?:\\.\\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?";
+  const oracleFormats = {
+    Version: new RegExp(`^${version}$`),
+    Framework: new RegExp(`^\\.NET(?: (?:Core|Framework))? ${version}$`),
+    Culture: /^(?:[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)?$/
+  };
+  for (const [key, format] of Object.entries(oracleFormats)) {
+    if (!Object.hasOwn(report.oracleIdentity || {}, key)) continue;
+    const value = report.oracleIdentity[key];
+    if (typeof value !== "string" || value.length > 128 || !format.test(value))
+      throw new Error("Publication refused: oracle metadata must contain only version and culture identifiers.");
+    oracle[key] = value;
+  }
   const after = Array.isArray(identity.After) ? identity.After : [];
   const before = Array.isArray(identity.Before) ? identity.Before : [];
   if (identity.InputsUnchanged !== true || before.length === 0 || before.length !== after.length ||
@@ -60,10 +92,12 @@ function portable(report, identity) {
   };
   // Preserve explicit comparison conditions, raw samples and sources. Do not
   // normalize commands or output observations to conceal compatibility differences.
+  validatePublication(copy);
   return copy;
 }
 
 function bundledViewer(report) {
+  validatePublication(report);
   const template = fs.readFileSync(join(__dirname, "benchmark-viewer.html"), "utf8");
   const data = JSON.stringify(report).replace(/</g, "\\u003c");
   return template.replace("<body>", () => `<body>\n<script type="application/json" id="benchmark-report">${data}</script>`);
@@ -81,4 +115,4 @@ if (require.main === module) {
     console.log(`Created ${basename(outputPath)}; existing evidence is never overwritten.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { portable, bundledViewer };
+module.exports = { portable, bundledViewer, validatePublication };

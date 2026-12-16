@@ -5,6 +5,14 @@ with whole-invocation delegation to real PowerShell for unsupported source.
 It is not a replacement for `pwsh`, a security sandbox, or a claim of measured
 workload coverage. Development is Windows-first.
 
+![Selected native-pwsh versus PowerShell command completion times](benchmarks/launch-comparison.svg)
+
+Each bar includes launching a fresh process, output and exit. These are selected
+Windows x64 examples from separate fixed runs, not an overall workload score;
+the number of runs per program is shown on each row. The unsupported-command
+example includes fallback to real PowerShell. Source data and conditions are
+linked in the benchmark sections below.
+
 ## Why use it? Startup cost
 
 The native path avoids loading .NET for supported invocations. Unsupported
@@ -171,10 +179,23 @@ to prepare portable per-case evidence with raw measurements and input hashes,
 but without local executable paths, PSHOME or device/account identifiers.
 It refuses changed/missing input identities and never overwrites an existing
 report. Only the fixed synthetic catalog belongs in published evidence.
+The exporter allowlists oracle version metadata and refuses retained private-path,
+credential and captured-identity candidates, including nested fields. This is a
+publication guard, not a general anonymizer: review free-text commands and metadata
+before publication. Never upload an entire local benchmark output directory;
+configuration, attempts and diagnostic logs can retain paths or unvalidated output.
+The manual performance workflow uploads only an allowlisted numeric export and
+its report, or a fixed failure record when qualification/export cannot complete.
+It does not upload raw wrapper output, environment/configuration snapshots,
+logs, binaries or source archives. Failed or inconclusive comparisons retain
+their actual outcome; privacy export does not turn them into successful runs.
 Use a `.html` output name with the same export command for a self-contained
 viewer with the report already loaded when a downloadable attachment is useful.
 Keep generated HTML outside the repository; `.json` is the canonical completed
 report, while `.jsonl` supports incremental progress and individual samples.
+Regenerate the small static README chart from those retained measurements with
+`node tools\benchmark-chart.cjs`; its test rejects missing, failed or mismatched
+sample counts and checks that the committed SVG matches the data.
 
 ## Project contract and implementation plan
 
@@ -253,7 +274,7 @@ claim that a smaller binary alone establishes latency parity.
 Windows child completion and console cancellation use signalled waits; no
 sleeping console-monitor thread is started for each invocation.
 
-From the standalone repository root (`F:\native-pwsh` on this machine):
+From the standalone repository root:
 
 ```powershell
 node tools\test-fast.cjs

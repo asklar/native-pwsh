@@ -43,7 +43,7 @@ fn omitted_sort_property_uses_shared_type_defaults_and_composes_with_where() {
         name.to_str()
             .is_some_and(|name| name.bytes().all(|byte| (32..=126).contains(&byte)))
     });
-    context.set_env("AEGIS_LOG", Some("owned-fixture-log".into()));
+    context.set_env("NPWSH_ENV_SORT_TEST", Some("owned-fixture-log".into()));
     let oracle = native_pwsh::process::resolve_fallback(
         &context,
         std::env::var_os("PWSH_TEST_ORACLE")
@@ -52,7 +52,7 @@ fn omitted_sort_property_uses_shared_type_defaults_and_composes_with_where() {
     )
     .unwrap();
     for source in [
-        "gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ AEGIS_LOG",
+        "gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ NPWSH_ENV_SORT_TEST",
         "Get-Item Env:NPWSH_ENV_TEST_B,Env:NPWSH_ENV_TEST_A | Sort-Object | Select-Object Name,Value",
         "Get-Item Env:NPWSH_ENV_TEST_A,Env:NPWSH_ENV_TEST_B | Sort-Object -Descending | Select-Object -ExpandProperty Name",
         "Get-Item Env:NPWSH_ENV_TEST_A,Env:NPWSH_ENV_TEST_A | Sort-Object -Unique | Select-Object -ExpandProperty Name",
@@ -68,10 +68,10 @@ fn omitted_sort_property_uses_shared_type_defaults_and_composes_with_where() {
     }
     let mut session = Session::new(context);
     let mut output = CapturedOutput::default();
-    session.execute("gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ AEGIS_LOG | Select-Object -ExpandProperty Value",&mut output).unwrap();
+    session.execute("gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ NPWSH_ENV_SORT_TEST | Select-Object -ExpandProperty Value",&mut output).unwrap();
     assert_eq!(output.stdout, b"owned-fixture-log\r\n");
     let mut output = CapturedOutput::default();
-    assert!(matches!(session.execute("'bad' > 'touched.txt'; gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ AEGIS_LOG; [Unsupported.Type]::Call()",&mut output),Err(SessionError::Unsupported(_))));
+    assert!(matches!(session.execute("'bad' > 'touched.txt'; gci env: | Sort-Object -Descending | Where-Object -Property Name -EQ NPWSH_ENV_SORT_TEST; [Unsupported.Type]::Call()",&mut output),Err(SessionError::Unsupported(_))));
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
     assert!(!fixture.path().join("touched.txt").exists());
 }

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="760" viewBox="0 0 1120 760" role="img" aria-labelledby="title description">
+<title id="title">native-pwsh versus PowerShell: median launch-through-completion time</title>
+<desc id="description">Print version and exit: native-pwsh 22.0 ms, PowerShell 398.1 ms, 96 samples each. Arrays: index and count: native-pwsh 20.0 ms, PowerShell 434.7 ms, 20 samples each. JSON: parse and property: native-pwsh 20.6 ms, PowerShell 531.3 ms, 20 samples each. List fixture file names: native-pwsh 71.7 ms, PowerShell 557.3 ms, 20 samples each. External command: whoami: native-pwsh 83.8 ms, PowerShell 672.8 ms, 72 samples each. Unsupported .NET call (fallback): native-pwsh 602.9 ms, PowerShell 545.1 ms, 20 samples each. Different fixed Windows x64 runs; not an overall workload score.</desc>
+<rect width="1120" height="760" fill="#ffffff"/>
+<g font-family="Segoe UI, Arial, sans-serif" fill="#24292f">
+<text x="24" y="34" font-size="24" font-weight="600">native-pwsh vs PowerShell</text>
+<text x="24" y="60" font-size="15">Time to launch and finish a command · median milliseconds · lower is better</text>
+<rect x="720" y="26" width="18" height="14" fill="#238636"/><text x="746" y="39" font-size="14">native-pwsh</text>
+<rect x="880" y="26" width="18" height="14" fill="#0969da"/><text x="906" y="39" font-size="14">PowerShell 7.7.1</text>
+<line x1="330" x2="330" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="330" y="102" text-anchor="middle" font-size="12" fill="#57606a">0</text>
+<line x1="427.1428571428571" x2="427.1428571428571" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="427.1428571428571" y="102" text-anchor="middle" font-size="12" fill="#57606a">100</text>
+<line x1="524.2857142857142" x2="524.2857142857142" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="524.2857142857142" y="102" text-anchor="middle" font-size="12" fill="#57606a">200</text>
+<line x1="621.4285714285713" x2="621.4285714285713" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="621.4285714285713" y="102" text-anchor="middle" font-size="12" fill="#57606a">300</text>
+<line x1="718.5714285714286" x2="718.5714285714286" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="718.5714285714286" y="102" text-anchor="middle" font-size="12" fill="#57606a">400</text>
+<line x1="815.7142857142858" x2="815.7142857142858" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="815.7142857142858" y="102" text-anchor="middle" font-size="12" fill="#57606a">500</text>
+<line x1="912.8571428571428" x2="912.8571428571428" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="912.8571428571428" y="102" text-anchor="middle" font-size="12" fill="#57606a">600</text>
+<line x1="1010" x2="1010" y1="112" y2="658" stroke="#d8dee4"/>
+<text x="1010" y="102" text-anchor="middle" font-size="12" fill="#57606a">700</text>
+<text x="24" y="146" font-size="15" font-weight="600">Print version and exit</text>
+<text x="24" y="167" font-size="13" fill="#57606a">96 runs per program</text>
+<rect x="330" y="130" width="21.350" height="19" rx="2" fill="#238636"/>
+<text x="357.350" y="145" font-size="13">22.0</text>
+<rect x="330" y="157" width="386.748" height="19" rx="2" fill="#0969da"/>
+<text x="722.748" y="172" font-size="13">398.1</text>
+<text x="24" y="236" font-size="15" font-weight="600">Arrays: index and count</text>
+<text x="24" y="257" font-size="13" fill="#57606a">20 runs per program</text>
+<rect x="330" y="220" width="19.404" height="19" rx="2" fill="#238636"/>
+<text x="355.404" y="235" font-size="13">20.0</text>
+<rect x="330" y="247" width="422.297" height="19" rx="2" fill="#0969da"/>
+<text x="758.297" y="262" font-size="13">434.7</text>
+<text x="24" y="326" font-size="15" font-weight="600">JSON: parse and property</text>
+<text x="24" y="347" font-size="13" fill="#57606a">20 runs per program</text>
+<rect x="330" y="310" width="20.039" height="19" rx="2" fill="#238636"/>
+<text x="356.039" y="325" font-size="13">20.6</text>
+<rect x="330" y="337" width="516.147" height="19" rx="2" fill="#0969da"/>
+<text x="852.147" y="352" font-size="13">531.3</text>
+<text x="24" y="416" font-size="15" font-weight="600">List fixture file names</text>
+<text x="24" y="437" font-size="13" fill="#57606a">20 runs per program</text>
+<rect x="330" y="400" width="69.629" height="19" rx="2" fill="#238636"/>
+<text x="405.629" y="415" font-size="13">71.7</text>
+<rect x="330" y="427" width="541.421" height="19" rx="2" fill="#0969da"/>
+<text x="877.421" y="442" font-size="13">557.3</text>
+<text x="24" y="506" font-size="15" font-weight="600">External command: whoami</text>
+<text x="24" y="527" font-size="13" fill="#57606a">72 runs per program</text>
+<rect x="330" y="490" width="81.408" height="19" rx="2" fill="#238636"/>
+<text x="417.408" y="505" font-size="13">83.8</text>
+<rect x="330" y="517" width="653.582" height="19" rx="2" fill="#0969da"/>
+<text x="989.582" y="532" font-size="13">672.8</text>
+<text x="24" y="596" font-size="15" font-weight="600">Unsupported .NET call (fallback)</text>
+<text x="24" y="617" font-size="13" fill="#57606a">20 runs per program</text>
+<rect x="330" y="580" width="585.704" height="19" rx="2" fill="#238636"/>
+<text x="921.704" y="595" font-size="13">602.9</text>
+<rect x="330" y="607" width="529.528" height="19" rx="2" fill="#0969da"/>
+<text x="865.528" y="622" font-size="13">545.1</text>
+<text x="24" y="699" font-size="13" fill="#57606a">Separate fixed Windows x64 runs; sample counts are shown. Other shared-host activity was uncontrolled.</text>
+<text x="24" y="720" font-size="13" fill="#57606a">Includes process launch, captured output and exit. Fixture setup is excluded. Version-only does not execute the engine.</text>
+<text x="24" y="741" font-size="13" fill="#57606a">Version build: 39be316; other rows: 7538d0a. Selected examples, including fallback—not an overall workload score.</text>
+</g></svg>

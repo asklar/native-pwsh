@@ -42,6 +42,38 @@ test("cannot export incomplete raw samples under a larger sample-count label", (
   const invalid = { ...report, cases: [{ ...report.cases[0], engine: { ...measurement, rawLaunchToCompletionMs: [1] } }] };
   assert.throws(() => portable(invalid, identity));
 });
+test("oracle publication allowlists version metadata instead of forwarding arbitrary identity fields", () => {
+  const input = { ...report, oracleIdentity: { ...report.oracleIdentity, UserName: "fixture-account",
+    HostName: "fixture-device", Extra: { value: "private metadata" }, Framework: ".NET 11.0.1", Culture: "en-US" } };
+  assert.deepEqual(portable(input, identity).oracleIdentity,
+    { Version: "7.7.1", Framework: ".NET 11.0.1", Culture: "en-US" });
+  assert.throws(() => portable({ ...report, oracleIdentity: { Version: { nested: "private metadata" } } }, identity),
+    /Publication refused/);
+});
+test("nested retained paths, credentials and captured identity data fail without echoing private values", () => {
+  const changes = [
+    { source: "Get-Content 'C:\\Users\\fixture-account\\private.txt'" },
+    { source: "Get-Content '\\\\fixture-server\\fixture-share\\private.txt'" },
+    { source: "Get-Content '/home/fixture-account/private.txt'" },
+    { source: "ghp_" + "x".repeat(36) },
+    { source: "-----BEGIN PRIVATE KEY-----" },
+    { engine: { ...measurement, stdoutHex: "66697874757265" } },
+    { engine: { ...measurement, diagnostics: { sessionId: "fixture-session" } } },
+    { engine: { ...measurement, diagnostics: { session_id: "fixture-session" } } },
+  ];
+  for (const change of changes) {
+    const input = { ...report, cases: [{ ...report.cases[0], ...change }] };
+    assert.throws(() => portable(input, identity), error =>
+      /Publication refused/.test(error.message) && !/fixture|ghp_/.test(error.message));
+    assert.throws(() => bundledViewer({ ...portable(report, identity), cases: input.cases }), /Publication refused/);
+  }
+  assert.throws(() => portable(report, { ...identity, HostContention: "Logs: F:\\private-workspace\\run.log" }),
+    /Publication refused/);
+});
+test("public HTTP source URLs are not misclassified as Windows drive paths", () => {
+  const input={...report,cases:[{...report.cases[0],source:"'https://example.com/public'; 'http://example.com/public'"}]};
+  assert.equal(portable(input,identity).cases[0].source,input.cases[0].source);
+});
 test("self-contained viewer embeds data without allowing a source string to close its script", () => {
   const input = { ...report, cases: [{ ...report.cases[0], source: "</script><img src=x onerror=alert(1)>" }] };
   const html = bundledViewer(portable(input, identity));

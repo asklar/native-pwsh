@@ -78,8 +78,12 @@ function packageRelease(root, destination) {
       [path.join(root, "LICENSE.txt"), "LICENSE.txt"],
       [path.join(root, "Cargo.lock"), "Cargo.lock"],
       [path.join(root, "test-support", "coverage.json"), "coverage.json"],
+      [path.join(root, "benchmarks", "launch-comparison.svg"), "benchmarks/launch-comparison.svg"],
       [path.join(root, "tools", "benchmark-viewer.html"), "benchmark-viewer.html"]
-    ]) fs.copyFileSync(source, path.join(destination, target), fs.constants.COPYFILE_EXCL);
+    ]) {
+      fs.mkdirSync(path.dirname(path.join(destination, target)), { recursive: true });
+      fs.copyFileSync(source, path.join(destination, target), fs.constants.COPYFILE_EXCL);
+    }
     fs.mkdirSync(path.join(destination, "third-party"));
     for (const dependency of dependencies) {
       const target = path.join(destination, "third-party", `${dependency.name}-${dependency.version}`);

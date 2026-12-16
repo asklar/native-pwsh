@@ -12,13 +12,14 @@ function fixture(dirty = false, missingNotice = false, dependency = {}, external
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-pwsh-package-test-"));
   const repo = path.join(root, "source");
   fs.mkdirSync(repo);
-  for (const directory of ["target", "target/release", "test-support", "tools", "dependency"])
+  for (const directory of ["target", "target/release", "test-support", "tools", "dependency", "benchmarks"])
     fs.mkdirSync(path.join(repo, directory));
   for (const [file, text] of [
     ["Cargo.toml", 'version = "0.1.0"\n'], ["target/release/native-pwsh.exe", "fixture binary"],
     ["target/release/native_pwsh_repl.dll", "fixture editor"],
     ["README.md", "fixture readme"], ["LICENSE.txt", "fixture project license"], ["Cargo.lock", "fixture lock"],
     ["test-support/coverage.json", "{}"], ["tools/benchmark-viewer.html", "<html></html>"],
+    ["benchmarks/launch-comparison.svg", "<svg></svg>"],
     ["dependency/Cargo.toml", ""]
   ]) fs.writeFileSync(path.join(repo, file), text);
   const target = externalTarget ? path.join(root, "alternate-target") : path.join(repo, "target");
@@ -86,6 +87,7 @@ test("local package preserves exact binary/license data and records committed id
     assert.equal(metadata.revision, "a".repeat(40));
     assert.equal(metadata.sha256, crypto.createHash("sha256").update("fixture binary").digest("hex"));
     assert.match(metadata.signing, /Unsigned/);
+    assert.equal(fs.readFileSync(path.join(destination, "benchmarks", "launch-comparison.svg"), "utf8"), "<svg></svg>");
     assert.equal(fs.readFileSync(path.join(destination, "third-party", "fixture-dependency-1.2.3", "LICENSE-MIT"), "utf8"),
       "preserve dependency notice");
     const notices = fs.readFileSync(path.join(destination, "third-party-notices.json"), "utf8");
