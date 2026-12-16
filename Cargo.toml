@@ -1,6 +1,6 @@
 [package]
 name = "native-pwsh"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -10,7 +10,11 @@ description = "Experimental native PowerShell subset with whole-invocation fallb
 [workspace]
 members = ["repl"]
 default-members = [".", "repl"]
+exclude = ["third-party/rustyline"]
 resolver = "2"
+
+[patch.crates-io]
+rustyline = { path = "third-party/rustyline" }
 
 [profile.release]
 lto = "thin"

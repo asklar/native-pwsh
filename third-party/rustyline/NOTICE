@@ -1,0 +1,25 @@
+Rustyline 19.0.0, vendored from the published crates.io source.
+Upstream: https://github.com/kkawakam/rustyline
+Upstream revision: 44c7025089debc46528fcc17b79d0e30cec0d60c
+Published crate SHA-256: 56e1d6bd81c2d5feafd2419138df9183c45a10a492c4e873b8b0acb8eb2b549e
+
+The upstream MIT license is preserved in LICENSE.
+
+Local native-pwsh integration delta:
+- Highlighter::refresh_interval requests optional editor-owned idle repaint.
+- Highlighter::highlight_finish retires active-only styling before final repaint,
+  including accepted input, interruption, EOF and error exits.
+- Native console/Unix input waits can return a Refresh event without inserting
+  keys, starting a thread or emitting external-printer messages.
+- Completion/history reads may ignore external printer messages while still
+  handling Refresh events; the editor remains the only owner of cursor/layout.
+- Windows idle refresh can update a styled prompt prefix in one VT write without
+  clearing rows, toggling cursor visibility or rewriting the edited line.
+- Hinters can opt in to accepting their visible suggestion with Tab, leaving
+  ordinary command/path circular completion unchanged.
+- Helpers can opt in to Escape clearing the complete edit buffer and resetting
+  history browsing, including from completion and incremental search.
+
+All other source, examples, manifest and included upstream documentation are
+retained from the published crate. This delta is separate from any audit of the
+unmodified upstream version. Optional dependency features are unchanged.

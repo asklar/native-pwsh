@@ -1,2 +1,3 @@
 third-party/clipboard-win-5.5.0/LICENSE -text
+third-party/rustyline/LICENSE -text -whitespace
 /benchmarks/*.svg linguist-generated=true

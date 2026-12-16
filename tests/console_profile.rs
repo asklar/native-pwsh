@@ -96,8 +96,8 @@ fn redirected_stdout_uses_the_actual_private_console_buffer_width() {
     assert_eq!(report["stdout_redirected"], true);
     assert_eq!(report["matched_runs"], 2);
     eprintln!(
-        "Private hidden-console qualification: widths 80/240, pwsh {} at {}",
-        report["pwsh_version"], report["pwsh_executable"]
+        "Private hidden-console qualification: widths 80/240, idle prompt animation {}, pwsh {} at {}",
+        report["prompt_animation"], report["pwsh_version"], report["pwsh_executable"]
     );
 }
 
@@ -114,6 +114,8 @@ fn private_console_profile_helper() {
         })
         .expect("private launcher marker is required; do not run this helper directly");
     assert!(owner.is_absolute() && owner.is_dir());
+    // This helper has its own process and fixture; never read the user's settings.
+    std::env::set_var("LOCALAPPDATA", owner.join("repl-config"));
     let console = Console::open_private();
     assert_eq!(console_processes(), vec![std::process::id()]);
     assert_hidden();
@@ -243,7 +245,7 @@ fn private_console_profile_helper() {
         compare_listing(width, &actual, &expected);
         profiles.push(metadata["rendering"].clone());
     }
-    verify_native_repl(&owner, &native);
+    let prompt_animation = verify_native_repl(&owner, &native);
     // No resize/visibility API is used anywhere outside this independently owned console.
     std::fs::write(
         owner.join("report.json"),
@@ -254,6 +256,7 @@ fn private_console_profile_helper() {
             "profiles": profiles,
             "matched_runs": 2,
             "native_repl": true,
+            "prompt_animation": prompt_animation,
             "pwsh_executable": pwsh,
             "pwsh_version": version,
         }))
@@ -262,7 +265,7 @@ fn private_console_profile_helper() {
     .unwrap();
 }
 
-fn verify_native_repl(owner: &Path, native: &Path) {
+fn verify_native_repl(owner: &Path, native: &Path) -> bool {
     #[repr(C)]
     struct KeyEvent {
         down: i32,
@@ -569,6 +572,7 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         6
     );
     assert_eq!(console_processes(), vec![std::process::id()]);
+    let animated = verify_prompt_sweep(owner, native, &input, &console, &feed);
     let mut restored_input = 0;
     let mut restored_output = 0;
     // SAFETY: both owned handles remain live after the test child exits.
@@ -588,6 +592,463 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         restored_output, output_mode,
         "REPL changed the console output mode"
     );
+    animated
+}
+
+fn verify_prompt_sweep(
+    owner: &Path,
+    native: &Path,
+    input: &File,
+    console: &Console,
+    feed: &impl Fn(&str),
+) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut i32, flags: u32) -> i32;
+    }
+    let mut motion = 0;
+    let animated = unsafe { SystemParametersInfoW(0x1042, 0, &mut motion, 0) != 0 && motion != 0 };
+    let fixture = Listing::new(owner, 101);
+    let cwd = fixture.root.join("space 雪 wrapping directory");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("alpha.txt"), "sweep-completion").unwrap();
+    let default = console.info().attributes & 0x0f;
+    console.set_width(80);
+    let previous = console.text().matches("native-pwsh ").count();
+    let stdout_path = fixture.root.join("sweep.stdout");
+    let stderr_path = fixture.root.join("sweep.stderr");
+    let mut child = Command::new(native)
+        .arg("-nol")
+        .current_dir(&cwd)
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env("TERM", "xterm")
+        .env("TEMP", &fixture.root)
+        .env("TMP", &fixture.root)
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .stdout(Stdio::from(File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    let stage = std::cell::Cell::new("initial prompt");
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prompt sweep timed out at {}; stdout: {}; stderr: {}; console tail: {:?}",
+                stage.get(),
+                std::fs::read_to_string(&stdout_path).unwrap(),
+                std::fs::read_to_string(&stderr_path).unwrap(),
+                console
+                    .text()
+                    .chars()
+                    .rev()
+                    .take(400)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let wait_exit = |child: &mut std::process::Child| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "REPL did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let count = || console.stable_text().matches("native-pwsh ").count();
+    let label = || {
+        console.stable_text();
+        console.last_label()
+    };
+    let attributes = |offset, length| console.attributes(offset, length);
+    let regular = |offset| {
+        assert!(
+            attributes(offset, "native-pwsh".len())
+                .iter()
+                .all(|attribute| attribute & 0x0f == default),
+            "retired prompt retained rainbow colors"
+        );
+    };
+    wait(&|| count() > previous);
+    let settings = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("native-pwsh")
+        .join("repl.conf");
+    regular(label());
+    assert!(
+        !settings.exists(),
+        "default-off startup created a settings file"
+    );
+    feed("/");
+    stage.set("live slash command list");
+    wait(&|| {
+        let visible = console.visible_text();
+        let active = visible.rsplit("native-pwsh ").next().unwrap();
+        active.contains("/animate  Configure persistent prompt animation")
+            && !active.contains("/help")
+    });
+    assert!(std::fs::read_to_string(&stdout_path).unwrap().is_empty());
+    feed("\r/animate\r'/animate on'\r");
+    stage.set("slash status and command list");
+    wait(&|| {
+        let output = std::fs::read_to_string(&stdout_path).unwrap();
+        output.contains("Animation: off.")
+            && output.contains("/animate  Configure persistent prompt animation")
+            && output.contains("/animate on\r\n")
+    });
+    assert!(
+        !settings.exists(),
+        "read-only slash controls created settings"
+    );
+    feed("/ani");
+    stage.set("slash ghost suggestion");
+    wait(&|| {
+        console
+            .stable_text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("/animate")
+    });
+    feed("\t");
+    stage.set("described animation argument choices");
+    wait(&|| {
+        let visible = console.visible_text();
+        let active = visible.rsplit("native-pwsh ").next().unwrap();
+        active.contains("on  Enable and remember")
+            && active.contains("off  Disable and remember")
+            && active.contains("(no argument)  Show the saved")
+    });
+    feed("\t\r");
+    stage.set("slash Tab acceptance and persistent enable");
+    wait(&|| {
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .contains("Animation: on (saved).")
+    });
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "animate=true\n"
+    );
+    wait(&|| count() > previous + 4);
+    let escape_prompt_count = count();
+    feed("'discarded-escape'");
+    stage.set("Escape clears typed input");
+    wait(&|| {
+        console
+            .text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("discarded-escape")
+    });
+    feed("\u{1b}");
+    let blank = || {
+        let text = console.stable_text();
+        let active = text.rsplit("native-pwsh ").next().unwrap().trim_end();
+        active.ends_with('>')
+    };
+    wait(&blank);
+    feed("/animate");
+    wait(&|| {
+        console
+            .visible_text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("(no argument)")
+    });
+    feed("\u{1b}");
+    wait(&blank);
+    assert!(!console
+        .visible_text()
+        .rsplit("native-pwsh ")
+        .next()
+        .unwrap()
+        .contains("(no argument)"));
+    feed("gc al\t");
+    wait(&|| {
+        console
+            .text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("gc alpha.txt")
+    });
+    feed("\u{1b}");
+    wait(&blank);
+    feed("function discarded {\rparam($x)\r");
+    stage.set("Escape clears multiline input");
+    wait(&|| console.text().contains("function discarded {"));
+    feed("\u{1b}");
+    wait(&blank);
+    feed("'escape-ok'\r");
+    wait(&|| {
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .contains("escape-ok\r\n")
+    });
+    feed("\u{10}");
+    wait(&|| {
+        console
+            .text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("escape-ok")
+    });
+    feed("\u{1b}");
+    wait(&blank);
+    feed("\u{12}escape");
+    wait(&|| {
+        console
+            .visible_text()
+            .contains("(reverse-i-search)`escape':")
+    });
+    feed("\u{1b}");
+    wait(&blank);
+    feed("\u{1b}");
+    wait(&blank);
+    assert_eq!(
+        count(),
+        escape_prompt_count + 1,
+        "Escape submitted or interrupted input"
+    );
+    assert!(!std::fs::read_to_string(&stdout_path)
+        .unwrap()
+        .contains("^C"));
+    let previous = count() - 1;
+    let first_label = label();
+    let assert_idle = || {
+        stage.set("idle animation");
+        let (before, cursor) = console.stable_snapshot();
+        if animated {
+            // A timer repaint must not erase even an otherwise unused input cell.
+            console.put_character(cursor, b'~' as u16);
+            let fixed = console.text_through(cursor.y);
+            let first = attributes(label(), "native-pwsh".len());
+            wait(&|| attributes(label(), "native-pwsh".len()) != first);
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                assert_eq!(
+                    console.text_through(cursor.y),
+                    fixed,
+                    "idle animation cleared or rewrote input cells"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            console.put_character(cursor, b' ' as u16);
+        } else {
+            regular(label());
+        }
+        let (text, after) = console.stable_snapshot();
+        assert_eq!(text, before, "idle repaint changed console text");
+        assert_eq!((after.x, after.y), (cursor.x, cursor.y));
+        let offset = label() + "native-pwsh".len();
+        assert!(
+            attributes(offset, 10)
+                .iter()
+                .all(|attribute| attribute & 0x0f == default),
+            "animation colored the cwd: default={default}, attrs={:?}, label={}",
+            attributes(offset, 10),
+            label()
+        );
+    };
+    assert_idle();
+    feed("gc al\t");
+    stage.set("file completion");
+    wait(&|| console.text().contains("gc alpha.txt"));
+    assert_idle();
+    feed("\r");
+    stage.set("completed submission");
+    wait(&|| {
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .contains("sweep-completion\r\n")
+    });
+    regular(first_label);
+    wait(&|| count() > previous + 1);
+    assert_idle();
+
+    let cancelled = label();
+    feed("'discard'\u{3}");
+    stage.set("cancellation");
+    wait(&|| count() > previous + 2);
+    regular(cancelled);
+    let multiline = label();
+    feed("function sweep {\rparam($value=0)\r");
+    stage.set("multiline editing");
+    wait(&|| console.text().contains("param($value=0)"));
+    assert_idle();
+    feed("$value\r}\r");
+    stage.set("multiline submission");
+    wait(&|| count() > previous + 3);
+    regular(multiline);
+
+    let value = format!("wrapped-{}-雪", "wide".repeat(36));
+    feed(&format!("'{value}'"));
+    stage.set("wrapped input");
+    wait(&|| console.text().contains("wrapped-"));
+    assert_idle();
+    console.set_width_with_child(100, child.id());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_idle();
+    feed("\r");
+    wait(&|| {
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .contains(&format!("{value}\r\n"))
+    });
+    wait(&|| count() > previous + 4);
+    feed("\u{10}");
+    stage.set("history recall");
+    wait(&|| {
+        console
+            .stable_text()
+            .rsplit("native-pwsh ")
+            .next()
+            .unwrap()
+            .contains("wrapped-")
+    });
+    assert_idle();
+    feed("\r");
+    stage.set("history submission");
+    wait(&|| {
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .matches(&value)
+            .count()
+            == 2
+    });
+    wait(&|| count() > previous + 5);
+    feed("\u{12}wrapped");
+    stage.set("reverse history search");
+    wait(&|| {
+        console
+            .stable_text()
+            .contains("(reverse-i-search)`wrapped':")
+    });
+    let search = console.stable_snapshot();
+    std::thread::sleep(Duration::from_millis(250));
+    let after_search = console.stable_snapshot();
+    assert_eq!(
+        search.0, after_search.0,
+        "idle repaint replaced the search prompt"
+    );
+    assert_eq!(
+        (search.1.x, search.1.y),
+        (after_search.1.x, after_search.1.y)
+    );
+    feed("\u{7}");
+    stage.set("aborted history search");
+    wait(&|| count() > previous + 5);
+    assert_idle();
+
+    let executing = label();
+    feed("cmd.exe /d /c timeout /t 2 /nobreak\r");
+    wait(&|| {
+        attributes(executing, "native-pwsh".len())
+            .iter()
+            .all(|a| a & 0x0f == default)
+    });
+    let text = console.text();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        console.text(),
+        text,
+        "editor wrote while a command executed"
+    );
+    regular(executing);
+    wait(&|| count() > previous + 6);
+    let final_label = label();
+    assert_idle();
+    feed("\u{4}");
+    wait_exit(&mut child);
+    assert!(child.wait().unwrap().success());
+    regular(final_label);
+    for offset in console.label_offsets() {
+        regular(offset);
+    }
+    let final_text = console.text();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(console.text(), final_text, "editor wrote after EOF");
+    assert!(std::fs::read(&stderr_path).unwrap().is_empty());
+    assert!(!std::fs::read(&stdout_path).unwrap().contains(&0x1b));
+
+    let previous = count();
+    let plain_stdout = fixture.root.join("plain.stdout");
+    let plain_stderr = fixture.root.join("plain.stderr");
+    let mut plain = Command::new(native)
+        .arg("-nol")
+        .current_dir(&fixture.root)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .stdout(Stdio::from(File::create(&plain_stdout).unwrap()))
+        .stderr(Stdio::from(File::create(&plain_stderr).unwrap()))
+        .spawn()
+        .unwrap();
+    wait(&|| count() > previous);
+    regular(label());
+    let plain_text = console.text();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(console.text(), plain_text);
+    feed("/animate\r");
+    stage.set("persistent preference in a new REPL");
+    wait(&|| {
+        std::fs::read_to_string(&plain_stdout)
+            .unwrap()
+            .contains("Animation: on.")
+    });
+    feed("/animate maybe\r");
+    wait(&|| {
+        std::fs::read_to_string(&plain_stderr)
+            .unwrap()
+            .contains("Usage: /animate")
+    });
+    std::fs::write(&settings, "animate=invalid\n").unwrap();
+    feed("/animate off\r");
+    stage.set("failed persistent save");
+    wait(&|| {
+        std::fs::read_to_string(&plain_stderr)
+            .unwrap()
+            .contains("cannot update REPL settings")
+    });
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "animate=invalid\n"
+    );
+    std::fs::write(&settings, "animate=true\n").unwrap();
+    feed("/animate off\r");
+    stage.set("persistent disable");
+    wait(&|| {
+        std::fs::read_to_string(&plain_stdout)
+            .unwrap()
+            .contains("Animation: off (saved).")
+    });
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "animate=false\n"
+    );
+    feed("\u{4}");
+    wait_exit(&mut plain);
+    assert!(plain.wait().unwrap().success());
+    feed("exit\r");
+    let unsupported = Command::new(native)
+        .arg("-nol")
+        .current_dir(&fixture.root)
+        .env("TERM", "dumb")
+        .stdin(Stdio::from(input.try_clone().unwrap()))
+        .output()
+        .unwrap();
+    assert!(unsupported.status.success(), "{unsupported:?}");
+    assert!(!unsupported.stdout.contains(&0x1b));
+    assert!(!unsupported.stderr.contains(&0x1b));
+    eprintln!("Hidden-console prompt sweep: idle animation enabled by OS policy = {animated}");
+    animated
 }
 
 struct Listing {
@@ -717,6 +1178,10 @@ impl Console {
     }
 
     fn text(&self) -> String {
+        self.text_through(self.info().cursor.y)
+    }
+
+    fn text_through(&self, last_row: i16) -> String {
         #[link(name = "kernel32")]
         extern "system" {
             fn ReadConsoleOutputCharacterW(
@@ -728,7 +1193,7 @@ impl Console {
             ) -> i32;
         }
         let info = self.info();
-        let rows = info.cursor.y + 1;
+        let rows = last_row + 1;
         let count = (info.size.x as usize) * (rows as usize);
         let mut buffer = vec![0u16; count];
         let mut read = 0;
@@ -746,6 +1211,27 @@ impl Console {
             0
         );
         String::from_utf16_lossy(&buffer[..read as usize])
+    }
+
+    fn put_character(&self, position: Coord, character: u16) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WriteConsoleOutputCharacterW(
+                output: RawHandle,
+                buffer: *const u16,
+                count: u32,
+                position: Coord,
+                written: *mut u32,
+            ) -> i32;
+        }
+        let mut written = 0;
+        assert_ne!(
+            unsafe {
+                WriteConsoleOutputCharacterW(self.0 .0, &character, 1, position, &mut written)
+            },
+            0
+        );
+        assert_eq!(written, 1);
     }
 
     fn visible_text(&self) -> String {
@@ -782,10 +1268,140 @@ impl Console {
         String::from_utf16_lossy(&buffer[..read as usize])
     }
 
+    fn stable_text(&self) -> String {
+        self.stable_snapshot().0
+    }
+
+    fn stable_snapshot(&self) -> (String, Coord) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let first = self.text();
+            let cursor = self.info().cursor;
+            std::thread::sleep(Duration::from_millis(20));
+            let second = self.text();
+            let after = self.info().cursor;
+            if first == second && (cursor.x, cursor.y) == (after.x, after.y) {
+                return (second, after);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "console never settled between repaint frames"
+            );
+        }
+    }
+
+    fn attributes(&self, offset: usize, length: usize) -> Vec<u16> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReadConsoleOutputAttribute(
+                output: RawHandle,
+                buffer: *mut u16,
+                count: u32,
+                position: Coord,
+                read: *mut u32,
+            ) -> i32;
+        }
+        let width = self.info().size.x as usize;
+        let mut attributes = vec![0; length];
+        let mut read = 0;
+        assert_ne!(
+            unsafe {
+                ReadConsoleOutputAttribute(
+                    self.0 .0,
+                    attributes.as_mut_ptr(),
+                    length as u32,
+                    Coord {
+                        x: (offset % width) as i16,
+                        y: (offset / width) as i16,
+                    },
+                    &mut read,
+                )
+            },
+            0
+        );
+        assert_eq!(read as usize, length);
+        attributes
+    }
+
+    fn last_label(&self) -> usize {
+        *self
+            .label_offsets()
+            .last()
+            .expect("console has no prompt label")
+    }
+
+    fn label_offsets(&self) -> Vec<usize> {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Cell {
+            character: u16,
+            attributes: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReadConsoleOutputW(
+                output: RawHandle,
+                buffer: *mut Cell,
+                size: Coord,
+                origin: Coord,
+                region: *mut Rectangle,
+            ) -> i32;
+        }
+        let info = self.info();
+        let size = Coord {
+            x: info.size.x,
+            y: info.cursor.y + 1,
+        };
+        let mut cells = vec![Cell::default(); size.x as usize * size.y as usize];
+        let mut region = Rectangle {
+            left: 0,
+            top: 0,
+            right: size.x - 1,
+            bottom: size.y - 1,
+        };
+        assert_ne!(
+            unsafe {
+                ReadConsoleOutputW(
+                    self.0 .0,
+                    cells.as_mut_ptr(),
+                    size,
+                    Coord { x: 0, y: 0 },
+                    &mut region,
+                )
+            },
+            0
+        );
+        let label: Vec<_> = "native-pwsh ".encode_utf16().collect();
+        cells
+            .windows(label.len())
+            .enumerate()
+            .filter_map(|(offset, window)| {
+                window
+                    .iter()
+                    .map(|cell| cell.character)
+                    .eq(label.iter().copied())
+                    .then_some(offset)
+            })
+            .collect()
+    }
+
     fn set_width(&self, width: i16) {
+        self.resize(width, None);
+    }
+
+    fn set_width_with_child(&self, width: i16, child: u32) {
+        self.resize(width, Some(child));
+    }
+
+    fn resize(&self, width: i16, child: Option<u32>) {
         // Refuse to change anything if another process is attached. This is checked
         // again before every resize, not just when the isolated helper starts.
-        assert_eq!(console_processes(), vec![std::process::id()]);
+        let mut expected = vec![std::process::id()];
+        expected.extend(child);
+        expected.sort_unstable();
+        let mut actual = console_processes();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
         assert_hidden();
         let info = self.info();
         let rectangle = Rectangle {

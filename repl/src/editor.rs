@@ -10,10 +10,17 @@ use rustyline::history::MemHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Behavior, CompletionType, Config, Editor, Helper};
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[path = "completion.rs"]
 mod completion;
+#[path = "controls.rs"]
+mod controls;
+#[path = "prompt.rs"]
+mod prompt;
+#[path = "settings.rs"]
+mod settings;
 
 struct ReplHelper {
     commands: Vec<String>,
@@ -21,12 +28,54 @@ struct ReplHelper {
     maximum: usize,
     validate: Validate,
     cwd: PathBuf,
+    sweep: prompt::Sweep,
+    settings: settings::Settings,
 }
 
-impl Helper for ReplHelper {}
-impl Highlighter for ReplHelper {}
+impl Helper for ReplHelper {
+    fn clear_on_escape(&self) -> bool {
+        true
+    }
+}
+impl Highlighter for ReplHelper {
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> std::borrow::Cow<'b, str> {
+        self.sweep.highlight(prompt, default)
+    }
+
+    fn refresh_interval(&self) -> Option<std::time::Duration> {
+        self.sweep.interval()
+    }
+
+    fn highlight_finish(&self) {
+        self.sweep.finish();
+    }
+
+    fn highlight_prompt_prefix(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.sweep.prefix()
+    }
+
+    fn highlight_hint<'h>(&self, hint: &'h str) -> std::borrow::Cow<'h, str> {
+        if prompt::colors_allowed() {
+            std::borrow::Cow::Owned(format!("\x1b[90m{hint}\x1b[39m"))
+        } else {
+            std::borrow::Cow::Borrowed(hint)
+        }
+    }
+}
 impl Hinter for ReplHelper {
-    type Hint = String;
+    type Hint = controls::Hint;
+
+    fn hint(&self, line: &str, position: usize, _: &rustyline::Context<'_>) -> Option<Self::Hint> {
+        controls::hint(line, position)
+    }
+
+    fn hint_completion_on_tab(&self, line: &str, position: usize) -> bool {
+        controls::hint(line, position).is_some_and(|hint| hint.completion.is_some())
+    }
 }
 
 impl Completer for ReplHelper {
@@ -38,6 +87,9 @@ impl Completer for ReplHelper {
         position: usize,
         _: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        if let Some(choices) = controls::complete(line, position) {
+            return Ok(choices);
+        }
         let Some(before) = line.get(..position) else {
             return Ok((position, Vec::new()));
         };
@@ -91,11 +143,13 @@ fn create(maximum: usize, validate: Validate) -> Result<LineEditor, String> {
     if maximum == 0 || maximum > isize::MAX as usize {
         return Err("invalid interactive source limit".into());
     }
+    let settings = settings::Settings::load()?;
     let config = Config::builder()
         .behavior(Behavior::PreferTerm)
         .max_history_size(100)
         .map_err(|e| e.to_string())?
         .completion_type(CompletionType::Circular)
+        .keyseq_timeout(Some(50))
         .bell_style(rustyline::config::BellStyle::None)
         .build();
     let mut editor = LineEditor::with_config(config).map_err(|e| e.to_string())?;
@@ -105,6 +159,8 @@ fn create(maximum: usize, validate: Validate) -> Result<LineEditor, String> {
         maximum,
         validate,
         cwd: PathBuf::new(),
+        sweep: prompt::Sweep::default(),
+        settings,
     }));
     Ok(editor)
 }
@@ -183,24 +239,39 @@ unsafe extern "C" fn read_api(
         helper.cwd = PathBuf::from(cwd);
         helper.commands = unsafe { names(request.commands, request.command_count, maximum) }?;
         helper.variables = unsafe { names(request.variables, request.variable_count, maximum) }?;
-        match editor.readline(prompt) {
-            Ok(source) => {
-                if source.len() > maximum {
-                    return Err("interactive source limit exceeded".into());
+        loop {
+            let helper = editor.helper().unwrap();
+            helper.sweep.begin(helper.settings.animate);
+            match editor.readline(prompt) {
+                Ok(source) => {
+                    if source.len() > maximum {
+                        return Err("interactive source limit exceeded".into());
+                    }
+                    if !source.trim().is_empty() && source.len() <= 16 * 1024 {
+                        editor
+                            .add_history_entry(source.as_str())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(command) = controls::parse(&source) {
+                        let result = command.map_err(str::to_string).and_then(|command| {
+                            controls::run(command, &mut editor.helper_mut().unwrap().settings)
+                        });
+                        match result {
+                            Ok(message) => writeln!(std::io::stdout().lock(), "{message}"),
+                            Err(error) => writeln!(std::io::stderr().lock(), "REPL: {error}"),
+                        }
+                        .map_err(|error| error.to_string())?;
+                        continue;
+                    }
+                    unsafe {
+                        emit(output, Text::new(&source));
+                    }
+                    return Ok(abi::LINE);
                 }
-                if !source.trim().is_empty() && source.len() <= 16 * 1024 {
-                    editor
-                        .add_history_entry(source.as_str())
-                        .map_err(|e| e.to_string())?;
-                }
-                unsafe {
-                    emit(output, Text::new(&source));
-                }
-                Ok(abi::LINE)
+                Err(ReadlineError::Interrupted) => return Ok(abi::INTERRUPTED),
+                Err(ReadlineError::Eof) => return Ok(abi::EOF),
+                Err(error) => return Err(format!("interactive input: {error}")),
             }
-            Err(ReadlineError::Interrupted) => Ok(abi::INTERRUPTED),
-            Err(ReadlineError::Eof) => Ok(abi::EOF),
-            Err(error) => Err(format!("interactive input: {error}")),
         }
     })
     .unwrap_or(abi::ERROR)
@@ -244,6 +315,8 @@ mod tests {
             maximum: 1024,
             validate: complete,
             cwd: std::env::temp_dir().join("native-editor-absent-completion-fixture"),
+            sweep: prompt::Sweep::default(),
+            settings: settings::Settings::test_settings(),
         };
         let history = MemHistory::new();
         let context = rustyline::Context::new(&history);

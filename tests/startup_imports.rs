@@ -54,6 +54,12 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
     let root = fixture.path();
     let executable = root.join("native-pwsh.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_native-pwsh"), &executable).unwrap();
+    std::fs::create_dir(root.join("native-pwsh")).unwrap();
+    std::fs::write(
+        root.join("native-pwsh").join("repl.conf"),
+        "animate=invalid\n",
+    )
+    .unwrap();
     for invalid_component in [false, true] {
         if invalid_component {
             std::fs::write(root.join("native_pwsh_repl.dll"), b"not a PE image").unwrap();
@@ -61,6 +67,7 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
 
         let output = std::process::Command::new(&executable)
             .current_dir(root)
+            .env("LOCALAPPDATA", root)
             .env("TEMP", root)
             .env("TMP", root)
             .args(["--mode", "native-only", "-nop", "-noni", "-c", "'ready'"])
@@ -69,6 +76,19 @@ fn command_mode_works_without_loading_an_adjacent_editor_component() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(output.stdout, b"ready\r\n");
         assert!(output.stderr.is_empty(), "{output:?}");
+
+        let version = std::process::Command::new(&executable)
+            .current_dir(root)
+            .env("LOCALAPPDATA", root)
+            .args(["-Version"])
+            .output()
+            .unwrap();
+        assert_eq!(version.status.code(), Some(0), "{version:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            format!("native-pwsh {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(version.stderr.is_empty(), "{version:?}");
     }
 }
 

@@ -408,6 +408,8 @@ An unsupported submission prints its reason and leaves session state and files
 unchanged. Runtime failures retain effects already performed; they are never
 replayed. Incomplete supported syntax continues in the multiline editor.
 Ctrl+C cancels the current input or execution without ending the session;
+Escape clears the entire input currently being edited, including multiline input
+and recalled history, without submitting it or deleting stored history.
 `exit [code]` or Ctrl+D on an empty input ends it. `-NoLogo` suppresses the
 introductory banner. Tab cycles native cmdlet, retained function and variable names.
 Literal file/directory completion uses the current session directory, including
@@ -416,7 +418,43 @@ spaced and Unicode paths are supported. Completion does not evaluate variables,
 subexpressions or entered source, and does not change the process directory.
 At command position, bare filesystem names receive an explicit relative prefix;
 quoted executable paths also receive the call operator when needed.
-arrow keys, cursor editing and Unicode-aware deletion use the Rustyline editor.
+Arrow keys, cursor editing and Unicode-aware deletion use the Rustyline editor.
+Prompt animation is off by default. With `/animate on`, only the active prompt's
+`native-pwsh` label has a rainbow sweep on color-capable terminals, refreshed every
+100 ms while waiting for input. Submitting or
+cancelling input restores its regular color before the editor returns. Cwd,
+command text, output and previous prompts do not animate. `NO_COLOR`,
+`CLICOLOR=0`, unsupported terminals and the Windows accessibility animation switch
+disable the sweep. No animation thread runs during editing or execution.
+Windows idle ticks write only the styled label in one cursor-preserving terminal
+write, without clearing the input area or rewriting the cwd/command. Normal edit,
+resize and final-submission repaint remain owned by the line editor.
+The vendored Rustyline 19 integration adds timeout-driven editor repaint and a
+final-paint lifecycle hook; its upstream license, provenance and local delta are
+in `third-party/rustyline/LICENSE` and `third-party/rustyline/NOTICE`.
+
+| REPL command | Behavior |
+|---|---|
+| `/animate on` | Enable prompt animation and save the preference |
+| `/animate off` | Disable prompt animation and save the preference |
+| `/animate` | Show the saved preference without changing it |
+| `/` | Show the command list with descriptions as you type |
+
+Typing `/` immediately shows only command names and descriptions beneath the
+input. Typing `/animate` shows ghost-text choices for `on`, `off`, and no argument,
+each with a description. Tab accepts the suggested command/argument, never the
+description; Enter with no argument shows the saved setting. Controls are recognized only as
+standalone, unquoted REPL submissions, never within scripts, strings or pipelines.
+Unknown slash commands and absolute paths still follow normal shell processing.
+Ordinary command, variable and filesystem completion retains its existing behavior.
+
+The preference is read only when creating the interactive editor. It is stored as
+`animate=true` or `animate=false` in `%LOCALAPPDATA%\native-pwsh\repl.conf` on Windows,
+or `$XDG_CONFIG_HOME/native-pwsh/repl.conf` (`$HOME/.config/native-pwsh/repl.conf`
+when unset) on Unix. Startup, status and help do not create a settings file;
+explicit changes replace it atomically. Invalid settings and save failures report
+an error rather than silently discarding the file or claiming a change was saved.
+Command/file modes and standalone `-Version` do not read these settings.
 Input cancellation belongs to the editor; process cancellation is installed
 only while executing a submission, so the two handlers do not compete.
 Command input and retained functions are bounded by the source limit; retained
