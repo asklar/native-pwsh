@@ -88,6 +88,10 @@ fn environment_provider_reads_mutations_types_and_errors_match_real_pwsh() {
     )
     .unwrap();
     let sources = [
+        "Get-ChildItem Env:NPWSH_ENV_TEST_A",
+        "Get-ChildItem -Path Env:NPWSH_ENV_TEST_A",
+        "gci -LiteralPath Env:NPWSH_ENV_TEST_A",
+        "dir eNv:/NPWSH_ENV_TEST_A",
         "gci env:/NPWSH_ENV_TEST_* | Sort-Object Name",
         "Get-ChildItem Env:NPWSH_ENV_TEST_* -Name | Sort-Object",
         "Get-ChildItem Env:NPWSH_ENV_TEST_* -Recurse -Force | Sort-Object Name | Select-Object Name,Value",

@@ -722,14 +722,20 @@ not an ASCII-only filename guard or ordinal approximation. Unicode filenames
 are covered by paired sorting/display cases. GCI supports bounded recursive
 enumeration, provider Unicode/escaped/intermediate patterns and distinct Win32
 `-Filter` semantics, Depth, Include/Exclude and hidden items.
-Direct `Get-ChildItem`/`dir` display (including `-Recurse` and `-Name`) streams
-one result at a time for an omitted path or one literal path. Preflight still
-checks the complete traversal and later statements before execution. Memory is
-bounded by active directory buffers and one output object, rather than all
-recursive results; traversal, depth, cancellation and total output limits remain.
-Captures such as `@(dir -Recurse)`, multi-stage pipelines, redirections, path
-arrays, wildcard paths and Include/Exclude forms keep bounded batch collection
-and can still reject a large result before executing any source effects.
+`Get-ChildItem`/`dir` (including `-Recurse` and `-Name`) pulls one result at a
+time for an omitted path or one literal path, both for direct display and
+qualified `Where-Object`/`ForEach-Object`/`Select-Object` tails. Each input and
+its downstream output reach the sink before the next input is requested.
+Positive `Select-Object -First` stops the runtime producer; `-First 0` drains
+it. Source diagnostics are delivered as events, not saved until traversal ends.
+Memory is bounded by active sorted-directory buffers, per-input callback output
+and explicitly retained state, not the complete recursive result.
+Preflight still scans all source metadata and later statements before source
+effects, including for `-First 1`; runtime streaming does not remove that initial
+scan. Traversal, depth, cancellation, work and total-output quotas remain.
+Captures such as `@(dir -Recurse)`, sorting/aggregation pipelines, redirections,
+path arrays, wildcard paths and Include/Exclude forms keep bounded batch
+collection and can still reject a large result before any source effects.
 Sort-Object without a property orders admitted filesystem objects by their
 full-path string keys, preserving the original objects for downstream filters.
 Default ordering is resolved through shared type metadata: an explicit

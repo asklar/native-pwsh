@@ -1727,7 +1727,7 @@ struct Validator<'a> {
     proof_copy_bytes: usize,
     expression_depth: usize,
     loop_boundary: Option<usize>,
-    filesystem_sources: Vec<Command>,
+    filesystem_sources: Vec<(Command, bool)>,
     displays_filesystem: bool,
     display_classes: Vec<DisplayClass>,
     filesystem_display_uncertain: bool,
@@ -1849,8 +1849,12 @@ fn validate_with_state(
                 "filesystem display after lookup changes requires a source-aware metadata plan",
             ));
         }
-        for command in &validator.filesystem_sources {
-            crate::intrinsics::filesystem::validate_display(command, context)?;
+        for (command, streamed) in &validator.filesystem_sources {
+            if *streamed {
+                crate::intrinsics::filesystem::validate_stream_display(command, context)?;
+            } else {
+                crate::intrinsics::filesystem::validate_display(command, context)?;
+            }
         }
     }
     Ok(())
@@ -3541,7 +3545,8 @@ impl Validator<'_> {
                                 && pipeline.redirections.is_empty(),
                             merged_write_error,
                             direct_display: display
-                                && pipeline.stages.len() == 1
+                                && (pipeline.stages.len() == 1
+                                    || crate::eval::has_streaming_tail(pipeline))
                                 && pipeline.redirections.is_empty(),
                         },
                         if exact_input
@@ -4275,7 +4280,7 @@ impl Validator<'_> {
         if filesystem_command(&name) {
             self.filesystem(&name, &validation_args)?;
         }
-        let mut streamed_display = false;
+        let mut streamed_names = None;
         if crate::intrinsics::filesystem::spec(&name).is_some() {
             if piped {
                 return Err(Unsupported::new(
@@ -4314,21 +4319,21 @@ impl Validator<'_> {
                     "listing after filesystem or lookup mutations requires pwsh preflight",
                 ));
             }
-            streamed_display = direct_display
-                && name == "get-childitem"
-                && crate::intrinsics::filesystem::validate_stream_display(
+            if direct_display && name == "get-childitem" {
+                streamed_names = crate::intrinsics::filesystem::validate_stream_source(
                     &validation_command,
                     self.context,
+                    false,
                 )?;
-            if !streamed_display {
+            }
+            if streamed_names.is_none() {
                 crate::intrinsics::filesystem::validate(&validation_command, self.context)?;
             }
             if name == "set-location" {
                 self.lookup_changed = true;
             }
-            if !streamed_display
-                && (matches!(name.as_str(), "get-item" | "new-item")
-                    || (name == "get-childitem" && !args.literal_flag("name")))
+            if matches!(name.as_str(), "get-item" | "new-item")
+                || (name == "get-childitem" && !args.literal_flag("name"))
             {
                 let bytes =
                     command_proof_cost(&validation_command, &self.constants).ok_or_else(|| {
@@ -4341,7 +4346,8 @@ impl Validator<'_> {
                     .ok_or_else(|| {
                         Unsupported::new("filesystem display source snapshot budget exceeded")
                     })?;
-                self.filesystem_sources.push(validation_command.clone());
+                self.filesystem_sources
+                    .push((validation_command.clone(), streamed_names.is_some()));
                 self.filesystem_display_uncertain |= self.lookup_changed;
             }
         }
@@ -4751,8 +4757,12 @@ impl Validator<'_> {
             "measure-object" => Ok(Shape::MeasureRecord),
             "get-childitem" => Ok(if args.literal_flag("name") {
                 Shape::Text
-            } else if streamed_display {
-                Shape::FileRecord
+            } else if let Some(ascii) = streamed_names {
+                if ascii {
+                    Shape::ProfileRecord
+                } else {
+                    Shape::FileRecord
+                }
             } else if crate::intrinsics::filesystem::names_are_ascii(
                 &validation_command,
                 self.context,

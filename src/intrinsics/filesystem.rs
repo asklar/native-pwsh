@@ -228,10 +228,13 @@ pub fn validate_display(command: &Command, context: &Context) -> Result<(), Unsu
     Ok(())
 }
 
-/// Only direct display of a single literal source can discard each result.
-/// Wildcard root resolution and pipelines retain their bounded batch contract.
-pub(crate) fn stream_display_eligible(args: &BoundArgs) -> bool {
-    if args.get("include").is_some() || args.get("exclude").is_some() {
+/// Wildcard root resolution and manual Include/Exclude recursion still use
+/// bounded collection. A simple source can yield to display or safe transforms.
+pub(crate) fn stream_source_eligible(args: &BoundArgs) -> bool {
+    if args.get("include").is_some()
+        || args.get("exclude").is_some()
+        || crate::intrinsics::environment::handles(args)
+    {
         return false;
     }
     let source = args
@@ -251,71 +254,307 @@ pub(crate) fn validate_stream_display(
     command: &Command,
     context: &Context,
 ) -> Result<bool, Unsupported> {
+    Ok(validate_stream_source(command, context, true)?.is_some())
+}
+
+/// Validate without retaining the tree. The returned proof concerns all names,
+/// not just the first directory or the values a downstream filter might keep.
+pub(crate) fn validate_stream_source(
+    command: &Command,
+    context: &Context,
+    display: bool,
+) -> Result<Option<bool>, Unsupported> {
     let mut budget = ListingBudget::new(context);
     let args = static_arguments(command, context, &mut budget)?;
-    if !stream_display_eligible(&args) {
-        return Ok(false);
+    if !stream_source_eligible(&args) {
+        return Ok(None);
     }
     if !cfg!(windows) {
         return Err(Unsupported::new(
             "native filesystem display is currently Windows-only",
         ));
     }
-    let mut inspect = |entry: &Entry| {
-        if !args.flag("name") {
-            validate_display_metadata(&entry.metadata)
-                .map_err(|error| EngineError::new(error.reason))?;
+    let names = args.flag("name");
+    let mut source = ChildItemSource::with_budget(args, context, budget)
+        .map_err(|error| Unsupported::new(error.message))?;
+    let mut ascii = true;
+    while let Some(event) = source
+        .next_entry(context)
+        .map_err(|error| Unsupported::new(error.message))?
+    {
+        match event {
+            EntryEvent::Entry(entry) => {
+                ascii &= name_is_printable_ascii(&entry.name);
+                if display && !names {
+                    validate_display_metadata(&entry.metadata)?;
+                }
+            }
+            EntryEvent::Error(_) => {
+                return Err(Unsupported::new(
+                    "cannot inspect filesystem enumeration metadata",
+                ))
+            }
         }
-        Ok(())
-    };
-    let (_, output) = read_query_with(
-        "get-childitem",
-        &args,
-        &[],
-        context,
-        &mut budget,
-        Some(&mut inspect),
-    )
-    .map_err(|error| Unsupported::new(error.message))?;
-    if !output.errors.is_empty() {
-        return Err(Unsupported::new(
-            "cannot inspect filesystem enumeration metadata",
-        ));
     }
-    Ok(true)
+    Ok(Some(ascii))
 }
 
-pub(crate) fn display(
-    args: &BoundArgs,
-    context: &Context,
-    emit: &mut dyn FnMut(Value) -> Result<(), EngineError>,
-) -> Result<CommandOutput, EngineError> {
-    validate_args("get-childitem", args)?;
-    if !stream_display_eligible(args) {
-        return Err(EngineError::new(
-            "filesystem streaming display form is not qualified",
-        ));
+pub(crate) enum ChildItemEvent {
+    Value(Value),
+    Error(String),
+}
+
+enum EntryEvent {
+    Entry(Entry),
+    Error(String),
+}
+
+struct DirectoryFrame {
+    entries: Vec<Entry>,
+    output: usize,
+    recurse: Option<usize>,
+    depth: usize,
+    bytes: usize,
+}
+
+/// An owned, synchronous producer. No Context borrow survives a pull, so a
+/// callback can run before the next directory is touched.
+pub(crate) struct ChildItemSource {
+    args: BoundArgs,
+    root: PathBuf,
+    initial: Option<PathBuf>,
+    frames: Vec<DirectoryFrame>,
+    collator: Option<ListingCollator>,
+    filter: Option<FilterPattern>,
+    budget: ListingBudget,
+    visited: usize,
+    errors: std::vec::IntoIter<String>,
+    error_bytes: usize,
+    result_bytes: usize,
+}
+
+impl ChildItemSource {
+    pub(crate) fn error_action_stop(&self) -> bool {
+        matches!(self.args.get("erroraction"), Some(Value::String(action)) if action.eq_ignore_ascii_case("Stop"))
     }
-    let mut budget = ListingBudget::new(context);
-    let mut visit = |entry: &Entry| {
-        let value = if args.flag("name") {
-            Value::String(entry.name.clone())
-        } else {
-            validate_display_metadata(&entry.metadata)
-                .map_err(|error| EngineError::new(error.reason))?;
-            item_record(&entry.path, &entry.metadata)?
+
+    pub(crate) fn new(args: BoundArgs, context: &Context) -> Result<Self, EngineError> {
+        Self::with_budget(args, context, ListingBudget::new(context))
+    }
+
+    fn with_budget(
+        args: BoundArgs,
+        context: &Context,
+        mut budget: ListingBudget,
+    ) -> Result<Self, EngineError> {
+        context.check_cancelled()?;
+        validate_args("get-childitem", &args)?;
+        if !stream_source_eligible(&args) {
+            return Err(EngineError::new(
+                "filesystem streaming source form is not qualified",
+            ));
+        }
+        let paths = listing_paths(&args, &[], context, &mut budget)?;
+        let source = read_source("get-childitem", &paths[0], &args, context, &mut budget)?;
+        let filter = args
+            .get("filter")
+            .map(scalar_string)
+            .transpose()?
+            .map(|pattern| FilterPattern::parse(&pattern, &mut budget))
+            .transpose()?;
+        Ok(Self {
+            args,
+            root: source.path.clone(),
+            initial: Some(source.path),
+            frames: Vec::new(),
+            collator: Some(listing_profile(context)?),
+            filter,
+            budget,
+            visited: 0,
+            errors: Vec::new().into_iter(),
+            error_bytes: 0,
+            result_bytes: 0,
+        })
+    }
+
+    fn load_directory(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        context: &Context,
+    ) -> Result<(), EngineError> {
+        // A callback or another process may replace a queued directory after
+        // its parent was enumerated. Never follow the replacement as a link.
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(EngineError::new(
+                    "enumeration of a reparse-point root requires pwsh",
+                ))
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let mut output = CommandOutput::default();
+                let before = self.budget.retained;
+                listing_error(&mut output, path, error, context, &mut self.budget)?;
+                self.error_bytes = self.budget.retained - before;
+                self.errors = output.errors.into_iter();
+                return Ok(());
+            }
+        }
+        let before = self.budget.retained;
+        let frame_bytes = std::mem::size_of::<DirectoryFrame>().saturating_mul(2);
+        self.budget.reserve(frame_bytes)?;
+        let mut query = ReadQuery {
+            args: &self.args,
+            context,
+            budget: &mut self.budget,
+            collator: self.collator.take(),
+            filter: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            visited: self.visited,
+            entries: Vec::new(),
+            output: CommandOutput::default(),
+            resolving: false,
+            path_manual: false,
+            normalized_pattern: false,
         };
-        emit(value)
-    };
-    let (_, output) = read_query_with(
-        "get-childitem",
-        args,
-        &[],
-        context,
-        &mut budget,
-        Some(&mut visit),
-    )?;
-    Ok(output)
+        let (entries, bytes) = query.directory_entries(path, depth)?;
+        self.visited = query.visited;
+        self.collator = query.collator;
+        self.errors = query.output.errors.into_iter();
+        self.error_bytes = self.budget.retained - before - bytes - frame_bytes;
+        self.frames.push(DirectoryFrame {
+            entries,
+            bytes: bytes + frame_bytes,
+            depth,
+            output: 0,
+            recurse: None,
+        });
+        Ok(())
+    }
+
+    fn entry(
+        &mut self,
+        path: &Path,
+        metadata: &Metadata,
+        context: &Context,
+    ) -> Result<EntryEvent, EngineError> {
+        context.check_cancelled()?;
+        let before = self.budget.retained;
+        reserve_listing_result(path, &self.args, &mut self.budget)?;
+        let name =
+            if recursive(&self.args) && path != self.root {
+                path_text(path.strip_prefix(&self.root).map_err(|_| {
+                    EngineError::new("filesystem result escaped its enumeration root")
+                })?)?
+            } else {
+                file_name(path)?
+            };
+        self.budget.reserve(name.len())?;
+        self.result_bytes = self.budget.retained - before;
+        Ok(EntryEvent::Entry(Entry {
+            path: path.into(),
+            metadata: metadata.clone(),
+            key: Vec::new(),
+            name: name.into(),
+            order: 0,
+        }))
+    }
+
+    fn next_entry(&mut self, context: &Context) -> Result<Option<EntryEvent>, EngineError> {
+        context.check_cancelled()?;
+        self.budget.retained -= std::mem::take(&mut self.result_bytes);
+        if let Some(path) = self.initial.take() {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if is_directory(&metadata) => {
+                    if is_link(&metadata) {
+                        return Err(EngineError::new(
+                            "enumeration of a reparse-point root requires pwsh",
+                        ));
+                    }
+                    self.load_directory(&path, 0, context)?;
+                }
+                Ok(metadata) if selected(&metadata, &self.args, &path) => {
+                    return self.entry(&path, &metadata, context).map(Some);
+                }
+                Ok(_) => return Ok(None),
+                Err(error) => {
+                    let mut output = CommandOutput::default();
+                    let before = self.budget.retained;
+                    listing_error(&mut output, &path, error, context, &mut self.budget)?;
+                    self.error_bytes = self.budget.retained - before;
+                    self.errors = output.errors.into_iter();
+                }
+            }
+        }
+        loop {
+            context.check_cancelled()?;
+            if let Some(error) = self.errors.next() {
+                return Ok(Some(EntryEvent::Error(error)));
+            }
+            self.budget.retained -= std::mem::take(&mut self.error_bytes);
+            let Some(frame) = self.frames.last_mut() else {
+                return Ok(None);
+            };
+            if frame.output < frame.entries.len() {
+                let entry = &frame.entries[frame.output];
+                frame.output += 1;
+                if selected(&entry.metadata, &self.args, &entry.path)
+                    && self
+                        .filter
+                        .as_ref()
+                        .map(|filter| filter.matches(file_name(&entry.path)?))
+                        .transpose()?
+                        .unwrap_or(true)
+                {
+                    let path = entry.path.clone();
+                    let metadata = entry.metadata.clone();
+                    return self.entry(&path, &metadata, context).map(Some);
+                }
+                continue;
+            }
+            if descend(&self.args, frame.depth) {
+                let cursor = frame.recurse.get_or_insert_with(|| {
+                    if !self.args.flag("name") {
+                        frame.entries.sort_by_key(|entry| entry.order);
+                    }
+                    0
+                });
+                if let Some(entry) = frame.entries.get(*cursor) {
+                    *cursor += 1;
+                    if is_directory(&entry.metadata) && !is_link(&entry.metadata) {
+                        let path = entry.path.clone();
+                        let depth = frame.depth + 1;
+                        self.load_directory(&path, depth, context)?;
+                    }
+                    continue;
+                }
+            }
+            let frame = self.frames.pop().expect("active directory frame");
+            let bytes = frame.bytes;
+            drop(frame);
+            self.budget.retained -= bytes;
+        }
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        context: &Context,
+    ) -> Result<Option<ChildItemEvent>, EngineError> {
+        self.next_entry(context)?
+            .map(|event| {
+                Ok(match event {
+                    EntryEvent::Error(message) => ChildItemEvent::Error(message),
+                    EntryEvent::Entry(entry) => ChildItemEvent::Value(if self.args.flag("name") {
+                        Value::String(entry.name)
+                    } else {
+                        item_record(&entry.path, &entry.metadata)?
+                    }),
+                })
+            })
+            .transpose()
+    }
 }
 
 fn validate_display_metadata(metadata: &Metadata) -> Result<(), Unsupported> {
@@ -937,7 +1176,6 @@ fn resolve_location(
         context,
         budget,
         collator: Some(listing_profile(context)?),
-        emit: None,
         filter: None,
         include: Vec::new(),
         exclude: Vec::new(),
@@ -1496,8 +1734,6 @@ fn read_source(
     })
 }
 
-type EntryVisitor<'a> = &'a mut dyn FnMut(&Entry) -> Result<(), EngineError>;
-
 struct ReadQuery<'a> {
     args: &'a BoundArgs,
     context: &'a Context,
@@ -1512,7 +1748,6 @@ struct ReadQuery<'a> {
     resolving: bool,
     path_manual: bool,
     normalized_pattern: bool,
-    emit: Option<EntryVisitor<'a>>,
 }
 
 fn read_query(
@@ -1521,17 +1756,6 @@ fn read_query(
     input: &[Value],
     context: &Context,
     budget: &mut ListingBudget,
-) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
-    read_query_with(name, args, input, context, budget, None)
-}
-
-fn read_query_with<'a>(
-    name: &str,
-    args: &'a BoundArgs,
-    input: &[Value],
-    context: &'a Context,
-    budget: &'a mut ListingBudget,
-    emit: Option<EntryVisitor<'a>>,
 ) -> Result<(Vec<Entry>, CommandOutput), EngineError> {
     if name != "get-childitem" {
         path_values(args, input, false)?;
@@ -1577,7 +1801,6 @@ fn read_query_with<'a>(
         resolving: false,
         path_manual: false,
         normalized_pattern: false,
-        emit,
     };
     let mut sources = Vec::new();
     for path in paths {
@@ -1980,23 +2203,15 @@ impl ReadQuery<'_> {
         if self.entries.len() >= self.context.limits.max_values {
             return Err(EngineError::new("filesystem result count limit exceeded"));
         }
-        let retained = self.budget.retained;
         reserve_listing_result(path, self.args, self.budget)?;
         self.budget.reserve(name.len())?;
-        let entry = Entry {
+        self.entries.push(Entry {
             path: path.into(),
             metadata: metadata.clone(),
             key: Vec::new(),
             name,
             order: 0,
-        };
-        if let Some(emit) = &mut self.emit {
-            emit(&entry)?;
-            // The entry and its formatted object are gone before the next row.
-            self.budget.retained = retained;
-        } else {
-            self.entries.push(entry);
-        }
+        });
         Ok(())
     }
 }
@@ -2822,6 +3037,49 @@ impl ReadQuery<'_> {
         pattern: Option<&PathPattern>,
         depth: usize,
     ) -> Result<(), EngineError> {
+        let (mut entries, scratch_bytes) = self.directory_entries(path, depth)?;
+        for entry in &entries {
+            self.context.check_cancelled()?;
+            if self.selected(&entry.metadata, &entry.path) && self.matches(&entry.path, pattern)? {
+                let name = if recursive(self.args) {
+                    path_text(entry.path.strip_prefix(root).map_err(|_| {
+                        EngineError::new("filesystem result escaped its enumeration root")
+                    })?)?
+                } else {
+                    file_name(&entry.path)?
+                };
+                self.retain(&entry.path, &entry.metadata, name.into())?;
+            }
+            if self.manual_objects()
+                && self.descend(depth)
+                && is_directory(&entry.metadata)
+                && !is_link(&entry.metadata)
+            {
+                self.directory(root, &entry.path, pattern, depth + 1)?;
+            }
+        }
+        if self.descend(depth) && !self.manual_objects() {
+            if !self.args.flag("name") {
+                // Provider object recursion visits directories in filesystem
+                // enumeration order; engine -Name recursion uses collated names.
+                entries.sort_by_key(|entry| entry.order);
+            }
+            for entry in &entries {
+                if is_directory(&entry.metadata) && !is_link(&entry.metadata) {
+                    self.directory(root, &entry.path, pattern, depth + 1)?;
+                }
+            }
+        }
+        drop(entries);
+        self.budget.retained -= scratch_bytes;
+        Ok(())
+    }
+
+    fn directory_entries(
+        &mut self,
+        path: &Path,
+        depth: usize,
+    ) -> Result<(Vec<Entry>, usize), EngineError> {
         self.context.check_cancelled()?;
         if depth > self.context.limits.max_depth {
             return Err(EngineError::new(
@@ -2832,7 +3090,7 @@ impl ReadQuery<'_> {
             Ok(iterator) => iterator,
             Err(error) => {
                 listing_error(&mut self.output, path, error, self.context, self.budget)?;
-                return Ok(());
+                return Ok((Vec::new(), 0));
             }
         };
         let mut entries = Vec::new();
@@ -2927,45 +3185,7 @@ impl ReadQuery<'_> {
                 .cmp(&is_directory(&left.metadata))
                 .then_with(|| left.key.cmp(&right.key))
         });
-        for entry in &entries {
-            self.context.check_cancelled()?;
-            if self.selected(&entry.metadata, &entry.path) && self.matches(&entry.path, pattern)? {
-                let name = if recursive(self.args) {
-                    path_text(entry.path.strip_prefix(root).map_err(|_| {
-                        EngineError::new("filesystem result escaped its enumeration root")
-                    })?)?
-                } else {
-                    file_name(&entry.path)?
-                };
-                self.retain(&entry.path, &entry.metadata, name.into())?;
-            }
-            if self.manual_objects()
-                && self.descend(depth)
-                && is_directory(&entry.metadata)
-                && !is_link(&entry.metadata)
-            {
-                self.directory(root, &entry.path, pattern, depth + 1)?;
-            }
-        }
-        if self.descend(depth) && !self.manual_objects() {
-            if !self.args.flag("name") {
-                // Provider object recursion visits directories in filesystem
-                // enumeration order; engine -Name recursion uses collated names.
-                entries.sort_by_key(|entry| entry.order);
-            }
-            for entry in &entries {
-                if is_directory(&entry.metadata) && !is_link(&entry.metadata) {
-                    self.directory(root, &entry.path, pattern, depth + 1)?;
-                }
-            }
-        }
-        if self.emit.is_some() {
-            // Ancestor directory buffers remain charged while descending;
-            // only this directory's dropped buffers and sort keys are released.
-            drop(entries);
-            self.budget.retained -= scratch_bytes;
-        }
-        Ok(())
+        Ok((entries, scratch_bytes))
     }
 }
 
@@ -4167,11 +4387,13 @@ mod tests {
             .contains("retained-byte"));
         assert!(validate_stream_display(&command, &context).unwrap());
         let mut actual = Vec::new();
-        display(&args, &context, &mut |value| {
-            actual.push(value);
-            Ok(())
-        })
-        .unwrap();
+        let mut source = ChildItemSource::new(args, &context).unwrap();
+        while let Some(event) = source.next(&context).unwrap() {
+            match event {
+                ChildItemEvent::Value(value) => actual.push(value),
+                ChildItemEvent::Error(error) => panic!("{error}"),
+            }
+        }
         for property in ["Name", "FullName", "PSIsContainer"] {
             assert_eq!(
                 actual
@@ -4219,6 +4441,92 @@ mod tests {
             .unwrap_err()
             .reason
             .contains("depth"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn childitem_source_pulls_one_sorted_directory_before_descending_and_checks_cancellation() {
+        let fixture = Fixture::new();
+        for directory in ["b", "a"] {
+            let path = fixture.0.join(directory);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("leaf.txt"), b"payload").unwrap();
+        }
+        let context = fixture.context();
+        let mut source =
+            ChildItemSource::new(arguments(".", &[("recurse", Value::Bool(true))]), &context)
+                .unwrap();
+        for name in ["a", "b"] {
+            let Some(ChildItemEvent::Value(value)) = source.next(&context).unwrap() else {
+                panic!()
+            };
+            assert_eq!(value.property("Name"), Some(&Value::String(name.into())));
+            assert_eq!(
+                source.visited, 2,
+                "consumer has not requested any child directory yet"
+            );
+            assert_eq!(source.frames.len(), 1);
+        }
+        fs::remove_dir_all(fixture.0.join("a")).unwrap();
+        let mut errors = 0;
+        let mut leaves = 0;
+        while let Some(event) = source.next(&context).unwrap() {
+            match event {
+                ChildItemEvent::Value(value) => {
+                    assert_eq!(
+                        value.property("Name"),
+                        Some(&Value::String("leaf.txt".into()))
+                    );
+                    leaves += 1;
+                }
+                ChildItemEvent::Error(message) => {
+                    assert!(message.contains("\\a:"), "{message}");
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!((leaves, errors, source.visited), (1, 1, 3));
+        assert!(source.frames.is_empty());
+        let visited = source.visited;
+        context.cancelled.store(true, Ordering::Relaxed);
+        assert!(source
+            .next(&context)
+            .err()
+            .unwrap()
+            .message
+            .contains("cancel"));
+        assert_eq!(source.visited, visited);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn childitem_source_rechecks_queued_directories_before_following_replacements() {
+        let fixture = Fixture::new();
+        let child = fixture.0.join("child");
+        fs::create_dir(&child).unwrap();
+        let context = fixture.context();
+        let mut source =
+            ChildItemSource::new(arguments(".", &[("recurse", Value::Bool(true))]), &context)
+                .unwrap();
+        assert!(matches!(
+            source.next(&context).unwrap(),
+            Some(ChildItemEvent::Value(_))
+        ));
+        fs::remove_dir(&child).unwrap();
+        match std::os::windows::fs::symlink_dir(&fixture.0, &child) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                eprintln!("owned link fixture requires Developer Mode/privilege: {error}");
+                return;
+            }
+            Err(error) => panic!("cannot create owned link fixture: {error}"),
+        }
+        let error = source.next(&context).err().unwrap();
+        assert!(error.message.contains("reparse-point"), "{error}");
+        assert_eq!(
+            source.visited, 1,
+            "must not enumerate a replacement link or cycle"
+        );
     }
 
     #[cfg(windows)]

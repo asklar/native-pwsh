@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 //! Executes the admitted subset without fallback or replay. Compatible transform
-//! tails pull Get-Content lines on demand or traverse a bounded source batch,
+//! tails pull filesystem objects/Get-Content lines on demand or traverse a bounded source batch,
 //! delivering one object's bounded output before requesting the next object.
 //! Host messages bypass pending object-table formatting without becoming data.
 //! Resource budgets count cumulative work, including intermediate object copies.
+//! Filesystem streaming releases drained per-input byte reservations while
+//! retaining charges for callback-owned state and all cumulative work/output.
 //! Numeric aggregation uses bounded finite Double statistics; display is delegated to the
 //! per-invocation formatter without changing internal pipeline values.
 
@@ -358,6 +360,7 @@ enum StreamSource {
     Buffered(Run),
     Lines(crate::intrinsics::content::LineSource),
     Native(crate::process::pipeline::NativeLines),
+    FileSystem(crate::intrinsics::filesystem::ChildItemSource),
 }
 
 struct Evaluator<'a> {
@@ -437,6 +440,26 @@ impl Evaluator<'_> {
     fn account(&mut self, value: &Value) -> Result<(), EngineError> {
         let (count, bytes) = size(value, self.context.limits.max_depth)?;
         self.reserve(count, bytes)
+    }
+
+    fn stream_retained_bytes(&self) -> Result<usize, EngineError> {
+        let mut bytes = 0usize;
+        for (name, value) in &self.locals {
+            let (_, retained) = size(value, self.context.limits.max_depth)?;
+            bytes = bytes
+                .checked_add(name.len())
+                .and_then(|bytes| bytes.checked_add(retained))
+                .ok_or_else(|| EngineError::new("stream retained byte size overflow"))?;
+        }
+        for (name, value) in &self.context.environment {
+            bytes = name
+                .len()
+                .checked_add(value.len())
+                .and_then(|length| length.checked_mul(4))
+                .and_then(|length| bytes.checked_add(length))
+                .ok_or_else(|| EngineError::new("stream environment byte size overflow"))?;
+        }
+        Ok(bytes)
     }
 
     fn reserve(&mut self, count: usize, bytes: usize) -> Result<(), EngineError> {
@@ -1421,59 +1444,21 @@ impl Evaluator<'_> {
                         if index == 0
                             && name == "get-childitem"
                             && !capture
-                            && pipeline.stages.len() == 1
+                            && (pipeline.stages.len() == 1 || has_streaming_tail(pipeline))
                             && pipeline.redirections.is_empty()
-                            && crate::intrinsics::filesystem::stream_display_eligible(&args)
+                            && crate::intrinsics::filesystem::stream_source_eligible(&args)
                         {
-                            let context = &*self.context;
-                            let steps = &mut self.steps;
-                            let output = &mut *self.output;
-                            let session = &mut self.output_session;
-                            let values = self.values;
-                            let value_bytes = self.value_bytes;
-                            let result = crate::intrinsics::filesystem::display(
-                                &args,
-                                context,
-                                &mut |value| {
-                                    context.check_cancelled()?;
-                                    *steps = steps
-                                        .checked_add(1)
-                                        .filter(|steps| *steps <= context.limits.max_steps)
-                                        .ok_or_else(|| {
-                                            EngineError::new("execution step limit exceeded")
-                                        })?;
-                                    let (count, bytes) = size(&value, context.limits.max_depth)?;
-                                    if count > context.limits.max_values.saturating_sub(values)
-                                        || bytes
-                                            > context
-                                                .limits
-                                                .max_output_bytes
-                                                .saturating_sub(value_bytes)
-                                    {
-                                        return Err(EngineError::new(
-                                            "filesystem display value limit exceeded",
-                                        ));
-                                    }
-                                    sink.write_structured_chunk(
-                                        std::slice::from_ref(&value),
-                                        &[],
-                                        session,
-                                        output,
-                                    )
-                                },
+                            let source = crate::intrinsics::filesystem::ChildItemSource::new(
+                                args,
+                                self.context,
                             )?;
-                            self.success = result.errors.is_empty();
-                            let mut errors = Vec::new();
-                            for message in result.errors {
-                                errors.push(self.error_record("Get-ChildItem", message, false)?);
-                            }
-                            sink.write_structured_output(
-                                &[],
-                                &errors,
-                                &mut self.output_session,
-                                self.output,
-                            )?;
-                            return Ok(Run::default());
+                            return self.stream_tail(
+                                pipeline,
+                                StreamSource::FileSystem(source),
+                                sink,
+                                capture,
+                                true,
+                            );
                         }
                         if index == 0
                             && name == "get-content"
@@ -1736,10 +1721,16 @@ impl Evaluator<'_> {
             stages.push((name, args, first));
         }
         let mut result = Run::default();
-        let (mut source, mut lines, mut native) = match source {
-            StreamSource::Buffered(source) => (source, None, None),
-            StreamSource::Lines(lines) => (Run::default(), Some(lines), None),
-            StreamSource::Native(native) => (Run::default(), None, Some(native)),
+        let ephemeral = if matches!(&source, StreamSource::FileSystem(_)) && !capture {
+            Some((self.value_bytes, self.stream_retained_bytes()?))
+        } else {
+            None
+        };
+        let (mut source, mut lines, mut native, mut filesystem) = match source {
+            StreamSource::Buffered(source) => (source, None, None, None),
+            StreamSource::Lines(lines) => (Run::default(), Some(lines), None, None),
+            StreamSource::Native(native) => (Run::default(), None, Some(native), None),
+            StreamSource::FileSystem(source) => (Run::default(), None, None, Some(source)),
         };
         if capture {
             result.errors = std::mem::take(&mut source.errors);
@@ -1754,6 +1745,48 @@ impl Evaluator<'_> {
             let index = pending.len() - 1;
             let Some(item) = pending[index].next() else {
                 if index == 0 {
+                    if let Some((base, retained)) = ephemeral {
+                        // All frames for the preceding input have drained. Only
+                        // callback-retained state survives; work/output counters
+                        // remain cumulative and are never reset here.
+                        let growth = self.stream_retained_bytes()?.saturating_sub(retained);
+                        self.value_bytes = base
+                            .checked_add(growth)
+                            .filter(|bytes| *bytes <= self.context.limits.max_output_bytes)
+                            .ok_or_else(|| {
+                                EngineError::new("stream retained byte limit exceeded")
+                            })?;
+                    }
+                    if let Some(reader) = &mut filesystem {
+                        use crate::intrinsics::filesystem::ChildItemEvent;
+                        match reader.next(self.context)? {
+                            Some(ChildItemEvent::Value(value)) => {
+                                self.account(&value)?;
+                                pending[0] = vec![value].into_iter();
+                                continue;
+                            }
+                            Some(ChildItemEvent::Error(message)) => {
+                                success = false;
+                                let stop = reader.error_action_stop()
+                                    || matches!(self.locals.get("erroractionpreference"),
+                                        Some(Value::String(action)) if action.eq_ignore_ascii_case("Stop"));
+                                let error = self.error_record("Get-ChildItem", message, stop)?;
+                                if stop {
+                                    result.flow = Flow::Stop(error);
+                                    break;
+                                }
+                                self.stream_chunk(
+                                    &mut sink,
+                                    capture,
+                                    Vec::new(),
+                                    vec![error],
+                                    &mut result,
+                                )?;
+                                continue;
+                            }
+                            None => filesystem = None,
+                        }
+                    }
                     if let Some(reader) = &mut native {
                         use crate::process::pipeline::LineEvent;
                         match reader.next(self.context)? {
@@ -1832,6 +1865,7 @@ impl Evaluator<'_> {
                         }
                     }
                     lines = None;
+                    filesystem = None;
                 }
                 pending.pop();
                 continue;
@@ -1903,6 +1937,7 @@ impl Evaluator<'_> {
                     }
                 }
                 lines = None;
+                filesystem = None;
                 for frame in &mut pending {
                     *frame = Vec::new().into_iter();
                 }
@@ -4923,6 +4958,35 @@ mod tests {
             values: 0,
             value_bytes: 0,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filesystem_stream_reclaims_transients_but_not_callback_retained_objects() {
+        let mut context = context();
+        for directory in 0..16 {
+            let path = context.cwd.join(format!("directory-{directory:02}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..4 {
+                std::fs::write(path.join(format!("file-{file}.txt")), b"x").unwrap();
+            }
+        }
+        context.limits.max_output_bytes = 64 * 1024;
+        // Exercise the runtime ownership boundary even though the frontend
+        // currently rejects binding-mutating callbacks for a separate reason.
+        let script =
+            crate::frontend::parse("$kept=@(); gci -recurse | ForEach-Object { $kept += $_ }")
+                .unwrap();
+        let mut state = ExecutionState::default();
+        let mut output = CapturedOutput::default();
+        let error = execute_stateful(&script, &mut context, &mut output, &mut state).unwrap_err();
+        assert!(error.message.contains("byte limit"), "{error}");
+        let Value::Array(kept) = &state.locals["kept"] else {
+            panic!()
+        };
+        assert!(!kept.is_empty() && kept.len() < 80);
+        assert!(output.stdout.is_empty());
+        assert!(!state.success);
     }
 
     #[test]

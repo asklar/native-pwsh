@@ -574,3 +574,216 @@ fn recursive_display_keeps_the_total_output_quota_despite_releasing_objects() {
     assert!(output.stdout.len() + output.stderr.len() <= session.context.limits.max_output_bytes);
     assert_eq!(submit(&mut session, "$x").trim(), "7");
 }
+
+#[cfg(windows)]
+#[test]
+fn recursive_object_pipeline_streams_the_reported_length_predicate_and_preserves_types() {
+    let fixture = listing_fixture();
+    for directory in 0..16 {
+        std::fs::write(
+            fixture
+                .path()
+                .join(format!("directory-{directory:02}"))
+                .join("file-0.txt"),
+            vec![b'x'; 4001],
+        )
+        .unwrap();
+    }
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    let oracle = native_pwsh::process::resolve_fallback(
+        &session.context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    for source in [
+        "gci -recurse | where-object -Property Length -gt 3000",
+        "gci -recurse | where-object -Property Length -gt 3000 | Select-Object -ExpandProperty FullName",
+        "gci -recurse | Where-Object { $_.Length -gt 3000 } | ForEach-Object { $_.Length }",
+        "gci -recurse | Where-Object { $_.Length -gt 3000 } | Select-Object Name,Length",
+        "gci -recurse | Where-Object -Property Length -gt 3000 | ForEach-Object { $_.Name } | Select-Object -First 2",
+        "gci -recurse | Where-Object Name -eq file-0.txt | Select-Object -First 2",
+        "gci -recurse -Name | Where-Object { $true } | Select-Object -First 4",
+    ] {
+        let actual = submit(&mut session, source);
+        assert!(!actual.is_empty(), "{source}");
+        let expected = Command::new(&oracle)
+            .current_dir(fixture.path()).envs(&session.context.environment)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", source])
+            .output().unwrap();
+        assert_eq!(expected.status.code(), Some(0), "{expected:?}");
+        assert!(expected.stderr.is_empty(), "{expected:?}");
+        assert_eq!(actual.as_bytes(), expected.stdout, "{source}");
+    }
+    for source in [
+        "$all = @(gci -recurse | where-object -Property Length -gt 3000)",
+        "gci -recurse | Sort-Object Name",
+    ] {
+        let mut output = CapturedOutput::default();
+        let error = session.execute(source, &mut output).unwrap_err();
+        assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("retained-byte"), "{error}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_object_pipeline_observes_runtime_changes_and_positive_first_stops_pulls() {
+    struct RemoveLater {
+        later: Option<std::path::PathBuf>,
+        fail: bool,
+        output: CapturedOutput,
+    }
+    impl Output for RemoveLater {
+        fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if stream == Stream::Output && !bytes.is_empty() {
+                if let Some(path) = self.later.take() {
+                    std::fs::remove_dir_all(path)?;
+                    if self.fail {
+                        return Err(EngineError::new("owned pipeline sink failure"));
+                    }
+                }
+            }
+            self.output.write(stream, bytes)
+        }
+    }
+    for first in ["", " | Select-Object -First 1", " | Select-Object -First 0"] {
+        let fixture = listing_fixture();
+        let mut session = session(&fixture);
+        session.context.limits.max_output_bytes = 64 * 1024;
+        // Emit the first directory before runtime traversal reaches its children.
+        // The last directory then disappears after preflight but before its pull.
+        let mut output = RemoveLater {
+            later: Some(fixture.path().join("directory-15")),
+            fail: false,
+            output: CapturedOutput::default(),
+        };
+        let source = if first.ends_with("0") {
+            // First 0 emits nothing but must still execute the upstream callback.
+            "gci -recurse | Where-Object { $true } | Select-Object -First 0"
+        } else {
+            &format!("gci -recurse | Where-Object {{ $true }}{first}")
+        };
+        if first.ends_with("0") {
+            // A missing root after planning proves First 0 does not skip the
+            // producer just because the consumer will emit no values.
+            let plan = native_pwsh::plan(source, &session.context).unwrap();
+            let moved = fixture.path().with_extension("drain");
+            std::fs::rename(fixture.path(), &moved).unwrap();
+            let result = native_pwsh::execute(plan, &mut session.context, &mut output);
+            std::fs::rename(moved, fixture.path()).unwrap();
+            assert_eq!(result.unwrap().exit_code, 1);
+            assert!(!output.output.stderr.is_empty());
+        } else {
+            let completion = session.execute(source, &mut output).unwrap();
+            assert!(
+                output.later.is_none(),
+                "sink must run while the source is active"
+            );
+            let expected = if first.is_empty() { 1 } else { 0 };
+            assert_eq!(completion.completion.exit_code, expected, "{first}");
+            let errors = String::from_utf8(output.output.stderr).unwrap();
+            assert_eq!(
+                errors.matches("Get-ChildItem:").count(),
+                expected as usize,
+                "{first}"
+            );
+        }
+    }
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    let later = fixture.path().join("directory-15");
+    let mut output = RemoveLater {
+        later: Some(later.clone()),
+        fail: true,
+        output: CapturedOutput::default(),
+    };
+    let error = session
+        .execute(
+            "$x=7; gci -recurse | Where-Object { $true }; $x=8",
+            &mut output,
+        )
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Execution(_)), "{error}");
+    assert!(
+        error.to_string().contains("owned pipeline sink failure"),
+        "{error}"
+    );
+    assert!(!later.exists());
+    assert!(
+        output.output.stderr.is_empty(),
+        "failed sink must stop later directory pulls"
+    );
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+}
+
+#[cfg(windows)]
+#[test]
+fn recursive_object_pipeline_preflight_cancellation_and_callback_retention_remain_bounded() {
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.limits.max_output_bytes = 64 * 1024;
+    submit(&mut session, "$x=7");
+    let mut output = CapturedOutput::default();
+    let error = session.execute(
+        "$x=9; gci -recurse | Where-Object -Property Length -gt 3000; [Unsupported.Type]::Call()",
+        &mut output,
+    ).unwrap_err();
+    assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+    assert!(!error.to_string().contains("retained-byte"), "{error}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+
+    struct Cancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Output for Cancel {
+        fn write(&mut self, _: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+            if !bytes.is_empty() {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+    let mut cancelled = Cancel(session.context.cancelled.clone());
+    let error = session.execute(
+        "$x=7; gci -recurse | Where-Object { $true } | Select-Object -ExpandProperty Name; $x=8",
+        &mut cancelled,
+    ).unwrap_err();
+    assert!(matches!(error, SessionError::Execution(_)), "{error}");
+    session
+        .context
+        .cancelled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+
+    // Streaming does not widen callback eligibility or make retained state an
+    // unaccounted escape from the existing capture/iteration proof boundary.
+    let error = session
+        .execute(
+            "$last=$null; gci -recurse | ForEach-Object { $last=$_ }",
+            &mut output,
+        )
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("mutate bindings"), "{error}");
+}
+
+#[test]
+fn filesystem_producer_gate_preserves_environment_provider_streaming_tail_dispatch() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    let mut session = session(&fixture);
+    session.context.set_env(
+        "NATIVE_PWSH_PIPELINE_PROVIDER",
+        Some("environment-value".into()),
+    );
+    assert_eq!(
+        submit(
+            &mut session,
+            "gci env:/ | Where-Object -Property Name -eq NATIVE_PWSH_PIPELINE_PROVIDER | Select-Object -ExpandProperty Value",
+        ).trim(),
+        "environment-value"
+    );
+}
