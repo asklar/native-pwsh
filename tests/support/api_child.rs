@@ -36,6 +36,28 @@ fn main() {
                 }
             }
             "record"=>{let mut bytes=Vec::new();std::io::stdin().read_to_end(&mut bytes).unwrap();std::fs::write(root.join("received-bytes"),bytes).unwrap();}
+            "duplex"=>{
+                std::io::stdout().write_all(&std::fs::read(root.join("emit-bytes")).unwrap()).unwrap();
+                std::io::stdout().flush().unwrap();
+                let mut bytes=Vec::new();
+                std::io::stdin().read_to_end(&mut bytes).unwrap();
+                std::fs::write(root.join("received-bytes"),bytes).unwrap();
+            }
+            "witness"=>{
+                let mut first=[0u8;1];
+                std::io::stdin().read_exact(&mut first).unwrap();
+                std::fs::write(root.join("first-input"),b"ready").unwrap();
+                std::io::stdout().write_all(b"!").unwrap();
+                std::io::stdout().flush().unwrap();
+                let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+                while !root.join("input-ack").exists() {
+                    assert!(std::time::Instant::now()<deadline,"input acknowledgement timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let mut bytes=first.to_vec();
+                std::io::stdin().read_to_end(&mut bytes).unwrap();
+                std::fs::write(root.join("received-bytes"),bytes).unwrap();
+            }
             "delayed-lines"=>{
                 std::io::stdout().write_all(b"first\r\n").unwrap();
                 std::io::stdout().flush().unwrap();

@@ -16,6 +16,27 @@ enum Destination {
     Null,
 }
 
+struct NativeDestination {
+    process: crate::process::pipeline::NativePipeline,
+    context: Context,
+    completion: Option<crate::process::pipeline::Completion>,
+}
+
+struct NativeOutput<'a> {
+    output: &'a mut dyn Output,
+    streaming: bool,
+}
+
+impl Output for NativeOutput<'_> {
+    fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+        if self.streaming {
+            self.output.write_streamed(stream, bytes)
+        } else {
+            self.output.write(stream, bytes)
+        }
+    }
+}
+
 /// Open destinations before invoking a command, not after collecting its output.
 pub struct PreparedSink {
     streaming: bool,
@@ -26,6 +47,7 @@ pub struct PreparedSink {
     profile: RenderingProfile,
     cwd: String,
     file_session: Option<OutputSession>,
+    native: Option<NativeDestination>,
 }
 
 pub fn prepare(
@@ -64,6 +86,7 @@ pub fn prepare(
             .ok_or_else(|| EngineError::new("Non-Unicode rendering cwd is unsupported"))?
             .into(),
         file_session: None,
+        native: None,
     };
     for redirection in redirections {
         let index = stream_index(redirection.stream)?;
@@ -98,6 +121,25 @@ pub fn prepare(
     Ok(sink)
 }
 
+pub(crate) fn prepare_native(
+    commands: &[crate::process::pipeline::Invocation],
+    context: &Context,
+) -> Result<PreparedSink, EngineError> {
+    let mut sink = prepare(&[], context)?;
+    let process = crate::process::pipeline::NativePipeline::start_stream(
+        commands,
+        context,
+        context.native_console,
+    )?;
+    sink.file_session = Some(OutputSession::plain(context));
+    sink.native = Some(NativeDestination {
+        process,
+        context: context.clone(),
+        completion: None,
+    });
+    Ok(sink)
+}
+
 fn checked_path(path: &std::path::Path, context: &Context) -> Result<PathBuf, EngineError> {
     let text = path
         .to_str()
@@ -118,6 +160,16 @@ fn stream_index(stream: u8) -> Result<usize, EngineError> {
 impl PreparedSink {
     pub(crate) fn enable_streaming(&mut self) {
         self.streaming = true;
+        if let Some(native) = &mut self.native {
+            native.process.enable_streaming();
+            if let Some(session) = &mut self.file_session {
+                session.set_streaming(true);
+            }
+        }
+    }
+
+    pub(crate) fn native_completion(&self) -> Option<crate::process::pipeline::Completion> {
+        self.native.as_ref().and_then(|native| native.completion)
     }
 
     pub fn write_structured_output(
@@ -271,6 +323,26 @@ impl PreparedSink {
             if bytes.len() > self.max_bytes {
                 return Err(EngineError::new("Output chunk byte limit exceeded"));
             }
+        } else {
+            self.written = self
+                .written
+                .checked_add(bytes.len())
+                .filter(|size| *size <= self.max_bytes)
+                .ok_or_else(|| EngineError::new("Output byte limit exceeded"))?;
+        }
+        if stream == Stream::Output {
+            if let Some(native) = &mut self.native {
+                return native.process.write_input(
+                    bytes,
+                    &native.context,
+                    &mut NativeOutput {
+                        output,
+                        streaming: self.streaming,
+                    },
+                );
+            }
+        }
+        if self.streaming {
             return match self.destinations[if stream == Stream::Output { 0 } else { 1 }] {
                 Destination::Console(stream) => output.write_streamed(stream, bytes),
                 _ => Err(EngineError::new(
@@ -278,11 +350,6 @@ impl PreparedSink {
                 )),
             };
         }
-        self.written = self
-            .written
-            .checked_add(bytes.len())
-            .filter(|size| *size <= self.max_bytes)
-            .ok_or_else(|| EngineError::new("Output byte limit exceeded"))?;
         let index = if stream == Stream::Output { 0 } else { 1 };
         match self.destinations[index] {
             Destination::Console(stream) => output.write(stream, bytes),
@@ -299,20 +366,27 @@ impl PreparedSink {
         output: &mut dyn Output,
     ) -> Result<(), EngineError> {
         session.set_cwd(&self.cwd);
-        let bytes = match self.destinations[0] {
-            Destination::Console(_) => {
-                self.write_host_values(values, session, output)?;
-                Vec::new()
-            }
-            Destination::File(_) | Destination::Null => {
-                let plain = self.file_session.get_or_insert_with(|| {
-                    OutputSession::for_file(
-                        self.profile,
-                        self.cwd.clone(),
-                        self.max_bytes.saturating_sub(self.written),
-                    )
-                });
-                plain.render(values)?
+        let bytes = if self.native.is_some() {
+            self.file_session
+                .as_mut()
+                .ok_or_else(|| EngineError::new("native input formatter is closed"))?
+                .render(values)?
+        } else {
+            match self.destinations[0] {
+                Destination::Console(_) => {
+                    self.write_host_values(values, session, output)?;
+                    Vec::new()
+                }
+                Destination::File(_) | Destination::Null => {
+                    let plain = self.file_session.get_or_insert_with(|| {
+                        OutputSession::for_file(
+                            self.profile,
+                            self.cwd.clone(),
+                            self.max_bytes.saturating_sub(self.written),
+                        )
+                    });
+                    plain.render(values)?
+                }
             }
         };
         let mut error_bytes = Vec::new();
@@ -325,8 +399,9 @@ impl PreparedSink {
             bounded_extend(&mut error_bytes, error.as_bytes(), self.max_bytes)?;
             bounded_extend(&mut error_bytes, NEWLINE.as_bytes(), self.max_bytes)?;
         }
-        if bytes.len().saturating_add(error_bytes.len())
-            > self.max_bytes.saturating_sub(self.written)
+        if !self.streaming
+            && bytes.len().saturating_add(error_bytes.len())
+                > self.max_bytes.saturating_sub(self.written)
         {
             return Err(EngineError::new("Output byte limit exceeded"));
         }
@@ -337,6 +412,19 @@ impl PreparedSink {
     pub(crate) fn finish(&mut self, output: &mut dyn Output) -> Result<(), EngineError> {
         if let Some(mut session) = self.file_session.take() {
             self.write(Stream::Output, &session.finish_bytes()?, output)?;
+        }
+        if let Some(native) = &mut self.native {
+            if native.completion.is_none() {
+                native.process.close_input();
+                let mut output = NativeOutput {
+                    output,
+                    streaming: self.streaming,
+                };
+                while let Some(chunk) = native.process.next(&native.context)? {
+                    output.write(chunk.stream, &chunk.bytes)?;
+                }
+                native.completion = Some(native.process.finish(&native.context)?);
+            }
         }
         Ok(())
     }
@@ -390,6 +478,31 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    #[cfg(windows)]
+    fn native_input_preserves_finite_embedding_output_budget() {
+        let fixture = Fixture::new();
+        let mut context = fixture.context();
+        context.limits.max_output_bytes = 16;
+        let mut sink = prepare_native(
+            &[crate::process::pipeline::Invocation {
+                name: "more.com".into(),
+                arguments: Vec::new(),
+            }],
+            &context,
+        )
+        .unwrap();
+        let mut output = crate::model::CapturedOutput::default();
+        sink.write(Stream::Output, b"12345678\n", &mut output)
+            .unwrap();
+        assert_eq!(
+            sink.write(Stream::Output, b"12345678\n", &mut output)
+                .unwrap_err()
+                .message,
+            "Output byte limit exceeded"
+        );
+    }
 
     impl PreparedSink {
         fn write_output(

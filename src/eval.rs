@@ -119,6 +119,10 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
 // Binding these arguments cannot observe mutations made by another callback.
 // Other tails retain the bounded batch path, not a second execution attempt.
 pub(crate) fn has_streaming_tail(pipeline: &Pipeline) -> bool {
+    has_streaming_stages(&pipeline.stages)
+}
+
+pub(crate) fn has_streaming_stages(stages: &[Stage]) -> bool {
     fn fixed(expression: &Expr) -> bool {
         match expression {
             Expr::Literal(_) | Expr::Block(_) => true,
@@ -126,8 +130,8 @@ pub(crate) fn has_streaming_tail(pipeline: &Pipeline) -> bool {
             _ => false,
         }
     }
-    pipeline.stages.len() > 1
-        && pipeline.stages[1..].iter().all(|stage| {
+    stages.len() > 1
+        && stages[1..].iter().all(|stage| {
             matches!(stage, Stage::Command(command)
             if matches!(crate::intrinsics::canonical(&command.name).as_str(),
                 "where-object" | "foreach-object" | "select-object")
@@ -1399,7 +1403,65 @@ impl Evaluator<'_> {
         Ok(bound)
     }
 
+    fn native_commands(
+        &mut self,
+        stages: &[Stage],
+        piped: bool,
+    ) -> Result<Vec<crate::process::pipeline::Invocation>, EngineError> {
+        let mut commands = Vec::new();
+        for stage in stages {
+            let Stage::Command(command) = stage else {
+                return Err(EngineError::new("invalid native pipeline stage"));
+            };
+            let mut arguments = Vec::new();
+            for argument in &command.arguments {
+                match argument {
+                    Argument::Positional(expression) => {
+                        for value in enumerate(self.expression(expression)?) {
+                            arguments.push(value.text()?);
+                        }
+                    }
+                    Argument::Named(name, None) => arguments.push(format!("-{name}")),
+                    _ => return Err(EngineError::new("unsupported native pipeline argument")),
+                }
+            }
+            let name = if cfg!(windows)
+                && (piped || !commands.is_empty())
+                && command.name.eq_ignore_ascii_case("more")
+            {
+                "more.com".into()
+            } else {
+                command.name.clone()
+            };
+            commands.push(crate::process::pipeline::Invocation { name, arguments });
+        }
+        Ok(commands)
+    }
+
     fn pipeline(&mut self, pipeline: &Pipeline, capture: bool) -> Result<Run, EngineError> {
+        if !capture && pipeline.redirections.is_empty() {
+            if let Some((start, end)) = native_span(pipeline)? {
+                if start > 0 && end == pipeline.stages.len() {
+                    let commands = self.native_commands(&pipeline.stages[start..end], true)?;
+                    self.flush_output()?;
+                    let sink = crate::sinks::prepare_native(&commands, self.context)?;
+                    let prefix = Pipeline {
+                        stages: pipeline.stages[..start].to_vec(),
+                        redirections: Vec::new(),
+                    };
+                    return self.pipeline_to(&prefix, false, Some(sink));
+                }
+            }
+        }
+        self.pipeline_to(pipeline, capture, None)
+    }
+
+    fn pipeline_to(
+        &mut self,
+        pipeline: &Pipeline,
+        capture: bool,
+        sink: Option<crate::sinks::PreparedSink>,
+    ) -> Result<Run, EngineError> {
         self.step()?;
         let mut redirects = Vec::new();
         for redirection in &pipeline.redirections {
@@ -1420,7 +1482,10 @@ impl Evaluator<'_> {
                 target,
             });
         }
-        let mut sink = crate::sinks::prepare(&redirects, self.context)?;
+        let mut sink = match sink {
+            Some(sink) => sink,
+            None => crate::sinks::prepare(&redirects, self.context)?,
+        };
         let mut run = Run::default();
         let mut upstream_errors = Vec::new();
         let mut pipeline_success = true;
@@ -1569,24 +1634,7 @@ impl Evaluator<'_> {
                         }
                         self.flush_output()?;
                         let input = if index > 0 {
-                            let mut bytes = Vec::new();
-                            for value in &run.values {
-                                let Value::String(value) = value else {
-                                    return Err(EngineError::new(
-                                        "native stdin requires string pipeline values",
-                                    ));
-                                };
-                                crate::sinks::bounded_extend(
-                                    &mut bytes,
-                                    value.as_bytes(),
-                                    self.context.limits.max_output_bytes,
-                                )?;
-                                crate::sinks::bounded_extend(
-                                    &mut bytes,
-                                    crate::sinks::NEWLINE.as_bytes(),
-                                    self.context.limits.max_output_bytes,
-                                )?;
-                            }
+                            let bytes = crate::formatter::native_input(&run.values, self.context)?;
                             self.reserve(0, bytes.len())?;
                             Some(bytes)
                         } else {
@@ -1729,6 +1777,10 @@ impl Evaluator<'_> {
             )?;
             run.values.clear();
             run.errors.clear();
+        }
+        if let Some(completion) = sink.native_completion() {
+            self.last_exit = Some(completion.last_exit);
+            self.success &= completion.success;
         }
         Ok(run)
     }
@@ -2038,6 +2090,10 @@ impl Evaluator<'_> {
             pending.push(std::mem::take(&mut output.values).into_iter());
         }
         sink.finish(self.output)?;
+        if let Some(completion) = sink.native_completion() {
+            self.last_exit = Some(completion.last_exit);
+            success &= completion.success;
+        }
         self.success = success;
         Ok(result)
     }
@@ -2051,52 +2107,11 @@ impl Evaluator<'_> {
         capture: bool,
         success: bool,
     ) -> Result<Run, EngineError> {
-        use crate::process::pipeline::{Invocation, LineEvent, NativeLines, NativePipeline};
+        use crate::process::pipeline::{LineEvent, NativeLines, NativePipeline};
         let (start, end) = (span.start, span.end);
-        let mut commands = Vec::new();
-        for stage in &pipeline.stages[start..end] {
-            let Stage::Command(command) = stage else {
-                return Err(EngineError::new("invalid native pipeline stage"));
-            };
-            let mut arguments = Vec::new();
-            for argument in &command.arguments {
-                match argument {
-                    Argument::Positional(expression) => {
-                        for value in enumerate(self.expression(expression)?) {
-                            arguments.push(value.text()?);
-                        }
-                    }
-                    Argument::Named(name, None) => arguments.push(format!("-{name}")),
-                    _ => return Err(EngineError::new("unsupported native pipeline argument")),
-                }
-            }
-            let name = if cfg!(windows)
-                && (start > 0 || !commands.is_empty())
-                && command.name.eq_ignore_ascii_case("more")
-            {
-                "more.com".into()
-            } else {
-                command.name.clone()
-            };
-            commands.push(Invocation { name, arguments });
-        }
+        let commands = self.native_commands(&pipeline.stages[start..end], start > 0)?;
         let input = if start > 0 {
-            let mut bytes = Vec::new();
-            for value in source.values {
-                let Value::String(value) = value else {
-                    return Err(EngineError::new("native stdin requires string values"));
-                };
-                crate::sinks::bounded_extend(
-                    &mut bytes,
-                    value.as_bytes(),
-                    self.context.limits.max_output_bytes,
-                )?;
-                crate::sinks::bounded_extend(
-                    &mut bytes,
-                    crate::sinks::NEWLINE.as_bytes(),
-                    self.context.limits.max_output_bytes,
-                )?;
-            }
+            let bytes = crate::formatter::native_input(&source.values, self.context)?;
             self.reserve(0, bytes.len())?;
             Some(bytes)
         } else {

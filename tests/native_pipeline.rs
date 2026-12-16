@@ -37,6 +37,221 @@ fn native(executable: &std::path::Path, args: &str) -> String {
 }
 
 #[test]
+fn formatted_objects_feed_native_stdin_like_powershell() {
+    let (fixture, mut context, executable) = pipeline_fixture();
+    let work = fixture.path().join("items");
+    std::fs::create_dir(&work).unwrap();
+    for (name, bytes) in [("alpha.txt", b"alpha".as_slice()), ("beta.txt", b"beta")] {
+        let path = work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_934_245),
+            ))
+            .unwrap();
+    }
+    context.cwd = work.clone();
+    context.shell_filesystem_streaming = true;
+    context.set_env("NPWSH_PIPE_TEXT", Some("environment text".into()));
+    let oracle = native_pwsh::process::resolve_fallback(
+        &context,
+        std::env::var_os("PWSH_TEST_ORACLE")
+            .as_deref()
+            .map(std::path::Path::new),
+    )
+    .unwrap();
+    for producer in [
+        "1,2,3",
+        "$null",
+        "@{Name='hello'}",
+        "gci -File",
+        "gci -recurse | where-object -property Length -lt 3000",
+        "gci -File | Select-Object Name,Length",
+        "& { 'hello'; 42 }",
+        "& { $message='hello'; $message }",
+        "& { $env:NPWSH_PIPE_TEXT }",
+        "& { Write-Host 'host message'; 'hello' }",
+        "& { 'hello'; 'inside' > 'inside.txt' }",
+    ] {
+        let source = format!("{producer} | {}", native(&executable, "record"));
+        let expected = Command::new(&oracle)
+            .current_dir(&work)
+            .envs(&context.environment)
+            .args(["-nop", "-noni", "-Command", &source])
+            .output()
+            .unwrap();
+        assert!(expected.status.success(), "{source}: {expected:?}");
+        let bytes = std::fs::read(fixture.path().join("received-bytes")).unwrap();
+        std::fs::remove_file(fixture.path().join("received-bytes")).unwrap();
+        let mut session = Session::new(context.clone());
+        let mut output = CapturedOutput::default();
+        let completion = session.execute(&source, &mut output).unwrap();
+        assert_eq!(completion.completion.exit_code, 0, "{source}");
+        assert_eq!(output.stdout, expected.stdout, "{source}");
+        assert_eq!(output.stderr, expected.stderr, "{source}");
+        assert_eq!(
+            std::fs::read(fixture.path().join("received-bytes")).unwrap(),
+            bytes,
+            "{source}"
+        );
+    }
+    for source in [
+        "gci -recurse | where-object -property Length -lt 3000 | more",
+        "gci -recurse | where-object -property Length -lt 3000 | more.com",
+        "$lines = gci -File | more.com; $lines",
+        "gci -File | more.com | Select-Object -First 4",
+        "$lines = 1,2,3 | more.com; $lines",
+        "1,2,3 | cmd.exe /d /c exit 7; \"$LASTEXITCODE/$?\"",
+    ] {
+        let expected = Command::new(&oracle)
+            .current_dir(&work)
+            .envs(&context.environment)
+            .args(["-nop", "-noni", "-Command", source])
+            .output()
+            .unwrap();
+        let mut session = Session::new(context.clone());
+        let mut output = CapturedOutput::default();
+        let result = session.execute(source, &mut output).unwrap();
+        assert_eq!(Some(result.completion.exit_code), expected.status.code());
+        assert_eq!(output.stdout, expected.stdout, "{source}");
+        assert_eq!(output.stderr, expected.stderr, "{source}");
+    }
+}
+
+#[test]
+fn formatted_native_input_pumps_output_while_writing_and_aborts_on_sink_failure() {
+    let (fixture, context, executable) = pipeline_fixture();
+    let emitted = vec![b'x'; 2 * 1024 * 1024];
+    std::fs::write(fixture.path().join("emit-bytes"), &emitted).unwrap();
+    let line = "y".repeat(1024);
+    std::fs::write(
+        fixture.path().join("input.txt"),
+        format!("{line}\r\n").repeat(256),
+    )
+    .unwrap();
+    let source = format!(
+        "'once' >> 'trace.txt'; Get-Content input.txt | {}",
+        native(&executable, "duplex")
+    );
+    let (done, receiver) = std::sync::mpsc::channel();
+    let cancelled = context.cancelled.clone();
+    let watchdog = std::thread::spawn(move || {
+        if receiver
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .is_err()
+        {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let mut session = Session::new(context.clone());
+    let mut output = CapturedOutput::default();
+    let result = session.execute(&source, &mut output);
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    result.unwrap();
+    assert_eq!(output.stdout, emitted);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        std::fs::read(fixture.path().join("received-bytes")).unwrap(),
+        std::fs::read(fixture.path().join("input.txt")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+        b"once\r\n"
+    );
+
+    struct Fail;
+    impl native_pwsh::Output for Fail {
+        fn write(
+            &mut self,
+            _: native_pwsh::Stream,
+            bytes: &[u8],
+        ) -> Result<(), native_pwsh::EngineError> {
+            if bytes.is_empty() {
+                Ok(())
+            } else {
+                Err(native_pwsh::EngineError::new("owned test sink failed"))
+            }
+        }
+    }
+    let mut session = Session::new(context);
+    let error = session.execute(&source, &mut Fail).unwrap_err();
+    assert!(error.to_string().contains("owned test sink failed"));
+    assert_eq!(
+        std::fs::read(fixture.path().join("trace.txt")).unwrap(),
+        b"once\r\nonce\r\n"
+    );
+}
+
+#[test]
+fn filesystem_objects_reach_native_stdin_before_upstream_finishes() {
+    let (fixture, mut context, executable) = pipeline_fixture();
+    let work = fixture.path().join("items");
+    std::fs::create_dir(&work).unwrap();
+    for index in 0..512 {
+        std::fs::write(work.join(format!("file-{index:04}.txt")), b"fixture").unwrap();
+    }
+    context.cwd = work;
+    context.shell_filesystem_streaming = true;
+    let seen = fixture.path().join("seen.txt");
+    let source = format!(
+        "gci -File | ForEach-Object {{ 'seen' >> '{}'; $_ }} | {}",
+        seen.to_str().unwrap().replace('\'', "''"),
+        native(&executable, "witness")
+    );
+    struct Witness {
+        root: std::path::PathBuf,
+        acknowledged: bool,
+    }
+    impl native_pwsh::Output for Witness {
+        fn write(
+            &mut self,
+            stream: native_pwsh::Stream,
+            bytes: &[u8],
+        ) -> Result<(), native_pwsh::EngineError> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            assert_eq!(
+                stream,
+                native_pwsh::Stream::Output,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+            if !bytes.is_empty() && !self.acknowledged {
+                assert!(self.root.join("first-input").exists());
+                let count = std::fs::read_to_string(self.root.join("seen.txt"))
+                    .unwrap()
+                    .lines()
+                    .count();
+                assert!(
+                    count > 0 && count < 512,
+                    "source already produced {count} rows"
+                );
+                std::fs::write(self.root.join("input-ack"), b"continue").unwrap();
+                self.acknowledged = true;
+            }
+            Ok(())
+        }
+    }
+    let mut output = Witness {
+        root: fixture.path().into(),
+        acknowledged: false,
+    };
+    let mut session = Session::new(context);
+    session.execute(&source, &mut output).unwrap();
+    assert!(output.acknowledged);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap().lines().count(), 512);
+    let bytes = std::fs::read(fixture.path().join("received-bytes")).unwrap();
+    assert!(bytes
+        .windows(b"file-0511.txt".len())
+        .any(|part| part == b"file-0511.txt"));
+}
+
+#[test]
 fn literal_scriptblock_strings_feed_native_stdin_like_pwsh() {
     let (fixture, context, executable) = pipeline_fixture();
     let oracle = native_pwsh::process::resolve_fallback(
@@ -98,27 +313,16 @@ fn literal_scriptblock_strings_feed_native_stdin_like_pwsh() {
 }
 
 #[test]
-fn scriptblock_native_stdin_rejects_unproven_values_before_any_effects() {
+fn native_stdin_rejects_unqualified_formats_and_source_before_any_effects() {
     let (fixture, context, executable) = pipeline_fixture();
     let copy = native(&executable, "copy");
     let mut session = Session::new(context);
     let producers = [
-        "& { 42 }",
-        "& { 'hello'; 42 }",
-        "& { 'hello',42 }",
-        "& { @{name='hello'} }",
         "& { { 'hello' } }",
-        "& { $env:NPWSH_UNPROVEN_INPUT }",
-        "& { $message='hello'; $message }",
-        "& { 'hello'; 'bad' > 'inside.txt' }",
-        "& { Write-Host 'bad'; 'hello' }",
+        "& { [System.Diagnostics.ProcessStartInfo]::new() }",
         "& { 'hello'; definitely-not-a-supported-command }",
     ];
-    for producer in producers
-        .into_iter()
-        .map(str::to_owned)
-        .chain([format!("& {{ '{}' }}", "x".repeat(16 * 1024))])
-    {
+    for producer in producers {
         let mut output = CapturedOutput::default();
         let source = format!("'bad' > 'prefix.txt'; {producer} | {copy}");
         assert!(

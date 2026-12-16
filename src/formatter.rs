@@ -236,6 +236,17 @@ pub struct OutputSession {
     selected_started: bool,
 }
 
+pub(crate) fn native_input(values: &[Value], context: &Context) -> Result<Vec<u8>, EngineError> {
+    let mut session = OutputSession::plain(context);
+    let mut bytes = session.render(values)?;
+    crate::sinks::bounded_extend(
+        &mut bytes,
+        &session.finish_bytes()?,
+        context.limits.max_output_bytes,
+    )?;
+    Ok(bytes)
+}
+
 impl OutputSession {
     pub fn new(context: &Context) -> Self {
         Self::from_profile(

@@ -34,6 +34,8 @@ pub(crate) struct NativePipeline {
     receiver: Option<mpsc::Receiver<Result<Chunk, EngineError>>>,
     readers: Vec<JoinHandle<()>>,
     writer: Option<JoinHandle<Result<(), EngineError>>>,
+    input: Option<SyncSender<Vec<u8>>>,
+    input_ready: Option<mpsc::Receiver<()>>,
     completion: Option<Completion>,
     bytes: usize,
     meter_raw: bool,
@@ -50,6 +52,24 @@ impl NativePipeline {
         input: Option<Vec<u8>>,
         context: &Context,
         inherit_final_stdout: bool,
+    ) -> Result<Self, EngineError> {
+        Self::start_inner(commands, input, context, inherit_final_stdout, false)
+    }
+
+    pub(crate) fn start_stream(
+        commands: &[Invocation],
+        context: &Context,
+        inherit_final_stdout: bool,
+    ) -> Result<Self, EngineError> {
+        Self::start_inner(commands, None, context, inherit_final_stdout, true)
+    }
+
+    fn start_inner(
+        commands: &[Invocation],
+        input: Option<Vec<u8>>,
+        context: &Context,
+        inherit_final_stdout: bool,
+        streamed_input: bool,
     ) -> Result<Self, EngineError> {
         context.check_cancelled()?;
         if commands.is_empty() || commands.len() > context.limits.max_depth.min(64) {
@@ -77,6 +97,8 @@ impl NativePipeline {
             receiver: Some(receiver),
             readers: Vec::new(),
             writer: None,
+            input: None,
+            input_ready: None,
             completion: None,
             bytes: 0,
             meter_raw: true,
@@ -99,7 +121,7 @@ impl NativePipeline {
             command.args(&invocation.arguments);
             if let Some(stdout) = upstream.take() {
                 command.stdin(Stdio::from(stdout));
-            } else if input.is_some() {
+            } else if input.is_some() || (index == 0 && streamed_input) {
                 command.stdin(Stdio::piped());
             }
             command.stdout(if last && inherit_final_stdout {
@@ -114,7 +136,37 @@ impl NativePipeline {
             });
             let mut child = ManagedChild::spawn(&mut command)?;
             if index == 0 {
-                if let Some(input) = input.take() {
+                if streamed_input {
+                    use std::io::Write;
+                    let mut stdin = child
+                        .child
+                        .stdin
+                        .take()
+                        .ok_or_else(|| EngineError::new("native stdin pipe unavailable"))?;
+                    let (send, receive) = mpsc::sync_channel::<Vec<u8>>(1);
+                    let (ready, ready_receiver) = mpsc::sync_channel(1);
+                    pipeline.input = Some(send);
+                    pipeline.input_ready = Some(ready_receiver);
+                    pipeline.writer = Some(
+                        std::thread::Builder::new()
+                            .name("native-pipeline-stream-stdin".into())
+                            .spawn(move || {
+                                while let Ok(bytes) = receive.recv() {
+                                    let _ = ready.try_send(());
+                                    match stdin.write_all(&bytes) {
+                                        Ok(()) => {}
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::BrokenPipe =>
+                                        {
+                                            return Ok(());
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    }
+                                }
+                                Ok(())
+                            })?,
+                    );
+                } else if let Some(input) = input.take() {
                     let stdin = child
                         .child
                         .stdin
@@ -147,6 +199,83 @@ impl NativePipeline {
         Ok(pipeline)
     }
 
+    pub(crate) fn enable_streaming(&mut self) {
+        self.meter_raw = false;
+    }
+
+    pub(crate) fn close_input(&mut self) {
+        self.input.take();
+    }
+
+    pub(crate) fn write_input(
+        &mut self,
+        bytes: &[u8],
+        context: &Context,
+        output: &mut dyn Output,
+    ) -> Result<(), EngineError> {
+        use std::sync::mpsc::{TryRecvError, TrySendError};
+        for bytes in bytes.chunks(8192) {
+            let mut pending = bytes.to_vec();
+            loop {
+                context.check_cancelled()?;
+                for _ in 0..8 {
+                    context.check_cancelled()?;
+                    let event = self
+                        .receiver
+                        .as_ref()
+                        .ok_or_else(|| EngineError::new("native pipeline is closed"))?
+                        .try_recv();
+                    match event {
+                        Ok(chunk) => {
+                            let chunk =
+                                self.account_chunk(chunk?, context.limits.max_output_bytes)?;
+                            output.write(chunk.stream, &chunk.bytes)?;
+                        }
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    }
+                }
+                let Some(sender) = &self.input else {
+                    // PowerShell drains upstream after an application closes stdin.
+                    return Ok(());
+                };
+                match sender.try_send(pending) {
+                    Ok(()) => break,
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.input.take();
+                        return Ok(());
+                    }
+                    Err(TrySendError::Full(bytes)) => pending = bytes,
+                }
+                if let Some(ready) = &self.input_ready {
+                    match ready.recv_timeout(Duration::from_millis(20)) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            self.input.take();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn account_chunk(&mut self, chunk: Chunk, maximum: usize) -> Result<Chunk, EngineError> {
+        if chunk.bytes.len() > maximum {
+            return Err(EngineError::new(
+                "native pipeline output chunk byte limit exceeded",
+            ));
+        }
+        if self.meter_raw {
+            self.bytes = self
+                .bytes
+                .checked_add(chunk.bytes.len())
+                .filter(|bytes| *bytes <= maximum)
+                .ok_or_else(|| EngineError::new("native pipeline output byte limit exceeded"))?;
+        }
+        Ok(chunk)
+    }
+
     pub(crate) fn next(&mut self, context: &Context) -> Result<Option<Chunk>, EngineError> {
         loop {
             match self.poll(context)? {
@@ -166,16 +295,7 @@ impl NativePipeline {
             .recv_timeout(Duration::from_millis(20))
         {
             Ok(chunk) => {
-                let chunk = chunk?;
-                if self.meter_raw {
-                    self.bytes = self
-                        .bytes
-                        .checked_add(chunk.bytes.len())
-                        .filter(|bytes| *bytes <= context.limits.max_output_bytes)
-                        .ok_or_else(|| {
-                            EngineError::new("native pipeline output byte limit exceeded")
-                        })?;
-                }
+                let chunk = self.account_chunk(chunk?, context.limits.max_output_bytes)?;
                 Ok(ReadEvent::Data(chunk))
             }
             Err(RecvTimeoutError::Disconnected) => Ok(ReadEvent::Closed),
@@ -184,6 +304,7 @@ impl NativePipeline {
     }
 
     pub(crate) fn finish(&mut self, context: &Context) -> Result<Completion, EngineError> {
+        self.close_input();
         if let Some(completion) = self.completion {
             return Ok(completion);
         }
@@ -228,6 +349,7 @@ impl NativePipeline {
     }
 
     pub(crate) fn stop(&mut self) -> Result<Option<Completion>, EngineError> {
+        self.close_input();
         let completed = self.prefix_completion()?;
         for child in &mut self.children {
             child.terminate();
@@ -302,6 +424,7 @@ impl NativePipeline {
     }
 
     fn join(&mut self) -> Result<(), EngineError> {
+        self.close_input();
         self.receiver.take();
         for reader in self.readers.drain(..) {
             reader

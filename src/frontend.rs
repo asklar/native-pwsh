@@ -3430,6 +3430,11 @@ impl Validator<'_> {
     fn pipeline(&mut self, pipeline: &Pipeline, display: bool) -> Result<Shape, Unsupported> {
         let native_span =
             crate::eval::native_span(pipeline).map_err(|error| Unsupported::new(error.message))?;
+        let streamed_native_input = native_span.is_some_and(|(start, end)| {
+            start > 0
+                && end == pipeline.stages.len()
+                && (start == 1 || crate::eval::has_streaming_stages(&pipeline.stages[..start]))
+        });
         if let Some((start, end)) = native_span {
             if end - start > self.context.limits.max_depth.min(64)
                 || !pipeline.redirections.is_empty()
@@ -3546,7 +3551,8 @@ impl Validator<'_> {
                             merged_write_error,
                             direct_display: display
                                 && (pipeline.stages.len() == 1
-                                    || crate::eval::has_streaming_tail(pipeline))
+                                    || crate::eval::has_streaming_tail(pipeline)
+                                    || streamed_native_input)
                                 && pipeline.redirections.is_empty(),
                         },
                         if exact_input
@@ -3891,20 +3897,8 @@ impl Validator<'_> {
                     "external execution requires a qualified native segment and unchanged lookup state",
                 ));
             }
-            if piped
-                && input != Shape::Text
-                && input != Shape::NativeBytes
-                && !proven_input.is_some_and(|value| match value {
-                    Value::String(_) | Value::NoOutput => true,
-                    Value::Array(values) => {
-                        values.iter().all(|value| matches!(value, Value::String(_)))
-                    }
-                    _ => false,
-                })
-            {
-                return Err(Unsupported::new(
-                    "native stdin currently requires qualified string pipeline input",
-                ));
+            if piped && input != Shape::NativeBytes {
+                self.display_in_file(input)?;
             }
             let windows_legacy_arguments = cfg!(windows)
                 && std::path::Path::new(&command.name)
