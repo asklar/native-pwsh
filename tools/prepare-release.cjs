@@ -49,7 +49,7 @@ function validatePackage(directory, release, revision, architecture) {
         throw new Error('Downloaded package version, platform or qualified revision differs');
     const editor = identity.interactiveComponent;
     if (identity.executable !== 'native-pwsh.exe' || editor?.file !== 'native_pwsh_repl.dll'
-        || editor.interface !== 'native_pwsh_editor_v2')
+        || editor.interface !== 'native_pwsh_editor_v3')
         throw new Error('Qualified package is missing the matching editor interface');
     for (const [file, hash] of [[identity.executable, identity.sha256], [editor.file, editor.sha256]]) {
         const bytes=read(file);

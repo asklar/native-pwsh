@@ -22,7 +22,7 @@ function fixture(architecture) {
         {name:'LICENSE-MIT',offset:projectBytes+1,bytes:dependencyBytes,sha256:hash(license.subarray(projectBytes+1))}]}];
     const identity={schema:'native-pwsh-local-package-v2',version:'0.1.0',revision,platform:'win32',architecture,
         executable:'native-pwsh.exe',sha256:hash(pe),
-        interactiveComponent:{file:'native_pwsh_repl.dll',sha256:hash(pe),interface:'native_pwsh_editor_v2'},
+        interactiveComponent:{file:'native_pwsh_repl.dll',sha256:hash(pe),interface:'native_pwsh_editor_v3'},
         notices:['LICENSE.txt'],licenses:{file:'LICENSE.txt',sha256:hash(license),
             project:{offset:0,bytes:projectBytes,sha256:hash(license.subarray(0,projectBytes))},dependencies:notices}};
     for(const name of ['native-pwsh.exe','native_pwsh_repl.dll'])fs.writeFileSync(path.join(root,name),pe);

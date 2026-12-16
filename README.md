@@ -375,7 +375,7 @@ paste, not a second compiled engine. A synchronous host callback checks whether
 input needs another line; completion names are copied into the editor before
 each read. No session objects, Rust strings or allocators cross the DLL boundary.
 
-The versioned `native_pwsh_editor_v2` interface uses opaque editor handles,
+The versioned `native_pwsh_editor_v3` interface uses opaque editor handles,
 borrowed UTF-8 slices and function pointers. The DLL frees its editor and the
 EXE owns received input. Keep matching EXE/DLL versions together: an older DLL
 without this interface fails with a terminal diagnostic rather than running
@@ -409,7 +409,13 @@ unchanged. Runtime failures retain effects already performed; they are never
 replayed. Incomplete supported syntax continues in the multiline editor.
 Ctrl+C cancels the current input or execution without ending the session;
 `exit [code]` or Ctrl+D on an empty input ends it. `-NoLogo` suppresses the
-introductory banner. Tab cycles native cmdlet and retained function names;
+introductory banner. Tab cycles native cmdlet, retained function and variable names.
+Literal file/directory completion uses the current session directory, including
+after `cd`, or an entered relative/absolute path. Dot-prefixed names and quoted,
+spaced and Unicode paths are supported. Completion does not evaluate variables,
+subexpressions or entered source, and does not change the process directory.
+At command position, bare filesystem names receive an explicit relative prefix;
+quoted executable paths also receive the call operator when needed.
 arrow keys, cursor editing and Unicode-aware deletion use the Rustyline editor.
 Input cancellation belongs to the editor; process cancellation is installed
 only while executing a submission, so the two handlers do not compete.
@@ -417,7 +423,7 @@ Command input and retained functions are bounded by the source limit; retained
 values count toward execution budgets. Native proof limits can still reject
 operations on large or unqualified values. History stays in memory (up to 100
 entries, excluding submissions over 16 KiB); no history file is read or written.
-This is not PSReadLine: parameter/path completion and profile customization are
+This is not PSReadLine: parameter completion and profile customization are
 not implemented.
 `Clear-Host`, `cls` and `clear` clear the interactive console without emitting
 control sequences into redirected stdout or resetting session variables.

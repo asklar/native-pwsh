@@ -334,7 +334,7 @@ fn verify_native_repl(owner: &Path, native: &Path) {
     let legacy_source = incompatible.join("legacy.rs");
     std::fs::write(
         &legacy_source,
-        "#[no_mangle] pub extern \"C\" fn native_pwsh_repl_v1(_: i32) -> i32 { 99 }",
+        "#[no_mangle] pub extern \"C\" fn native_pwsh_editor_v2(_: u32, _: usize) -> *const u8 { std::ptr::null() }",
     )
     .unwrap();
     let compiled = Command::new("rustc")
@@ -361,9 +361,22 @@ fn verify_native_repl(owner: &Path, native: &Path) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("no editor v2 interface"),
+        String::from_utf8_lossy(&output.stderr).contains("no editor v3 interface"),
         "{output:?}"
     );
+    for (name, value) in [
+        ("completion one.txt", "completion-spaced"),
+        ("雪.txt", "completion-unicode"),
+        ("literal'quote.txt", "completion-quote"),
+    ] {
+        std::fs::write(fixture.root.join("subdir").join(name), value).unwrap();
+    }
+    std::fs::create_dir(fixture.root.join(".completion-hidden")).unwrap();
+    std::fs::write(
+        fixture.root.join(".completion-hidden").join("secret.txt"),
+        "completion-hidden",
+    )
+    .unwrap();
     let feed = |source: &str| {
         let records: Vec<_> = source
             .encode_utf16()
@@ -501,6 +514,29 @@ fn verify_native_repl(owner: &Path, native: &Path) {
         assert!(
             std::time::Instant::now() < variable_deadline,
             "session/environment variable completion failed: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    feed("gc al\t\rSet-Location su\t\rgc 'completion o\t\rgc 雪\t\rgc 'literal''q\t\rgc ../al\t\rcd ../.completion-h\t\rgc sec\t\r");
+    let completion_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = std::fs::read_to_string(&stdout_path).unwrap();
+        if [
+            "completion-spaced\r\n",
+            "completion-unicode\r\n",
+            "completion-quote\r\n",
+            "completion-hidden\r\n",
+        ]
+        .iter()
+        .all(|text| output.contains(text))
+        {
+            assert!(output.matches("alpha\r\n").count() >= 2, "{output}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < completion_deadline,
+            "session-relative path completion failed: {output}; stderr: {}",
+            std::fs::read_to_string(&stderr_path).unwrap()
         );
         std::thread::sleep(Duration::from_millis(10));
     }

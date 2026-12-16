@@ -102,6 +102,13 @@ impl Editor {
             .collect();
         let request = abi::Request {
             prompt: abi::Text::new(prompt),
+            cwd: abi::Text::new(
+                session
+                    .context
+                    .cwd
+                    .to_str()
+                    .ok_or_else(|| EngineError::new("interactive session cwd must be UTF-8"))?,
+            ),
             commands: command_text.as_ptr(),
             command_count: command_text.len(),
             variables: variable_text.as_ptr(),
@@ -236,9 +243,9 @@ fn load() -> Result<abi::Api, EngineError> {
         return Err(EngineError::new(format!("cannot load interactive component {}: {load_error}; keep native-pwsh.exe and native_pwsh_repl.dll together",path.display())));
     }
     // Keep loaded through process exit: function pointers and editor TLS live here.
-    let entry = unsafe { GetProcAddress(module, c"native_pwsh_editor_v2".as_ptr().cast()) };
+    let entry = unsafe { GetProcAddress(module, c"native_pwsh_editor_v3".as_ptr().cast()) };
     if entry.is_null() {
-        return Err(EngineError::new("interactive component has no editor v2 interface; use the matching executable and editor DLL"));
+        return Err(EngineError::new("interactive component has no editor v3 interface; use the matching executable and editor DLL"));
     }
     let get: unsafe extern "C" fn(u32, usize) -> *const abi::Api =
         unsafe { std::mem::transmute(entry) };

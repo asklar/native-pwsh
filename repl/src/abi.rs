@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const LINE: i32 = 0;
 pub const INTERRUPTED: i32 = 1;
 pub const EOF: i32 = 2;
@@ -46,6 +46,7 @@ pub type Validate = unsafe extern "C" fn(Text) -> i32;
 #[repr(C)]
 pub struct Request {
     pub prompt: Text,
+    pub cwd: Text,
     pub commands: *const Text,
     pub command_count: usize,
     pub variables: *const Text,

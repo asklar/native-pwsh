@@ -81,7 +81,7 @@ test("package uses Cargo's actual target directory instead of a stale checkout b
     assert.equal(metadata.sha256, crypto.createHash("sha256").update("selected target binary").digest("hex"));
     assert.equal(fs.readFileSync(path.join(destination, "native_pwsh_repl.dll"), "utf8"), "selected target editor");
     assert.equal(metadata.interactiveComponent.sha256, crypto.createHash("sha256").update("selected target editor").digest("hex"));
-    assert.equal(metadata.interactiveComponent.interface, "native_pwsh_editor_v2");
+    assert.equal(metadata.interactiveComponent.interface, "native_pwsh_editor_v3");
     assert.match(metadata.interactiveComponent.ownership, /execution and session state stay in the executable/);
   } finally { f.cleanup(); }
 });

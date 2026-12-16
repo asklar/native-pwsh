@@ -10,12 +10,17 @@ use rustyline::history::MemHistory;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Behavior, CompletionType, Config, Editor, Helper};
 use std::ffi::c_void;
+use std::path::PathBuf;
+
+#[path = "completion.rs"]
+mod completion;
 
 struct ReplHelper {
     commands: Vec<String>,
     variables: Vec<String>,
     maximum: usize,
     validate: Validate,
+    cwd: PathBuf,
 }
 
 impl Helper for ReplHelper {}
@@ -33,7 +38,9 @@ impl Completer for ReplHelper {
         position: usize,
         _: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        let before = &line[..position];
+        let Some(before) = line.get(..position) else {
+            return Ok((position, Vec::new()));
+        };
         if let Some(start) = before.rfind('$') {
             let prefix = &before[start..];
             if !before[..start].contains(['\'', '`', '#'])
@@ -55,38 +62,7 @@ impl Completer for ReplHelper {
                 ));
             }
         }
-        let start = before
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| ch.is_whitespace() || ";|{}".contains(*ch))
-            .map_or(0, |(index, ch)| index + ch.len_utf8());
-        let prefix = &before[start..];
-        let command_position = before[..start]
-            .trim_end()
-            .chars()
-            .last()
-            .is_none_or(|ch| ";|{".contains(ch));
-        if before.contains(['\'', '"', '`', '#'])
-            || prefix.is_empty()
-            || !command_position
-            || !prefix
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-        {
-            return Ok((position, Vec::new()));
-        }
-        let prefix = prefix.to_ascii_lowercase();
-        Ok((
-            start,
-            self.commands
-                .iter()
-                .filter(|name| name.to_ascii_lowercase().starts_with(&prefix))
-                .map(|name| Pair {
-                    display: name.clone(),
-                    replacement: name.clone(),
-                })
-                .collect(),
-        ))
+        completion::complete(&self.cwd, &self.commands, line, position)
     }
 }
 
@@ -128,6 +104,7 @@ fn create(maximum: usize, validate: Validate) -> Result<LineEditor, String> {
         variables: Vec::new(),
         maximum,
         validate,
+        cwd: PathBuf::new(),
     }));
     Ok(editor)
 }
@@ -199,6 +176,11 @@ unsafe extern "C" fn read_api(
             return Err("interactive prompt limit exceeded".into());
         }
         let helper = editor.helper_mut().unwrap();
+        let cwd = unsafe { request.cwd.as_str() }?;
+        if cwd.len() > maximum || !std::path::Path::new(cwd).is_absolute() {
+            return Err("invalid editor session cwd".into());
+        }
+        helper.cwd = PathBuf::from(cwd);
         helper.commands = unsafe { names(request.commands, request.command_count, maximum) }?;
         helper.variables = unsafe { names(request.variables, request.variable_count, maximum) }?;
         match editor.readline(prompt) {
@@ -261,6 +243,7 @@ mod tests {
             variables: vec!["$local".into(), "$env:NATIVE_TEST".into()],
             maximum: 1024,
             validate: complete,
+            cwd: std::env::temp_dir().join("native-editor-absent-completion-fixture"),
         };
         let history = MemHistory::new();
         let context = rustyline::Context::new(&history);
