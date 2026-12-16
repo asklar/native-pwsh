@@ -375,6 +375,10 @@ struct Evaluator<'a> {
 }
 
 impl Evaluator<'_> {
+    fn stop_errors(&self) -> bool {
+        matches!(self.locals.get("erroractionpreference"), Some(Value::String(action)) if action.eq_ignore_ascii_case("Stop"))
+    }
+
     fn flush_output(&mut self) -> Result<(), EngineError> {
         self.context.check_cancelled()?;
         self.output_session.finish(self.output)
@@ -937,6 +941,15 @@ impl Evaluator<'_> {
             Variable::Local(name) => {
                 let name = name.to_ascii_lowercase();
                 Ok(match name.as_str() {
+                    name if crate::native_api::automatic_type(name).is_some() => {
+                        crate::native_api::automatic(name)
+                            .ok_or_else(|| EngineError::new("native identity unavailable"))?
+                    }
+                    "erroractionpreference" => self
+                        .locals
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Value::String("Continue".into())),
                     "true" => Value::Bool(true),
                     "false" => Value::Bool(false),
                     "null" => Value::Null,
@@ -977,7 +990,9 @@ impl Evaluator<'_> {
             }
             Variable::Local(name) => {
                 let name = name.to_ascii_lowercase();
-                if matches!(name.as_str(), "true" | "false" | "null" | "?" | "pwd") {
+                if matches!(name.as_str(), "true" | "false" | "null" | "?" | "pwd")
+                    || crate::native_api::automatic_type(&name).is_some()
+                {
                     return Err(EngineError::new(
                         "cannot assign a read-only automatic variable",
                     ));
@@ -1028,6 +1043,24 @@ impl Evaluator<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 match target.as_ref() {
                     Expr::StaticMember(ty, name) => {
+                        if crate::native_api::console_write_line(ty, name) {
+                            let [Value::String(text)] = arguments.as_slice() else {
+                                return Err(EngineError::new(
+                                    "Console.WriteLine requires one string",
+                                ));
+                            };
+                            let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+                            if text.len().saturating_add(newline.len())
+                                > self.context.limits.max_output_bytes
+                            {
+                                return Err(EngineError::new(
+                                    "Console.WriteLine output byte limit exceeded",
+                                ));
+                            }
+                            self.output
+                                .write_host(format!("{text}{newline}").as_bytes())?;
+                            return Ok(Value::NoOutput);
+                        }
                         crate::native_api::static_call(ty, name, &arguments, self.context)
                     }
                     Expr::Member(receiver, name) => {
@@ -1184,6 +1217,9 @@ impl Evaluator<'_> {
                 }
                 let right = self.expression(right)?;
                 match operator {
+                    BinaryOp::Format => {
+                        crate::startup::format(&left, &right, self.context.limits.max_output_bytes)
+                    }
                     BinaryOp::Match
                     | BinaryOp::NotMatch
                     | BinaryOp::CMatch
@@ -1234,6 +1270,12 @@ impl Evaluator<'_> {
             }
             Expr::Subexpression(script) | Expr::Collect(script) => {
                 let run = self.script(script, true)?;
+                if let Flow::Stop(error) = &run.flow {
+                    return Err(EngineError::new(format!(
+                        "{}: {}",
+                        error.command, error.message
+                    )));
+                }
                 if !matches!(run.flow, Flow::Next | Flow::Return) {
                     return Err(EngineError::new("exit inside an expression is unsupported"));
                 }
@@ -1399,7 +1441,19 @@ impl Evaluator<'_> {
                             }
                             output
                         } else {
-                            crate::intrinsics::execute(&name, &args, &run.values, self.context)?
+                            let mut result = crate::intrinsics::execute(
+                                &name,
+                                &args,
+                                &run.values,
+                                self.context,
+                            )?;
+                            if matches!(args.get("erroraction"), Some(Value::String(action)) if action.eq_ignore_ascii_case("Stop"))
+                            {
+                                for error in &mut result.error_records {
+                                    error.host_terminating = true;
+                                }
+                            }
+                            result
                         }
                     } else {
                         let (_, end) = native_span(pipeline)?.ok_or_else(|| {
@@ -1509,6 +1563,16 @@ impl Evaluator<'_> {
             }
             for error in &command_output.error_records {
                 self.account_error(error)?;
+            }
+            if self.stop_errors()
+                && matches!(stage, Stage::Command(command) if !matches!(
+                    crate::intrinsics::canonical(&command.name).as_str(),
+                    "write-error" | "where-object" | "foreach-object"
+                ))
+            {
+                for error in &mut command_output.error_records {
+                    error.host_terminating = true;
+                }
             }
             if let Some(index) = command_output
                 .error_records
@@ -1667,11 +1731,28 @@ impl Evaluator<'_> {
                                 output.error_records.push(self.error_record(
                                     "Get-Content",
                                     message,
-                                    false,
+                                    self.stop_errors(),
                                 )?);
                             }
                             for error in &output.error_records {
                                 self.account_error(error)?;
+                            }
+                            if let Some(index) = output
+                                .error_records
+                                .iter()
+                                .position(|error| error.host_terminating)
+                            {
+                                result.flow = Flow::Stop(output.error_records.remove(index));
+                                output.error_records.truncate(index);
+                                self.stream_chunk(
+                                    &mut sink,
+                                    capture,
+                                    output.values,
+                                    output.error_records,
+                                    &mut result,
+                                )?;
+                                success = false;
+                                break;
                             }
                             if !output.error_records.is_empty() {
                                 success = false;
@@ -1705,7 +1786,25 @@ impl Evaluator<'_> {
             let last_stage = index + 1 == stages.len();
             let (name, args, first) = &mut stages[index];
             self.success = true;
-            let (mut output, flow) = self.transform(name, args, std::slice::from_ref(&item))?;
+            let (mut output, mut flow) = self.transform(name, args, std::slice::from_ref(&item))?;
+            if self.stop_errors()
+                && !matches!(
+                    name.as_str(),
+                    "write-error" | "where-object" | "foreach-object"
+                )
+            {
+                for error in &mut output.error_records {
+                    error.host_terminating = true;
+                }
+                if let Some(index) = output
+                    .error_records
+                    .iter()
+                    .position(|error| error.host_terminating)
+                {
+                    flow = Flow::Stop(output.error_records.remove(index));
+                    output.error_records.truncate(index);
+                }
+            }
             success &= self.success;
             for value in &output.values {
                 self.account(value)?;
@@ -2293,6 +2392,7 @@ impl Evaluator<'_> {
                 let message = args.string("message", 0)?;
                 let action = args
                     .get("erroraction")
+                    .or_else(|| self.locals.get("erroractionpreference"))
                     .map(Value::text)
                     .transpose()?
                     .unwrap_or_else(|| "Continue".into());

@@ -6,7 +6,7 @@
 mod support;
 
 #[test]
-fn clipboard_dependencies_are_not_eager_one_shot_imports() {
+fn clipboard_and_uuid_dependencies_are_not_eager_one_shot_imports() {
     let data = std::fs::read(env!("CARGO_BIN_EXE_native-pwsh")).unwrap();
     let u16_at = |offset| u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap());
     let u32_at = |offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
@@ -35,9 +35,14 @@ fn clipboard_dependencies_are_not_eager_one_shot_imports() {
         assert!(
             !matches!(
                 name.as_str(),
-                "user32.dll" | "advapi32.dll" | "native_pwsh_repl.dll"
+                "user32.dll"
+                    | "advapi32.dll"
+                    | "native_pwsh_repl.dll"
+                    | "rpcrt4.dll"
+                    | "ole32.dll"
+                    | "combase.dll"
             ),
-            "interactive DLL loaded eagerly: {name}"
+            "interactive or UUID DLL loaded eagerly: {name}"
         );
         entry += 20;
     }

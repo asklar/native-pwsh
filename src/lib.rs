@@ -12,6 +12,7 @@ pub(crate) mod operators;
 pub mod process;
 mod session;
 pub(crate) mod sinks;
+mod startup;
 
 pub use model::*;
 pub use session::{Session, SessionCompletion, SessionError};

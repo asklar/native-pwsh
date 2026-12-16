@@ -80,6 +80,12 @@ pub enum ObjectKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiType {
+    NativeVersionTable,
+    NativeExecutionContext,
+    NativeSessionState,
+    NativePath,
+    NativeLocation,
+    NativeRunspace,
     OperatingSystem,
     Version,
     Process,
@@ -365,6 +371,7 @@ pub enum BinaryOp {
     Or,
     Add,
     Subtract,
+    Format,
     Contains,
     NotContains,
     In,

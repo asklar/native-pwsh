@@ -19,6 +19,7 @@ pub fn spec(name: &str) -> Option<CommandSpec> {
                 &[
                     ("path", V),
                     ("literalpath", V),
+                    ("erroraction", V),
                     ("name", S),
                     ("force", S),
                     ("file", S),
@@ -418,6 +419,13 @@ pub fn execute(
 }
 
 fn validate_args(name: &str, args: &BoundArgs) -> Result<(), EngineError> {
+    if let Some(action) = args.get("erroraction") {
+        if !matches!(action, Value::String(action) if action.eq_ignore_ascii_case("Stop")) {
+            return Err(EngineError::new(
+                "filesystem ErrorAction supports only Stop",
+            ));
+        }
+    }
     if name == "new-item" && args.get("value").is_some() {
         return Err(EngineError::new(
             "filesystem New-Item -Value is not implemented",

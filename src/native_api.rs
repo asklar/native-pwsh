@@ -66,7 +66,35 @@ fn configuration_type(name: &str) -> bool {
     name.eq_ignore_ascii_case("System.Diagnostics.ProcessStartInfo")
 }
 
+pub(crate) fn console_write_line(ty: &str, name: &str) -> bool {
+    (ty.eq_ignore_ascii_case("Console") || ty.eq_ignore_ascii_case("System.Console"))
+        && name.eq_ignore_ascii_case("WriteLine")
+}
+
+pub(crate) fn automatic_type(name: &str) -> Option<ResultType> {
+    match name.to_ascii_lowercase().as_str() {
+        "pid" => Some(ResultType::Integer),
+        "psversiontable" => Some(ResultType::Object(ApiType::NativeVersionTable)),
+        "executioncontext" => Some(ResultType::Object(ApiType::NativeExecutionContext)),
+        _ => None,
+    }
+}
+
+pub(crate) fn automatic(name: &str) -> Option<Value> {
+    match automatic_type(name)? {
+        ResultType::Integer => Some(Value::Int32(std::process::id() as i32)),
+        ResultType::Object(kind) => Some(object(kind, BTreeMap::new())),
+        _ => None,
+    }
+}
+
 pub(crate) fn static_property_type(ty: &str, member: &str) -> Result<ResultType, EngineError> {
+    if (ty.eq_ignore_ascii_case("runspace")
+        || ty.eq_ignore_ascii_case("System.Management.Automation.Runspaces.Runspace"))
+        && member.eq_ignore_ascii_case("DefaultRunspace")
+    {
+        return Ok(ResultType::Object(ApiType::NativeRunspace));
+    }
     if environment_type(ty) {
         return match member.to_ascii_lowercase().as_str() {
             "osversion" => Ok(ResultType::Object(ApiType::OperatingSystem)),
@@ -83,6 +111,15 @@ pub(crate) fn static_property_type(ty: &str, member: &str) -> Result<ResultType,
 
 pub(crate) fn property_type(kind: ApiType, name: &str) -> Result<ResultType, EngineError> {
     match (kind, name.to_ascii_lowercase().as_str()) {
+        (ApiType::NativeVersionTable, "psversion") => Ok(ResultType::Text),
+        (ApiType::NativeExecutionContext, "sessionstate") => {
+            Ok(ResultType::Object(ApiType::NativeSessionState))
+        }
+        (ApiType::NativeSessionState, "path") => Ok(ResultType::Object(ApiType::NativePath)),
+        (ApiType::NativePath, "currentlocation") => Ok(ResultType::Object(ApiType::NativeLocation)),
+        (ApiType::NativeLocation, "providerpath") | (ApiType::NativeRunspace, "instanceid") => {
+            Ok(ResultType::Text)
+        }
         (ApiType::OperatingSystem, "version") => Ok(ResultType::Object(ApiType::Version)),
         (ApiType::Version, "major" | "minor" | "build" | "revision")
         | (ApiType::Process | ApiType::ChildProcess, "id")
@@ -269,6 +306,7 @@ pub(crate) fn static_property(
 ) -> Result<Value, EngineError> {
     static_property_type(ty, name)?;
     match name.to_ascii_lowercase().as_str() {
+        "defaultrunspace" => Ok(object(ApiType::NativeRunspace, BTreeMap::new())),
         "osversion" => Ok(object(
             ApiType::OperatingSystem,
             BTreeMap::from([("Version".into(), os_version()?)]),
@@ -398,6 +436,25 @@ pub(crate) fn static_call(
 pub(crate) fn member(value: &Value, name: &str, context: &Context) -> Result<Value, EngineError> {
     let kind = kind(value).ok_or_else(|| error("not a native API receiver"))?;
     property_type(kind, name)?;
+    match kind {
+        ApiType::NativeVersionTable => return Ok(Value::String(env!("CARGO_PKG_VERSION").into())),
+        ApiType::NativeExecutionContext => {
+            return Ok(object(ApiType::NativeSessionState, BTreeMap::new()))
+        }
+        ApiType::NativeSessionState => return Ok(object(ApiType::NativePath, BTreeMap::new())),
+        ApiType::NativePath => {
+            let path = context
+                .cwd
+                .to_str()
+                .ok_or_else(|| error("current location is not Unicode"))?;
+            return Ok(object(
+                ApiType::NativeLocation,
+                BTreeMap::from([("ProviderPath".into(), Value::String(path.into()))]),
+            ));
+        }
+        ApiType::NativeRunspace => return crate::startup::session_identity().map(Value::String),
+        _ => {}
+    }
     let Value::Object(object) = value else {
         unreachable!()
     };

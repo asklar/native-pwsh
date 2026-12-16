@@ -197,6 +197,49 @@ Regenerate the small static README chart from those retained measurements with
 `node tools\benchmark-chart.cjs`; its test rejects missing, failed or mismatched
 sample counts and checks that the committed SVG matches the data.
 
+## Native startup identity and formatting
+
+Starting with 0.1.1, the native subset accepts these read-only startup accessors
+without loading .NET:
+
+- `$PID` is the current native executable's OS process ID.
+- `$PSVersionTable.PSVersion` is **string** package-version text, currently
+  `0.1.1`, matching `--explain`'s `package_version`. It is not the installed
+  PowerShell version or a CLR `Version` object.
+- `[runspace]::DefaultRunspace.InstanceId` is a UUID **string** identifying this
+  native process. It is generated once on first use, remains stable for the
+  process lifetime (including across native sessions), and is generated
+  independently in every process. This read-only default-runspace facade is
+  not a CLR runspace. Creating/opening runspaces and other runspace APIs remain
+  unsupported. On Windows, first access dynamically loads `UuidCreate` from
+  System32's `rpcrt4.dll`; the module is released after generation. Neither
+  preflight nor standalone `-Version` generates an identity, and UUID/COM DLLs
+  are not added to the executable's eager import table.
+- `$ExecutionContext.SessionState.Path.CurrentLocation.ProviderPath` returns the
+  native engine's current filesystem location. A captured `CurrentLocation`
+  retains its original path; location changes do not change the host process cwd.
+
+The `-f` operator supports statically proven string templates with numeric
+`{0}` items, repeated/reordered indices, and escaped `{{` / `}}` braces.
+Arguments are bounded, proven scalar strings, integers, Boolean values or null;
+arrays supply the argument list. Alignment, format specifiers, floating-point
+and arbitrary object formatting remain unsupported. `[Console]::WriteLine`
+(also `[System.Console]`) accepts one proven string, writes it directly to the
+host stdout with a platform newline, and emits no success-pipeline value.
+Other Console overloads and methods remain unsupported.
+
+`$ErrorActionPreference='Stop'` and
+`Get-ChildItem -LiteralPath '<absolute directory>' -File -ErrorAction Stop`
+are admitted within the existing filesystem boundary. Only statically known
+`Stop` preference assignments and listing error actions are supported.
+Missing or uninspectable listing fixtures can be rejected during preflight;
+filesystem failures after native execution starts terminate without fallback
+or replay. Use untimed `--explain` on the complete intended source, then
+`--mode native-only -NoLogo -NoProfile -NonInteractive -Command SOURCE` to
+require native execution. Unsupported syntax anywhere still rejects the whole
+invocation before source effects. No benchmark sources or results are changed
+by this compatibility addition.
+
 ## Project contract and implementation plan
 
 The goal is useful PowerShell-compatible agent scripting without starting .NET

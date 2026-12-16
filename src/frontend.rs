@@ -1415,7 +1415,7 @@ impl Parser {
             }
             return Ok(Expr::Literal(Value::String(word)));
         }
-        self.expression(6)
+        self.expression(7)
     }
     fn expression(&mut self, minimum: u8) -> Result<Expr, Unsupported> {
         self.nested(|parser| parser.expression_inner(minimum))
@@ -1434,9 +1434,9 @@ impl Parser {
     }
     fn expression_inner(&mut self, minimum: u8) -> Result<Expr, Unsupported> {
         let mut left = if self.eat(&TokenKind::Not) {
-            Expr::Unary(UnaryOp::Not, Box::new(self.expression(6)?))
+            Expr::Unary(UnaryOp::Not, Box::new(self.expression(7)?))
         } else if self.eat(&TokenKind::Minus) {
-            let value = self.expression(6)?;
+            let value = self.expression(7)?;
             if matches!(value, Expr::Literal(Value::Int(2_147_483_648))) {
                 Expr::Literal(Value::Int32(i32::MIN))
             } else {
@@ -1445,7 +1445,7 @@ impl Parser {
         } else if self.eat(&TokenKind::Plus) {
             return Err(self.error("unary plus is not implemented"));
         } else if self.eat(&TokenKind::Comma) {
-            Expr::Array(vec![self.expression(6)?])
+            Expr::Array(vec![self.expression(7)?])
         } else {
             self.primary()?
         };
@@ -1454,7 +1454,7 @@ impl Parser {
                 let mut arguments = Vec::new();
                 self.newlines();
                 while self.kind() != &TokenKind::Close {
-                    arguments.push(self.expression(6)?);
+                    arguments.push(self.expression(7)?);
                     self.newlines();
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -1491,10 +1491,13 @@ impl Parser {
             let (precedence, op) = match self.kind() {
                 TokenKind::Operator(BinaryOp::Or) => (1, Some(BinaryOp::Or)),
                 TokenKind::Operator(BinaryOp::And) => (2, Some(BinaryOp::And)),
+                TokenKind::Word(word) if word.eq_ignore_ascii_case("-f") => {
+                    (5, Some(BinaryOp::Format))
+                }
                 TokenKind::Operator(op) => (3, Some(*op)),
                 TokenKind::Plus => (4, Some(BinaryOp::Add)),
                 TokenKind::Minus => (4, Some(BinaryOp::Subtract)),
-                TokenKind::Comma if !self.parameter_default => (5, None),
+                TokenKind::Comma if !self.parameter_default => (6, None),
                 _ => break,
             };
             if precedence < minimum {
@@ -1854,6 +1857,47 @@ fn validate_with_state(
 }
 
 impl Validator<'_> {
+    fn native_scalar_type(&self, value: &Expr) -> Option<crate::native_api::ResultType> {
+        use crate::native_api::ResultType;
+        match ungroup(value) {
+            Expr::Variable(Variable::Local(name)) => crate::native_api::automatic_type(name),
+            Expr::StaticMember(ty, name) => crate::native_api::static_property_type(ty, name).ok(),
+            Expr::Member(receiver, name) => {
+                let ResultType::Object(kind) = self.native_scalar_type(receiver)? else {
+                    return None;
+                };
+                crate::native_api::property_type(kind, name).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn startup_string(&self, value: &Expr) -> bool {
+        matches!(
+            constant_expr(value, &self.constants),
+            Some(Value::String(_))
+        ) || matches!(
+            ungroup(value),
+            Expr::Binary(_, BinaryOp::Format, _) | Expr::Interpolated(_)
+        ) || matches!(
+            self.native_scalar_type(value),
+            Some(crate::native_api::ResultType::Text)
+        )
+    }
+
+    fn startup_scalar(&self, value: &Expr) -> bool {
+        constant_expr(value, &self.constants)
+            .is_some_and(|value| crate::startup::format_scalar(&value))
+            || self.integer_expr(value)
+            || self.startup_string(value)
+            || matches!(
+                self.native_scalar_type(value),
+                Some(
+                    crate::native_api::ResultType::Integer | crate::native_api::ResultType::Boolean
+                )
+            )
+    }
+
     fn projected_property(&self, shape: Shape, name: &str) -> Option<Shape> {
         let Shape::ProjectedScalars(index) = shape else {
             return None;
@@ -2401,6 +2445,14 @@ impl Validator<'_> {
                 Statement::Pipeline(pipeline) => self.pipeline(pipeline, display)?,
                 Statement::Assignment { target, value, op } => {
                     self.variable(target, true)?;
+                    if matches!(target, Variable::Local(name) if name.eq_ignore_ascii_case("erroractionpreference"))
+                        && (!matches!(op, AssignOp::Set | AssignOp::Bind)
+                            || !matches!(constant_assignment(value, &self.constants), Some(Value::String(action)) if action.eq_ignore_ascii_case("Stop")))
+                    {
+                        return Err(Unsupported::new(
+                            "ErrorActionPreference supports only a statically known Stop value",
+                        ));
+                    }
                     let shape = self.script(value, false, false)?;
                     if shape == Shape::Api(ApiType::ChildProcess) {
                         let Variable::Local(name) = target else {
@@ -2590,6 +2642,11 @@ impl Validator<'_> {
                     body,
                 } => {
                     self.variable(&Variable::Local(variable.clone()), true)?;
+                    if variable.eq_ignore_ascii_case("erroractionpreference") {
+                        return Err(Unsupported::new(
+                            "ErrorActionPreference requires a literal Stop assignment, not an iteration binding",
+                        ));
+                    }
                     let shape = self.expr(iterable)?;
                     if shape == Shape::Block {
                         return Err(Unsupported::new(
@@ -2759,6 +2816,16 @@ impl Validator<'_> {
             return Ok(Shape::Scalar);
         };
         let name = name.to_ascii_lowercase();
+        if let Some(result) = crate::native_api::automatic_type(&name) {
+            return if assigning {
+                Err(Unsupported::new("native identity variables are read-only"))
+            } else {
+                Ok(api_shape(result))
+            };
+        }
+        if name == "erroractionpreference" {
+            return Ok(Shape::Text);
+        }
         if name == "matches" {
             return if !assigning && self.constants.contains_key("proof:matches") {
                 Ok(Shape::Unknown)
@@ -2894,6 +2961,27 @@ impl Validator<'_> {
                     .map_err(|error| Unsupported::new(error.message))?,
             ),
             Expr::Call(target, arguments) => {
+                if matches!(target.as_ref(), Expr::StaticMember(ty, name) if crate::native_api::console_write_line(ty, name))
+                {
+                    if self.current.is_some() || self.loop_boundary.is_some() {
+                        return Err(Unsupported::new(
+                            "Console.WriteLine in callbacks/loops is not qualified",
+                        ));
+                    }
+                    if arguments.len() != 1 {
+                        return Err(Unsupported::new(
+                            "Console.WriteLine supports exactly one proven string argument",
+                        ));
+                    }
+                    self.expr(&arguments[0])?;
+                    if !self.startup_string(&arguments[0]) {
+                        return Err(Unsupported::new(
+                            "Console.WriteLine supports exactly one proven string argument",
+                        ));
+                    }
+                    self.depth -= 1;
+                    return Ok(Shape::Scalar);
+                }
                 if self.current.is_some() || self.loop_boundary.is_some() {
                     return Err(Unsupported::new(
                         "native API calls in callbacks/loops require an iteration-aware proof",
@@ -3170,6 +3258,43 @@ impl Validator<'_> {
                 let left_shape = self.expr(left)?;
                 let initialized = self.constants.get("proof:matches").cloned();
                 let right_shape = self.expr(right)?;
+                if *op == BinaryOp::Format {
+                    let Some(Value::String(template)) = constant_expr(left, &self.constants) else {
+                        return Err(Unsupported::new(
+                            "format template must be a statically known string",
+                        ));
+                    };
+                    let (arguments, expand_array) = match ungroup(right) {
+                        Expr::Array(values) => (values.as_slice(), false),
+                        value => (std::slice::from_ref(value), true),
+                    };
+                    let mut count = 0;
+                    for argument in arguments {
+                        if let Some(value) = constant_expr(argument, &self.constants) {
+                            let values = match &value {
+                                Value::Array(values) if expand_array => values.as_slice(),
+                                value => std::slice::from_ref(value),
+                            };
+                            if !values.iter().all(crate::startup::format_scalar) {
+                                return Err(Unsupported::new(
+                                    "format arguments require proven scalar strings, integers, Boolean or null",
+                                ));
+                            }
+                            count += values.len();
+                        } else {
+                            if !self.startup_scalar(argument) || self.array_expr(argument) {
+                                return Err(Unsupported::new(
+                                    "format argument type is not proven scalar",
+                                ));
+                            }
+                            count += 1;
+                        }
+                    }
+                    crate::startup::validate_format(&template, count)
+                        .map_err(|error| Unsupported::new(error.message))?;
+                    self.depth -= 1;
+                    return Ok(Shape::Text);
+                }
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     self.constants.remove("proof:matches");
                     if let Some(value) = initialized {
@@ -7054,7 +7179,11 @@ mod tests {
             ("..", None, Some("..")),
             (".github", None, Some(".github")),
             ("-Path .github", Some("Path"), Some(".github")),
-            ("-LiteralPath .config\\child", Some("LiteralPath"), Some(".config\\child")),
+            (
+                "-LiteralPath .config\\child",
+                Some("LiteralPath"),
+                Some(".config\\child"),
+            ),
             (".Name", None, Some(".Name")),
             ("-Path ..", Some("Path"), Some("..")),
             ("-LiteralPath ..", Some("LiteralPath"), Some("..")),
