@@ -757,13 +757,20 @@ Host policy integration and production deployment require separate qualification
 
 For an explicitly unsigned local artifact, run
 `node tools\package-release.cjs <new-directory-outside-checkout>` from a clean
-committed revision. It uses `cargo build --release --locked` and produces
+committed revision. It uses `cargo build --release --locked --target <Windows-MSVC-triple>`
+for the native x64 or ARM64 architecture and produces
 exactly five files: the executable, interactive-only editor DLL, short runtime
 README, consolidated license file and build identity. The identity records
 component hashes, source revision/compiler information and hashes/byte ranges
 for every embedded project/dependency notice. It never overwrites an
 existing destination or publishes a release. This is a traceable local package,
 not proof of bit-for-bit reproducible builds or signed production readiness.
+Notices follow the executable and editor DLL's reachable dependency edges from
+Cargo metadata filtered for that same target, including build tools and
+procedural-macro dependencies conservatively. Unrelated platform and dev-only
+dependencies are excluded. Reachable vendored/path crates retain their notices;
+only the project's two package roots are excluded from dependency notices.
+This attribution inventory is not a measurement of linked code or binary size.
 The clipboard-win 5.5.0 archive omits its declared BSL-1.0 license file.
 Its [pinned upstream license](https://raw.githubusercontent.com/DoumanAsh/clipboard-win/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE)
 is included under `third-party\clipboard-win-5.5.0\LICENSE`; packaging verifies

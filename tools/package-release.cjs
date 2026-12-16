@@ -18,6 +18,70 @@ const reviewedNotices = {
   }
 };
 
+function selectedDependencies(metadata) {
+  const invalid = () => { throw new Error("Malformed or incomplete Cargo dependency graph; cannot select release notices."); };
+  if (!Array.isArray(metadata?.packages) || !Array.isArray(metadata.workspace_members)
+    || !Array.isArray(metadata.resolve?.nodes)) invalid();
+  const packages = new Map(), nodes = new Map();
+  for (const package of metadata.packages) {
+    if (!package || typeof package.id !== "string" || packages.has(package.id)) invalid();
+    packages.set(package.id, package);
+  }
+  for (const node of metadata.resolve.nodes) {
+    if (!node || typeof node.id !== "string" || nodes.has(node.id)) invalid();
+    nodes.set(node.id, node);
+  }
+  const roots = ["native-pwsh", "native-pwsh-repl"].map(name => {
+    const matches = metadata.packages.filter(package => package.name === name
+      && metadata.workspace_members.includes(package.id));
+    if (matches.length !== 1) invalid();
+    return matches[0].id;
+  });
+  const pending = [...roots], selected = new Set();
+  while (pending.length) {
+    const id = pending.pop();
+    if (selected.has(id)) continue;
+    const node = nodes.get(id), package = packages.get(id);
+    if (!package || !node || !Array.isArray(node.deps)) invalid();
+    selected.add(id);
+    for (const dependency of node.deps) {
+      if (!dependency || typeof dependency.pkg !== "string" || !Array.isArray(dependency.dep_kinds)
+        || dependency.dep_kinds.length === 0) invalid();
+      for (const kind of dependency.dep_kinds) {
+        if (!kind || ![null, "build", "dev"].includes(kind.kind)) invalid();
+        if (kind.kind !== "dev") pending.push(dependency.pkg);
+      }
+    }
+  }
+  return metadata.packages.filter(package => selected.has(package.id) && !roots.includes(package.id));
+}
+
+function dependencyNotices(root, cargoMetadata) {
+  return selectedDependencies(cargoMetadata).map(package => {
+    if (typeof package.name !== "string" || typeof package.version !== "string"
+      || typeof package.manifest_path !== "string")
+      throw new Error("Malformed Cargo package identity; cannot collect release notices.");
+    let directory = path.dirname(package.manifest_path);
+    let files = fs.readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isFile() && /^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICES?|UNLICENSE)([-._]|$)/i.test(entry.name))
+      .map(entry => entry.name).sort();
+    let noticeSource;
+    if (!files.length) {
+      const reviewed = reviewedNotices[`${package.name}@${package.version}`];
+      if (!reviewed || package.license !== reviewed.license || package.repository !== reviewed.repository
+        || package.source !== "registry+https://github.com/rust-lang/crates.io-index")
+        throw new Error(`Dependency ${package.name} has no bundled license/notice file; review before packaging.`);
+      directory = path.join(root, "third-party", `${package.name}-${package.version}`);
+      const license = fs.readFileSync(path.join(directory, "LICENSE"));
+      if (digest(license) !== reviewed.sha256)
+        throw new Error(`Reviewed license for ${package.name} changed; review before packaging.`);
+      files = ["LICENSE"];
+      noticeSource = { noticeSource: reviewed.source, noticeSHA256: reviewed.sha256 };
+    }
+    return { name: package.name, version: package.version, license: package.license, directory, files, ...noticeSource };
+  });
+}
+
 function packageRelease(root, destination) {
   const command = (exe, args) => {
     const result = spawnSync(exe, args, { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
@@ -32,39 +96,19 @@ function packageRelease(root, destination) {
   const revision = command("git", ["rev-parse", "HEAD"]);
   const version = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
   if (!version) throw new Error("Missing package version.");
+  const target = `${process.arch === "x64" ? "x86_64" : "aarch64"}-pc-windows-msvc`;
   // Qualification is deliberately separate; this command must not manufacture a
   // passing test result or publish an unsigned local build as an official release.
-  command("cargo", ["build", "--release", "--locked"]);
-  const cargoMetadata = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked"]));
-  const exe = path.join(cargoMetadata.target_directory, "release", "native-pwsh.exe");
+  command("cargo", ["build", "--release", "--locked", "--target", target]);
+  const cargoMetadata = JSON.parse(command("cargo", ["metadata", "--format-version", "1", "--locked", "--filter-platform", target]));
+  const dependencies = dependencyNotices(root, cargoMetadata);
+  const exe = path.join(cargoMetadata.target_directory, target, "release", "native-pwsh.exe");
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(exe)).digest("hex");
-  const editor = path.join(cargoMetadata.target_directory, "release", "native_pwsh_repl.dll");
+  const editor = path.join(cargoMetadata.target_directory, target, "release", "native_pwsh_repl.dll");
   const editorSHA256 = crypto.createHash("sha256").update(fs.readFileSync(editor)).digest("hex");
-  const dependencies = cargoMetadata.packages
-    .filter(package => package.source)
-    .map(package => {
-      let directory = path.dirname(package.manifest_path);
-      let files = fs.readdirSync(directory, { withFileTypes: true })
-        .filter(entry => entry.isFile() && /^(LICENSE|COPYING|NOTICE)([-._]|$)/i.test(entry.name))
-        .map(entry => entry.name);
-      let noticeSource;
-      if (!files.length) {
-        const reviewed = reviewedNotices[`${package.name}@${package.version}`];
-        if (!reviewed || package.license !== reviewed.license || package.repository !== reviewed.repository
-          || package.source !== "registry+https://github.com/rust-lang/crates.io-index")
-          throw new Error(`Dependency ${package.name} has no bundled license/notice file; review before packaging.`);
-        directory = path.join(root, "third-party", `${package.name}-${package.version}`);
-        const license = fs.readFileSync(path.join(directory, "LICENSE"));
-        if (crypto.createHash("sha256").update(license).digest("hex") !== reviewed.sha256)
-          throw new Error(`Reviewed license for ${package.name} changed; review before packaging.`);
-        files = ["LICENSE"];
-        noticeSource = { noticeSource: reviewed.source, noticeSHA256: reviewed.sha256 };
-      }
-      return { name: package.name, version: package.version, license: package.license, directory, files, ...noticeSource };
-    });
   const metadata = {
     version, revision,
-    platform: process.platform, architecture: process.arch,
+    platform: process.platform, architecture: process.arch, target,
     rust: command("rustc", ["--version"]), cargo: command("cargo", ["--version"]),
     executable: "native-pwsh.exe", sha256,
     interactiveComponent: { file: "native_pwsh_repl.dll", sha256: editorSHA256,
@@ -76,8 +120,7 @@ function packageRelease(root, destination) {
   return writePackage(destination, metadata, exe, editor, fs.readFileSync(path.join(root, "LICENSE.txt")), dependencies);
 }
 
-function writePackage(destination, identity, exe, editor, projectLicense, dependencies) {
-  const { version, revision, architecture } = identity;
+function bundleLicenses(projectLicense, dependencies) {
   const licenseParts = [projectLicense];
   let licenseOffset = projectLicense.length;
   const append = bytes => { licenseParts.push(bytes); licenseOffset += bytes.length; };
@@ -91,6 +134,7 @@ function writePackage(destination, identity, exe, editor, projectLicense, depend
     for (const file of dependency.files) {
       append(Buffer.from(`\n--- ${file} ---\n`));
       const notice = fs.readFileSync(path.join(dependency.directory, file));
+      if (!notice.length) throw new Error(`Dependency ${dependency.name} has an empty notice: ${file}`);
       record.notices.push({ name: file, offset: licenseOffset, bytes: notice.length, sha256: digest(notice) });
       append(notice);
     }
@@ -98,6 +142,12 @@ function writePackage(destination, identity, exe, editor, projectLicense, depend
   }
   const bundledLicense = Buffer.concat(licenseParts);
   licenses.sha256 = digest(bundledLicense);
+  return { bundledLicense, licenses };
+}
+
+function writePackage(destination, identity, exe, editor, projectLicense, dependencies) {
+  const { version, revision, architecture } = identity;
+  const { bundledLicense, licenses } = bundleLicenses(projectLicense, dependencies);
   const readme = `# native-pwsh ${version} for Windows ${architecture}
 
 Unsigned experimental native PowerShell-compatible subset.
@@ -164,4 +214,4 @@ if (require.main === module) {
     console.log(JSON.stringify({ destination: absolute, ...metadata }, null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { packageRelease, writePackage, PACKAGE_FILES };
+module.exports = { packageRelease, writePackage, selectedDependencies, dependencyNotices, bundleLicenses, PACKAGE_FILES };
