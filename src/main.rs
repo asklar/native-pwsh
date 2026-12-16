@@ -202,6 +202,7 @@ fn run(options: Options) -> Result<i32, EngineError> {
     }
     let initialization = process::PhaseTimer::start("context");
     let mut context = Context::current()?;
+    context.shell_filesystem_streaming = true;
     drop(initialization);
     let cancellation = process::PhaseTimer::start("console.install");
     #[cfg(windows)]

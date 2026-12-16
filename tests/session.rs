@@ -478,6 +478,7 @@ fn recursive_display_stops_on_sink_failure_or_cancellation_without_replay() {
     }
     let fixture = listing_fixture();
     let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
     session.context.limits.max_output_bytes = 64 * 1024;
     for cancel in [false, true] {
         let mut output = Interrupt {
@@ -726,6 +727,7 @@ fn recursive_object_pipeline_observes_runtime_changes_and_positive_first_stops_p
 fn recursive_object_pipeline_preflight_cancellation_and_callback_retention_remain_bounded() {
     let fixture = listing_fixture();
     let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
     session.context.limits.max_output_bytes = 64 * 1024;
     submit(&mut session, "$x=7");
     let mut output = CapturedOutput::default();
@@ -786,4 +788,118 @@ fn filesystem_producer_gate_preserves_environment_provider_streaming_tail_dispat
         ).trim(),
         "environment-value"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_streaming_selects_all_8192_files_without_cumulative_value_exhaustion() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    for directory in 0..128 {
+        let path = fixture.path().join(format!("d{directory:03}"));
+        std::fs::create_dir(&path).unwrap();
+        for file in 0..64 {
+            std::fs::write(path.join(format!("f{file:02}.txt")), vec![b'x'; 4096]).unwrap();
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_native-pwsh"))
+        .current_dir(fixture.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .args([
+            "-mode",
+            "native-only",
+            "-nop",
+            "-noni",
+            "-c",
+            "gci -recurse | where-object -Property Length -gt 3000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches(".txt").count(), 8192);
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_streaming_scopes_count_work_and_output_exemptions_to_filesystem_display() {
+    let fixture = FreshWorkingDirectory::new().unwrap();
+    for parent in 0..8 {
+        for directory in 0..8 {
+            let path = fixture
+                .path()
+                .join(format!("parent-{parent}"))
+                .join(format!("directory-{directory}"));
+            std::fs::create_dir_all(&path).unwrap();
+            for file in 0..32 {
+                std::fs::write(path.join(format!("file-{file:02}.txt")), b"x").unwrap();
+            }
+        }
+    }
+    let mut session = session(&fixture);
+    assert!(
+        !session.context.shell_filesystem_streaming,
+        "embedding defaults stay bounded"
+    );
+    session.context.limits.max_values = 128;
+    session.context.limits.max_steps = 512;
+    session.context.limits.max_output_bytes = 128 * 1024;
+    let source = "gci -recurse | Where-Object -Property Length -gt 0";
+    let error = session
+        .execute(source, &mut CapturedOutput::default())
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Unsupported(_)), "{error}");
+    session.context.shell_filesystem_streaming = true;
+    let stdout = submit(&mut session, source);
+    assert_eq!(stdout.matches(".txt").count(), 2048);
+    assert!(stdout.len() > session.context.limits.max_output_bytes);
+    for source in [
+        "$all=@(gci -recurse)",
+        "gci -recurse | Sort-Object Name",
+        "while($true) { 1 }",
+        "gci -recurse | ForEach-Object { while($true) { 1 } }",
+    ] {
+        assert!(
+            session
+                .execute(source, &mut CapturedOutput::default())
+                .is_err(),
+            "{source}"
+        );
+    }
+    let mut output = CapturedOutput::default();
+    let error = session
+        .execute(
+            "$x=7; gci -recurse | Where-Object -Property Length -gt 0; while($true) { 1 }",
+            &mut output,
+        )
+        .unwrap_err();
+    assert!(matches!(error, SessionError::Execution(_)), "{error}");
+    assert_eq!(submit(&mut session, "$x").trim(), "7");
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_streaming_preserves_live_directory_depth_and_later_statement_limits() {
+    let fixture = listing_fixture();
+    let mut session = session(&fixture);
+    session.context.shell_filesystem_streaming = true;
+    session.context.limits.max_output_bytes = 4096;
+    assert!(session
+        .execute("gci -recurse", &mut CapturedOutput::default())
+        .unwrap_err()
+        .to_string()
+        .contains("retained-byte"));
+    session.context.limits.max_output_bytes = 64 * 1024;
+    session.context.limits.max_depth = 0;
+    assert!(session
+        .execute("gci -recurse", &mut CapturedOutput::default())
+        .unwrap_err()
+        .to_string()
+        .contains("depth"));
 }

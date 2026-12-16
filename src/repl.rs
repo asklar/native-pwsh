@@ -166,6 +166,7 @@ impl Output for InteractiveOutput<'_> {
 #[inline(never)]
 pub(super) fn run(no_logo: bool) -> Result<i32, EngineError> {
     let mut context = Context::current()?;
+    context.shell_filesystem_streaming = true;
     context.clear_host = true;
     context.native_console = true;
     let mut editor = Editor::new(context.limits.max_source_bytes)?;

@@ -18,6 +18,7 @@ enum Destination {
 
 /// Open destinations before invoking a command, not after collecting its output.
 pub struct PreparedSink {
+    streaming: bool,
     files: Vec<File>,
     destinations: [Destination; 2],
     max_bytes: usize,
@@ -48,6 +49,7 @@ pub fn prepare(
         }
     }
     let mut sink = PreparedSink {
+        streaming: false,
         files: Vec::new(),
         destinations: [
             Destination::Console(Stream::Output),
@@ -114,6 +116,10 @@ fn stream_index(stream: u8) -> Result<usize, EngineError> {
 }
 
 impl PreparedSink {
+    pub(crate) fn enable_streaming(&mut self) {
+        self.streaming = true;
+    }
+
     pub fn write_structured_output(
         &mut self,
         values: &[Value],
@@ -261,6 +267,17 @@ impl PreparedSink {
         bytes: &[u8],
         output: &mut dyn Output,
     ) -> Result<(), EngineError> {
+        if self.streaming {
+            if bytes.len() > self.max_bytes {
+                return Err(EngineError::new("Output chunk byte limit exceeded"));
+            }
+            return match self.destinations[if stream == Stream::Output { 0 } else { 1 }] {
+                Destination::Console(stream) => output.write_streamed(stream, bytes),
+                _ => Err(EngineError::new(
+                    "shell streaming requires an unredirected sink",
+                )),
+            };
+        }
         self.written = self
             .written
             .checked_add(bytes.len())

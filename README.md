@@ -732,7 +732,17 @@ Memory is bounded by active sorted-directory buffers, per-input callback output
 and explicitly retained state, not the complete recursive result.
 Preflight still scans all source metadata and later statements before source
 effects, including for `-First 1`; runtime streaming does not remove that initial
-scan. Traversal, depth, cancellation, work and total-output quotas remain.
+scan. Normal CLI and REPL filesystem streams do not impose cumulative
+result-count, traversal-work or formatted-output-byte quotas. Drained inputs
+release both value-count and byte reservations; callback-retained state stays
+charged. Cancellation, sink backpressure and per-input work limits remain.
+Active sorted-directory buffers, individual output chunks and traversal depth
+are still bounded (16 MiB and depth 64 by default); very wide or deep trees
+can still reach those limits. External sorting/spill support is not implemented.
+Library contexts keep finite cumulative quotas by default, including contexts
+created with `Context::current()` or `Context::from_snapshot()`. Shell streaming
+is a separate explicit opt-in via `Context::shell_filesystem_streaming`, enabled
+by the CLI and REPL entry points only; it does not change `Limits` globally.
 Captures such as `@(dir -Recurse)`, sorting/aggregation pipelines, redirections,
 path arrays, wildcard paths and Include/Exclude forms keep bounded batch
 collection and can still reject a large result before any source effects.

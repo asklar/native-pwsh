@@ -293,6 +293,21 @@ struct LimitedOutput<'a> {
 }
 
 impl Output for LimitedOutput<'_> {
+    fn write_streamed(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = if bytes.len() <= self.maximum {
+            self.output.write_streamed(stream, bytes)
+        } else {
+            Err(EngineError::new("output chunk byte limit exceeded"))
+        };
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
     fn write_host(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
@@ -444,16 +459,23 @@ impl Evaluator<'_> {
         self.reserve(count, bytes)
     }
 
-    fn stream_retained_bytes(&self) -> Result<usize, EngineError> {
+    fn stream_retained_size(&self) -> Result<(usize, usize), EngineError> {
+        let mut count = 0usize;
         let mut bytes = 0usize;
         for (name, value) in &self.locals {
-            let (_, retained) = size(value, self.context.limits.max_depth)?;
+            let (values, retained) = size(value, self.context.limits.max_depth)?;
+            count = count
+                .checked_add(values)
+                .ok_or_else(|| EngineError::new("stream retained value size overflow"))?;
             bytes = bytes
                 .checked_add(name.len())
                 .and_then(|bytes| bytes.checked_add(retained))
                 .ok_or_else(|| EngineError::new("stream retained byte size overflow"))?;
         }
         for (name, value) in &self.context.environment {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| EngineError::new("stream retained environment count overflow"))?;
             bytes = name
                 .len()
                 .checked_add(value.len())
@@ -461,7 +483,7 @@ impl Evaluator<'_> {
                 .and_then(|length| bytes.checked_add(length))
                 .ok_or_else(|| EngineError::new("stream environment byte size overflow"))?;
         }
-        Ok(bytes)
+        Ok((count, bytes))
     }
 
     fn retained_state_changed(&mut self) -> Result<(), EngineError> {
@@ -1717,8 +1739,31 @@ impl Evaluator<'_> {
         source: StreamSource,
         mut sink: crate::sinks::PreparedSink,
         capture: bool,
+        success: bool,
+    ) -> Result<Run, EngineError> {
+        let shell = matches!(&source, StreamSource::FileSystem(_))
+            && !capture
+            && self.context.shell_filesystem_streaming;
+        if shell {
+            sink.enable_streaming();
+        }
+        let previous = self.output_session.set_streaming(shell);
+        let result = self.stream_tail_inner(pipeline, source, sink, capture, success);
+        self.output_session.set_streaming(previous);
+        result
+    }
+
+    fn stream_tail_inner(
+        &mut self,
+        pipeline: &Pipeline,
+        source: StreamSource,
+        mut sink: crate::sinks::PreparedSink,
+        capture: bool,
         mut success: bool,
     ) -> Result<Run, EngineError> {
+        let shell = matches!(&source, StreamSource::FileSystem(_))
+            && !capture
+            && self.context.shell_filesystem_streaming;
         let mut stages = Vec::new();
         for stage in &pipeline.stages[1..] {
             let Stage::Command(command) = stage else {
@@ -1739,10 +1784,10 @@ impl Evaluator<'_> {
         let mut result = Run::default();
         let mut ephemeral = if matches!(&source, StreamSource::FileSystem(_)) && !capture {
             Some((
-                self.value_bytes,
-                self.stream_retained_bytes()?,
+                (self.values, self.value_bytes, self.steps),
+                self.stream_retained_size()?,
                 self.retained_revision,
-                0usize,
+                (0usize, 0usize),
             ))
         } else {
             None
@@ -1774,15 +1819,30 @@ impl Evaluator<'_> {
                         // invalidate the snapshot; native API handles retain
                         // their separate heap budget rather than owned fields.
                         if *revision != self.retained_revision {
-                            *growth = self.stream_retained_bytes()?.saturating_sub(*retained);
+                            let current = self.stream_retained_size()?;
+                            *growth = (
+                                current.0.saturating_sub(retained.0),
+                                current.1.saturating_sub(retained.1),
+                            );
                             *revision = self.retained_revision;
                         }
                         self.value_bytes = base
-                            .checked_add(*growth)
+                            .1
+                            .checked_add(growth.1)
                             .filter(|bytes| *bytes <= self.context.limits.max_output_bytes)
                             .ok_or_else(|| {
                                 EngineError::new("stream retained byte limit exceeded")
                             })?;
+                        if shell {
+                            self.values = base
+                                .0
+                                .checked_add(growth.0)
+                                .filter(|values| *values <= self.context.limits.max_values)
+                                .ok_or_else(|| {
+                                    EngineError::new("stream retained value limit exceeded")
+                                })?;
+                            self.steps = base.2;
+                        }
                     }
                     if let Some(reader) = &mut filesystem {
                         use crate::intrinsics::filesystem::ChildItemEvent;
@@ -4993,6 +5053,7 @@ mod tests {
     #[test]
     fn filesystem_stream_reclaims_transients_but_not_callback_retained_objects() {
         let mut context = context();
+        context.shell_filesystem_streaming = true;
         for directory in 0..16 {
             let path = context.cwd.join(format!("directory-{directory:02}"));
             std::fs::create_dir(&path).unwrap();
@@ -5029,6 +5090,7 @@ mod tests {
             ),
         ] {
             let mut context = context();
+            context.shell_filesystem_streaming = true;
             for directory in 0..16 {
                 let path = context.cwd.join(format!("directory-{directory:02}"));
                 std::fs::create_dir(&path).unwrap();
@@ -5052,6 +5114,7 @@ mod tests {
     #[test]
     fn filesystem_stream_retention_cache_keeps_implicit_regex_captures() {
         let mut context = context();
+        context.shell_filesystem_streaming = true;
         let path = context.cwd.join("child");
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("file.txt"), b"x").unwrap();
@@ -5072,6 +5135,57 @@ mod tests {
         };
         assert_eq!(captures.fields["0"], Value::String("file".into()));
         assert_eq!(captures.fields["1"], Value::String("file".into()));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shell_streaming_never_reclaims_callback_owned_value_counts() {
+        let mut context = context();
+        context.shell_filesystem_streaming = true;
+        context.limits.max_values = 100;
+        for directory in 0..8 {
+            let path = context.cwd.join(format!("d{directory}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..8 {
+                std::fs::write(path.join(format!("f{file}.txt")), b"x").unwrap();
+            }
+        }
+        let script =
+            crate::frontend::parse("$kept=@(); gci -recurse | ForEach-Object { $kept += $_ }")
+                .unwrap();
+        let mut state = ExecutionState::default();
+        let error = execute_stateful(
+            &script,
+            &mut context,
+            &mut CapturedOutput::default(),
+            &mut state,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("value limit"), "{error}");
+        let Value::Array(kept) = &state.locals["kept"] else {
+            panic!()
+        };
+        assert!(!kept.is_empty() && kept.len() < 72);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shell_streaming_does_not_reset_native_api_heap_ownership() {
+        let mut context = context();
+        context.shell_filesystem_streaming = true;
+        context.limits.max_values = 32;
+        for directory in 0..8 {
+            let path = context.cwd.join(format!("d{directory}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..8 {
+                std::fs::write(path.join(format!("f{file}.txt")), b"x").unwrap();
+            }
+        }
+        let script = crate::frontend::parse(
+            "gci -recurse | ForEach-Object { $discard = [System.Diagnostics.ProcessStartInfo]::new() }",
+        ).unwrap();
+        let error = execute(&script, &mut context, &mut CapturedOutput::default()).unwrap_err();
+        assert!(error.message.contains("native API object limit"), "{error}");
     }
 
     #[test]

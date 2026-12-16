@@ -222,6 +222,7 @@ enum View {
 }
 
 pub struct OutputSession {
+    streaming: bool,
     profile: RenderingProfile,
     columns: usize,
     wrap_group: bool,
@@ -246,6 +247,7 @@ impl OutputSession {
 
     pub(crate) fn from_profile(profile: RenderingProfile, cwd: String, limit: usize) -> Self {
         Self {
+            streaming: false,
             profile,
             columns: profile.width.saturating_sub(1),
             wrap_group: true,
@@ -289,12 +291,19 @@ impl OutputSession {
     }
 
     fn account(&mut self, text: String) -> Result<Vec<u8>, EngineError> {
+        if self.streaming {
+            return checked(text, self.limit);
+        }
         self.bytes = self
             .bytes
             .checked_add(text.len())
             .filter(|value| *value <= self.limit)
             .ok_or_else(|| EngineError::new("Formatted output byte limit exceeded"))?;
         Ok(text.into_bytes())
+    }
+
+    pub(crate) fn set_streaming(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.streaming, enabled)
     }
 
     pub fn finish(&mut self, output: &mut dyn Output) -> Result<(), EngineError> {

@@ -347,6 +347,8 @@ impl ChildItemSource {
         context: &Context,
         mut budget: ListingBudget,
     ) -> Result<Self, EngineError> {
+        budget.shell_stream = context.shell_filesystem_streaming;
+        budget.pattern.shell_stream = context.shell_filesystem_streaming;
         context.check_cancelled()?;
         validate_args("get-childitem", &args)?;
         if !stream_source_eligible(&args) {
@@ -2231,6 +2233,7 @@ fn descend(args: &BoundArgs, depth: usize) -> bool {
 }
 
 struct ListingBudget {
+    shell_stream: bool,
     retained: usize,
     limit: usize,
     pattern: PatternBudget,
@@ -2238,6 +2241,7 @@ struct ListingBudget {
 
 #[derive(Clone)]
 struct PatternBudget {
+    shell_stream: bool,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     steps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     limit: usize,
@@ -2252,6 +2256,13 @@ impl PatternBudget {
         let cost = names
             .checked_mul(tokens)
             .ok_or_else(|| EngineError::new("filesystem pattern step limit exceeded"))?;
+        if self.shell_stream {
+            return if cost <= self.limit {
+                Ok(())
+            } else {
+                Err(EngineError::new("filesystem pattern step limit exceeded"))
+            };
+        }
         self.steps
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
                 steps.checked_add(cost).filter(|steps| *steps <= self.limit)
@@ -2264,9 +2275,11 @@ impl PatternBudget {
 impl ListingBudget {
     fn new(context: &Context) -> Self {
         Self {
+            shell_stream: false,
             retained: 0,
             limit: context.limits.max_output_bytes,
             pattern: PatternBudget {
+                shell_stream: false,
                 cancelled: context.cancelled.clone(),
                 steps: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 limit: context.limits.max_steps,
@@ -3098,8 +3111,9 @@ impl ReadQuery<'_> {
         for entry in iterator {
             self.context.check_cancelled()?;
             self.visited += 1;
-            if self.visited > self.context.limits.max_values
-                || self.visited > self.context.limits.max_steps
+            if !self.budget.shell_stream
+                && (self.visited > self.context.limits.max_values
+                    || self.visited > self.context.limits.max_steps)
             {
                 return Err(EngineError::new(
                     "filesystem enumeration count limit exceeded",

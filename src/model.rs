@@ -585,6 +585,9 @@ pub struct Context {
     pub rendering: RenderingProfile,
     pub clear_host: bool,
     pub native_console: bool,
+    /// Opt-in shell policy for uncaptured, qualified filesystem streams only.
+    /// Live memory, individual callback work and traversal depth stay bounded.
+    pub shell_filesystem_streaming: bool,
     pub(crate) api: Option<std::sync::Arc<std::sync::Mutex<crate::native_api::Heap>>>,
 }
 
@@ -606,6 +609,7 @@ impl Context {
             rendering,
             clear_host: false,
             native_console: false,
+            shell_filesystem_streaming: false,
             api: None,
         }
     }
@@ -668,6 +672,11 @@ pub trait Output {
     /// Success does not imply durable storage. Object formatting precedes this
     /// boundary; standalone native command bytes pass through unchanged.
     fn write(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError>;
+
+    /// Already formatted shell-stream output; not retained interpreter data.
+    fn write_streamed(&mut self, stream: Stream, bytes: &[u8]) -> Result<(), EngineError> {
+        self.write(stream, bytes)
+    }
 
     fn clear_host(&mut self) -> Result<(), EngineError> {
         Err(EngineError::new(
