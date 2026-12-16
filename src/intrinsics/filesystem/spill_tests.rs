@@ -19,6 +19,67 @@ fn row(order: usize) -> Row {
 }
 
 #[test]
+fn memory_cursor_reclaims_consumed_rows_allocation_and_early_drop() {
+    let context = Context::current().unwrap();
+    let workspace = Workspace::new(&context, Path::new("C:\\fixture")).unwrap();
+    let mut sorter = Sorter::new(4096, true, workspace.clone());
+    for order in 0..3 {
+        sorter.push(row(order), &context).unwrap();
+    }
+    let mut cursor = sorter.finish(&context).unwrap();
+    assert!(matches!(cursor, Cursor::Memory(_)));
+    let retained = workspace.retained.load(Ordering::Relaxed);
+    let item = cursor.next(&context).unwrap().unwrap();
+    assert_eq!(
+        workspace.retained.load(Ordering::Relaxed),
+        retained - item.bytes()
+    );
+    drop(item);
+    cursor.next(&context).unwrap().unwrap();
+    cursor.next(&context).unwrap().unwrap();
+    assert!(matches!(cursor, Cursor::Empty));
+    assert_eq!(workspace.retained.load(Ordering::Relaxed), 0);
+    assert!(!workspace.path.exists());
+
+    let mut sorter = Sorter::new(4096, true, workspace.clone());
+    sorter.push(row(0), &context).unwrap();
+    let cursor = sorter.finish(&context).unwrap();
+    assert!(workspace.retained.load(Ordering::Relaxed) > 0);
+    drop(cursor);
+    assert_eq!(workspace.retained.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn cursors_share_a_finite_memory_budget_and_release_it_for_later_directories() {
+    let mut context = Context::current().unwrap();
+    context.limits.max_output_bytes = 32 * 1024;
+    let workspace = Workspace::new(&context, Path::new("C:\\fixture")).unwrap();
+    let mut cursors = Vec::new();
+    let mut saw_disk = false;
+    for _ in 0..12 {
+        let mut sorter = Sorter::new(4096, true, workspace.clone());
+        for order in 0..3 {
+            sorter.push(row(order), &context).unwrap();
+        }
+        let cursor = sorter.finish(&context).unwrap();
+        saw_disk |= matches!(cursor, Cursor::Disk(_));
+        assert!(workspace.retained.load(Ordering::Relaxed) <= workspace.memory_limit);
+        cursors.push(cursor);
+    }
+    assert!(saw_disk, "aggregate cursor pressure must trigger a spill");
+    drop(cursors);
+    assert_eq!(workspace.retained.load(Ordering::Relaxed), 0);
+    let mut sorter = Sorter::new(4096, true, workspace.clone());
+    sorter.push(row(0), &context).unwrap();
+    assert!(matches!(
+        sorter.finish(&context).unwrap(),
+        Cursor::Memory(_)
+    ));
+    workspace.finish().unwrap();
+    assert!(!workspace.path.exists());
+}
+
+#[test]
 fn forced_binary_merge_preserves_stable_keys_discovery_and_snapshot_metadata() {
     let context = Context::current().unwrap();
     for discovery in [false, true] {

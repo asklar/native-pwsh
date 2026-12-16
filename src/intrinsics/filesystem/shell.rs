@@ -118,8 +118,8 @@ impl Traversal {
                 return Ok(());
             }
         };
-        // Two sorters, at most two merge heads, encoding buffers and the
-        // emitter share the fixed live-memory allowance. Ancestors are on disk.
+        // Retained cursors share half the allowance. Leave room for both
+        // active sorters, merge heads, encoding buffers and the emitter.
         let limit = context.limits.max_output_bytes / 16;
         let mut output = Sorter::new(limit, false, self.workspace.clone());
         let mut children = Sorter::new(limit, !self.args.flag("name"), self.workspace.clone());
@@ -243,11 +243,19 @@ impl Traversal {
                     .depth
                     .checked_add(1)
                     .ok_or_else(|| EngineError::new("filesystem traversal depth overflow"))?;
-                frame.children.spill_remaining(
-                    context,
-                    context.limits.max_output_bytes / 16,
-                    &self.workspace,
-                )?;
+                frame.children.suspend();
+                let limit = context.limits.max_output_bytes / 16;
+                let required = limit * 4;
+                if self.workspace.available() < required {
+                    for ancestor in &mut self.frames {
+                        ancestor
+                            .children
+                            .spill_remaining(context, limit, &self.workspace)?;
+                        if self.workspace.available() >= required {
+                            break;
+                        }
+                    }
+                }
                 self.load(&row.path, depth, context)?;
                 continue;
             }
@@ -259,6 +267,124 @@ impl Traversal {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "native-pwsh-memory-traversal-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn context(&self, tree: &Path) -> Context {
+            let mut context = Context::from_snapshot(tree.into(), std::env::vars_os().collect());
+            context.shell_filesystem_streaming = true;
+            context
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn recurse() -> BoundArgs {
+        BoundArgs {
+            named: BTreeMap::from([("recurse".into(), Value::Bool(true))]),
+            ..BoundArgs::default()
+        }
+    }
+
+    #[test]
+    fn ordinary_recursive_tree_stays_in_memory_and_releases_cursors_on_drop() {
+        let fixture = Fixture::new();
+        let tree = fixture.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        for directory in 0..16 {
+            let path = tree.join(format!("d{directory:02}"));
+            fs::create_dir(&path).unwrap();
+            for file in 0..32 {
+                fs::write(path.join(format!("f{file:02}.txt")), b"x").unwrap();
+            }
+        }
+        let blocked_temp = fixture.0.join("not-a-directory");
+        fs::write(&blocked_temp, b"owned").unwrap();
+        let mut context = fixture.context(&tree);
+        context.set_env("TMP", Some(blocked_temp.into_os_string()));
+        for stop_early in [false, true] {
+            let mut traversal = Traversal::new(
+                recurse(),
+                tree.clone(),
+                &context,
+                ListingBudget::new(&context),
+            )
+            .unwrap();
+            let workspace = traversal.workspace.clone();
+            let mut count = 0;
+            while traversal.next(&context).unwrap().is_some() {
+                count += 1;
+                assert!(
+                    !workspace.path.exists(),
+                    "small trees must not create scratch"
+                );
+                if stop_early && count == 18 {
+                    break;
+                }
+            }
+            assert_eq!(count, if stop_early { 18 } else { 16 + 512 });
+            drop(traversal);
+            assert_eq!(workspace.available(), context.limits.max_output_bytes / 2);
+            assert!(!workspace.path.exists());
+        }
+    }
+
+    #[test]
+    fn aggregate_ancestor_pressure_spills_without_exceeding_shared_cursor_budget() {
+        let fixture = Fixture::new();
+        let tree = fixture.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let temporary = fixture.0.join("scratch");
+        fs::create_dir(&temporary).unwrap();
+        let mut parent = tree.clone();
+        for _ in 0..32 {
+            for name in ["0", "1", "2"] {
+                fs::create_dir(parent.join(name)).unwrap();
+            }
+            parent = parent.join("0");
+        }
+        let mut context = fixture.context(&tree);
+        context.limits.max_output_bytes = 256 * 1024;
+        context.set_env("TMP", Some(temporary.clone().into_os_string()));
+        let mut traversal =
+            Traversal::new(recurse(), tree, &context, ListingBudget::new(&context)).unwrap();
+        let mut saw_spill = false;
+        let mut count = 0;
+        while traversal.next(&context).unwrap().is_some() {
+            saw_spill |= traversal.workspace.path.exists();
+            assert!(traversal.workspace.available() <= context.limits.max_output_bytes / 2);
+            count += 1;
+        }
+        assert_eq!(count, 96);
+        assert!(
+            saw_spill,
+            "small directories must spill under aggregate ancestor pressure"
+        );
+        assert_eq!(
+            traversal.workspace.available(),
+            context.limits.max_output_bytes / 2
+        );
+        assert!(!traversal.workspace.path.exists());
+        assert_eq!(fs::read_dir(temporary).unwrap().count(), 0);
+    }
 
     #[test]
     fn listing_temp_directory_excludes_only_its_own_scratch_workspace() {

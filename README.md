@@ -753,7 +753,12 @@ Wide shell listings use bounded in-memory sort chunks and disk-backed stable
 merges rather than retaining a complete directory. Output keeps directory-first
 ICU ordering; object recursion keeps discovery order and `-Name` recursion keeps
 collated order. Snapshot attributes, sizes and timestamps survive spilling.
-Ancestors keep disk cursors instead of in-memory child lists or open readers.
+Normal directory and ancestor cursors stay in memory under one shared finite
+live-memory allowance. Consuming a row releases its reservation; exhausting a
+cursor immediately frees its backing allocation, and stopping releases all
+remaining cursors. Ancestor lists spill only under aggregate memory pressure,
+not on every descent. Wide-directory sort chunks can also spill when full.
+Suspended disk cursors do not retain open readers.
 Shell traversal uses an iterative stack without the parser's depth-64 ceiling;
 explicit `-Depth` still applies. Traversal frames grow with path depth, subject
 to platform path/OS resources, not the parser or embedding depth budget.

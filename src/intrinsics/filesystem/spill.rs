@@ -3,7 +3,7 @@
 
 use super::*;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -215,9 +215,30 @@ fn disk(error: EngineError) -> EngineError {
 pub(super) struct Workspace {
     pub path: PathBuf,
     created: std::sync::atomic::AtomicBool,
+    retained: AtomicUsize,
+    memory_limit: usize,
 }
 
 impl Workspace {
+    pub fn available(&self) -> usize {
+        self.memory_limit - self.retained.load(Ordering::Relaxed)
+    }
+
+    fn retain(&self, bytes: usize) -> bool {
+        self.retained
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |retained| {
+                retained
+                    .checked_add(bytes)
+                    .filter(|retained| *retained <= self.memory_limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        let previous = self.retained.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(bytes <= previous);
+    }
+
     pub fn owns(&self, path: &Path) -> Result<bool, EngineError> {
         if !self.created.load(Ordering::Relaxed) {
             return Ok(false);
@@ -260,6 +281,8 @@ impl Workspace {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             )),
             created: std::sync::atomic::AtomicBool::new(false),
+            retained: AtomicUsize::new(0),
+            memory_limit: context.limits.max_output_bytes / 2,
         }))
     }
 
@@ -390,8 +413,31 @@ impl Drop for Run {
     }
 }
 
+pub(super) struct MemoryCursor {
+    rows: std::vec::IntoIter<Row>,
+    retained: usize,
+    workspace: Arc<Workspace>,
+}
+
+impl MemoryCursor {
+    fn next(&mut self) -> Option<Row> {
+        let row = self.rows.next()?;
+        let bytes = row.bytes();
+        self.retained -= bytes;
+        self.workspace.release(bytes);
+        Some(row)
+    }
+}
+
+impl Drop for MemoryCursor {
+    fn drop(&mut self) {
+        self.workspace.release(self.retained);
+    }
+}
+
 pub(super) enum Cursor {
-    Memory(std::vec::IntoIter<Row>),
+    Empty,
+    Memory(MemoryCursor),
     Disk(Run),
 }
 
@@ -399,15 +445,24 @@ impl Cursor {
     pub fn next(&mut self, context: &Context) -> Result<Option<Row>, EngineError> {
         context.check_cancelled()?;
         let next = match self {
+            Self::Empty => Ok(None),
             Self::Memory(rows) => Ok(rows.next()),
             Self::Disk(run) => run.next(context),
         }?;
         if next.is_none() {
-            if let Self::Disk(run) = std::mem::replace(self, Self::Memory(Vec::new().into_iter())) {
+            if let Self::Disk(run) = std::mem::replace(self, Self::Empty) {
                 run.remove()?;
             }
+        } else if matches!(self, Self::Memory(rows) if rows.rows.len() == 0) {
+            *self = Self::Empty;
         }
         Ok(next)
+    }
+
+    pub fn suspend(&mut self) {
+        if let Self::Disk(run) = self {
+            run.reader = None;
+        }
     }
 
     pub fn spill_remaining(
@@ -417,22 +472,16 @@ impl Cursor {
         workspace: &Arc<Workspace>,
     ) -> Result<(), EngineError> {
         if let Self::Memory(rows) = self {
-            if rows.len() == 0 {
-                *self = Self::Memory(Vec::new().into_iter());
-                return Ok(());
-            }
             let (run, file) = Run::create(context, limit, workspace)?;
             let mut file = BufWriter::with_capacity(4096, file);
-            for row in rows {
+            while let Some(row) = rows.next() {
                 context.check_cancelled()?;
                 row.write(&mut file).map_err(disk)?;
             }
             file.flush().map_err(|error| disk(error.into()))?;
             *self = Self::Disk(run);
         }
-        if let Self::Disk(run) = self {
-            run.reader = None;
-        }
+        self.suspend();
         Ok(())
     }
 }
@@ -555,9 +604,24 @@ impl Sorter {
     pub fn finish(mut self, context: &Context) -> Result<Cursor, EngineError> {
         context.check_cancelled()?;
         if self.runs.is_empty() {
+            if self.rows.is_empty() {
+                return Ok(Cursor::Empty);
+            }
             self.rows
                 .sort_unstable_by(|a, b| a.compare(b, self.discovery));
-            return Ok(Cursor::Memory(self.rows.into_iter()));
+            let retained = self
+                .rows
+                .capacity()
+                .checked_mul(std::mem::size_of::<Row>())
+                .and_then(|allocation| allocation.checked_add(self.bytes))
+                .ok_or_else(|| EngineError::new("filesystem cursor memory size overflow"))?;
+            if self.workspace.retain(retained) {
+                return Ok(Cursor::Memory(MemoryCursor {
+                    rows: self.rows.into_iter(),
+                    retained,
+                    workspace: self.workspace,
+                }));
+            }
         }
         self.flush(context)?;
         let mut result = None;
