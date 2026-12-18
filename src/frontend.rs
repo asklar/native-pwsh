@@ -699,6 +699,7 @@ fn is_membership(operator: BinaryOp) -> bool {
     )
 }
 
+#[cfg(test)]
 pub fn parse(source: &str) -> Result<Script, Unsupported> {
     crate::language::lower(parse_unbound(source)?)
 }
@@ -1192,11 +1193,34 @@ impl Parser {
             if self.kind() == &TokenKind::Brace {
                 return Ok(Stage::Block(self.block()?));
             }
-            let name = match self.next() {
+            let token = self.next();
+            let name = match token {
                 TokenKind::Word(name) | TokenKind::Value(Expr::Literal(Value::String(name))) => {
                     name
                 }
-                _ => return Err(self.error("call target must be a literal executable or block")),
+                TokenKind::Value(target) => {
+                    let Stage::Command(command) = self.command(":invoke".into())? else {
+                        unreachable!()
+                    };
+                    return Ok(Stage::Invoke {
+                        target,
+                        arguments: command.arguments,
+                    });
+                }
+                TokenKind::Variable(variable) => {
+                    let Stage::Command(command) = self.command(":invoke".into())? else {
+                        unreachable!()
+                    };
+                    return Ok(Stage::Invoke {
+                        target: Expr::Variable(variable),
+                        arguments: command.arguments,
+                    });
+                }
+                _ => {
+                    return Err(self.error(
+                        "call target must be a proven script path, literal executable or block",
+                    ))
+                }
             };
             return self.command(name);
         }
@@ -2827,6 +2851,17 @@ impl Validator<'_> {
             return Ok(Shape::Scalar);
         };
         let name = name.to_ascii_lowercase();
+        if matches!(name.as_str(), "psscriptroot" | "pscommandpath")
+            && self.locals.contains_key(&name)
+        {
+            return if assigning {
+                Err(Unsupported::new(
+                    "script path automatic variables are read-only in the native subset",
+                ))
+            } else {
+                Ok(Shape::Text)
+            };
+        }
         if let Some(result) = crate::native_api::automatic_type(&name) {
             return if assigning {
                 Err(Unsupported::new("native identity variables are read-only"))
@@ -3496,13 +3531,16 @@ impl Validator<'_> {
         let mut exact_input = true;
         for (index, stage) in pipeline.stages.iter().enumerate() {
             shape = match stage {
+                Stage::Invoke { .. } => {
+                    return Err(Unsupported::new("unlowered command invocation"))
+                }
                 Stage::Expression(expr) => {
                     if index != 0 {
                         return Err(Unsupported::new("expression after pipeline operator"));
                     }
                     self.expr(expr)?
                 }
-                Stage::Block(script) => {
+                Stage::Block(script) | Stage::ScriptFile { body: script, .. } => {
                     if index != 0 {
                         return Err(Unsupported::new(
                             "literal blocks cannot consume pipeline input",
@@ -3512,6 +3550,26 @@ impl Validator<'_> {
                     let integers = self.integer_locals.clone();
                     let arrays = self.array_locals.clone();
                     let constants = clone_constants(&self.constants, &mut self.proof_copy_bytes)?;
+                    if let Stage::ScriptFile { path, .. } = stage {
+                        if self.filesystem_changed || self.lookup_changed {
+                            return Err(Unsupported::new(
+                                "script invocation after filesystem or lookup changes requires fallback",
+                            ));
+                        }
+                        for (name, value) in [
+                            ("pscommandpath", path.to_str()),
+                            (
+                                "psscriptroot",
+                                path.parent().and_then(std::path::Path::to_str),
+                            ),
+                        ] {
+                            let value =
+                                value.ok_or_else(|| Unsupported::new("non-Unicode script path"))?;
+                            self.locals.insert(name.into(), Shape::Text);
+                            self.constants
+                                .insert(name.into(), Value::String(value.into()));
+                        }
+                    }
                     let expression_depth = self.expression_depth;
                     self.expression_depth = 0;
                     let api_region = self.api_region;
@@ -3580,7 +3638,9 @@ impl Validator<'_> {
             };
             proven_input = match stage {
                 Stage::Expression(expr) => constant_expr(expr, &self.constants),
-                Stage::Block(script) if native_spans.iter().any(|span| span.start == index + 1) => {
+                Stage::Block(script) | Stage::ScriptFile { body: script, .. }
+                    if native_spans.iter().any(|span| span.start == index + 1) =>
+                {
                     constant_script(script, &self.constants)
                 }
                 Stage::Command(command)
@@ -5684,8 +5744,13 @@ fn loop_writes(
     ) -> Result<(), Unsupported> {
         for stage in &value.stages {
             match stage {
+                Stage::Invoke { .. } => {
+                    return Err(Unsupported::new("unlowered command invocation"))
+                }
                 Stage::Expression(value) => expr(value, writes, child)?,
-                Stage::Block(script) => loop_writes(script, writes, true)?,
+                Stage::Block(script) | Stage::ScriptFile { body: script, .. } => {
+                    loop_writes(script, writes, true)?
+                }
                 Stage::Command(command) => {
                     for argument in &command.arguments {
                         if let Argument::Positional(value) | Argument::Named(_, Some(value)) =
@@ -5763,8 +5828,11 @@ fn script_mutates_bindings(script: &Script) -> bool {
     }
     fn pipeline(pipeline: &Pipeline) -> bool {
         pipeline.stages.iter().any(|stage| match stage {
+            Stage::Invoke { .. } => true,
             Stage::Expression(value) => expr(value),
-            Stage::Block(script) => loop_writes(script, &mut BTreeSet::new(), true).is_err(),
+            Stage::Block(script) | Stage::ScriptFile { body: script, .. } => {
+                loop_writes(script, &mut BTreeSet::new(), true).is_err()
+            }
             Stage::Command(command) => command.arguments.iter().any(|arg| match arg {
                 Argument::Positional(value) | Argument::Named(_, Some(value)) => expr(value),
                 _ => false,
@@ -5879,8 +5947,9 @@ fn expr_has_effect(value: &Expr, warning: bool) -> bool {
     }
     fn pipeline(value: &Pipeline, warning: bool) -> bool {
         value.stages.iter().any(|stage| match stage {
+            Stage::Invoke { .. } => true,
             Stage::Expression(value) => expr_has_effect(value, warning),
-            Stage::Block(value) => script(value, warning),
+            Stage::Block(value) | Stage::ScriptFile { body: value, .. } => script(value, warning),
             Stage::Command(command) => (warning && crate::intrinsics::canonical(&command.name) == "convertto-json") || command.arguments.iter().any(|argument| match argument {
                 Argument::Positional(value) | Argument::Named(_, Some(value)) => expr_has_effect(value, warning),
                 _ => false,
@@ -6611,7 +6680,7 @@ fn stage_is_effect_free(stage: &Stage, constants: &BTreeMap<String, Value>) -> b
                 Argument::Named(_, None) => true,
             })
         }
-        Stage::Block(_) => false,
+        Stage::Block(_) | Stage::ScriptFile { .. } | Stage::Invoke { .. } => false,
     }
 }
 

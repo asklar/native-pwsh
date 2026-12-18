@@ -476,6 +476,53 @@ Library hosts can keep a `Session::new(context)` and call
 state; sessions do not share process-global variables. The standalone
 `plan`/`execute` functions retain fresh one-shot variable/status semantics.
 
+### Script files
+
+Version 0.1.4 adds native `.ps1` invocation from a command or the persistent
+session, including supported scripts used as pipeline producers:
+
+```powershell
+.\build-info.ps1
+& '.\scripts\report.ps1' -Name 'example' | Select-Object -First 1
+'before'; & '.\scripts\report.ps1' | more.com; 'after'
+native-pwsh -NoProfile -NonInteractive -File .\scripts\report.ps1 -Name example
+```
+
+The complete invocation and every referenced script are loaded, parsed and
+qualified before any command executes. Execution uses those validated contents,
+not a second read of the files. A nested unsupported operation rejects the
+entire invocation; auto mode delegates the original arguments to PowerShell
+once, and native-only/REPL mode reports the unsupported reason. Runtime failures
+never trigger fallback or replay.
+
+Supported files use UTF-8 (optional BOM) or BOM-marked UTF-16, the existing
+bounded language subset, simple untyped `param()` declarations with exact named
+or positional arguments/defaults, and static prefix function definitions.
+Calls have child-local scope, inherit readable caller variables, and do not
+export their functions. `$PSScriptRoot` and `$PSCommandPath` identify the current
+script; nested calls such as `& "$PSScriptRoot\child.ps1"` qualify. Explicit
+relative paths use the invocation's current directory, not the script directory.
+Bare `.ps1` command names search PATH; `-File name.ps1` resolves relative to cwd.
+Script `return` ends that script, and `exit` sets `$LASTEXITCODE` without ending
+the caller; entry-point `-File` preserves its process exit code. Supported
+output can flow into cmdlets/native programs, but script bodies themselves
+retain the existing bounded capture boundary rather than a new streaming host.
+
+Dot-sourcing, piped input into a script, `$args`/`$input`, advanced parameters,
+arbitrary dynamic call targets, recursion, network/reparse-point paths and
+script invocation after filesystem/environment/lookup mutations remain upfront
+fallback boundaries. Loaded files share the source-byte budget, with at most
+64 distinct files and the existing finite expansion/depth limits.
+
+On Windows, native file execution inspects the policy configuration of the
+reference `pwsh` resolved from PATH (or `--fallback-pwsh`, also configurable
+through `Context::script_policy_host`) without starting it. Only known
+Bypass/Unrestricted/RemoteSigned local-file profiles qualify. Group policy,
+`PowerShellPolicies` configuration, Restricted/AllSigned, zone metadata, signatures and
+`#requires` delegate to PowerShell rather than bypassing authorization. An
+unreadable/unknown policy configuration also fails closed. Native eligibility
+does not grant sandbox or process-policy approval.
+
 ### Host messages and native commands
 
 `Write-Host` supports qualified scalar/flat-array objects, `-Separator` and

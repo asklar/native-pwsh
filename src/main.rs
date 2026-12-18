@@ -33,6 +33,7 @@ struct Options {
     native_only: bool,
     explain: bool,
     source: Option<String>,
+    file: Option<(String, Vec<OsString>)>,
     fallback: Option<PathBuf>,
     pwsh_arguments: Vec<OsString>,
     invocation_reason: Option<String>,
@@ -129,6 +130,22 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
                 pwsh_arguments.extend(tail);
                 break;
             }
+            Some(key) if matches_switch(key, "file", 1) => {
+                pwsh_arguments.push(argument);
+                let tail: Vec<OsString> = arguments.collect();
+                if let Some(path) = tail
+                    .first()
+                    .and_then(|path| path.to_str())
+                    .filter(|path| *path != "-")
+                {
+                    options.file = Some((path.into(), tail[1..].to_vec()));
+                } else {
+                    options.invocation_reason =
+                        Some("missing or non-Unicode script file requires real pwsh".into());
+                }
+                pwsh_arguments.extend(tail);
+                break;
+            }
             _ => {
                 options.invocation_reason =
                     Some("invocation option or mode requires real pwsh".into());
@@ -138,11 +155,13 @@ fn options(arguments: impl Iterator<Item = OsString>) -> Result<Options, String>
             }
         }
     }
-    options.repl_candidate =
-        options.invocation_reason.is_none() && options.source.is_none() && !noninteractive;
+    options.repl_candidate = options.invocation_reason.is_none()
+        && options.source.is_none()
+        && options.file.is_none()
+        && !noninteractive;
     if options.invocation_reason.is_none() {
-        options.invocation_reason = if options.source.is_none() {
-            Some("file or interactive invocation requires real pwsh".into())
+        options.invocation_reason = if options.source.is_none() && options.file.is_none() {
+            Some("missing source or unsupported interactive invocation requires real pwsh".into())
         } else if !no_profile {
             Some("native execution requires -NoProfile; profiles require real pwsh".into())
         } else {
@@ -202,6 +221,7 @@ fn run(options: Options) -> Result<i32, EngineError> {
     }
     let initialization = process::PhaseTimer::start("context");
     let mut context = Context::current()?;
+    context.script_policy_host = options.fallback.clone();
     context.shell_filesystem_streaming = true;
     drop(initialization);
     let cancellation = process::PhaseTimer::start("console.install");
@@ -209,10 +229,13 @@ fn run(options: Options) -> Result<i32, EngineError> {
     let _console = native_pwsh::process::ConsoleCancellation::install(&context)?;
     drop(cancellation);
     let planning = process::PhaseTimer::start("plan");
-    let planned = match (&options.invocation_reason, &options.source) {
-        (Some(reason), _) => Err(Unsupported::new(reason.clone())),
-        (None, Some(source)) => plan(source, &context),
-        (None, None) => unreachable!("command-line parser supplies source or a routing reason"),
+    let planned = match (&options.invocation_reason, &options.source, &options.file) {
+        (Some(reason), _, _) => Err(Unsupported::new(reason.clone())),
+        (None, Some(source), _) => plan(source, &context),
+        (None, None, Some((path, arguments))) => plan_file(path, arguments, &context),
+        (None, None, None) => {
+            unreachable!("command-line parser supplies source or a routing reason")
+        }
     };
     drop(planning);
     if options.explain {
@@ -265,7 +288,7 @@ fn main() {
             }
         },
         Err(error) => {
-            eprintln!("{error}\nUsage: native-pwsh -Version|--version\n       native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command|-c <source ...>");
+            eprintln!("{error}\nUsage: native-pwsh -Version|--version\n       native-pwsh [-mode auto|native-only] [-explain] [--fallback-pwsh <absolute path>] -NoProfile [-NoLogo] [-NonInteractive] -Command|-c <source ...>\n       native-pwsh [native options] -NoProfile [-NonInteractive] -File <script.ps1> [arguments ...]");
             64
         }
     };
@@ -399,7 +422,7 @@ mod tests {
             vec!["-c", "7"],
             vec!["--command", "7"],
             vec!["-noni", "-c", "'ready'"],
-            vec!["-nop", "-noni", "-File", "script.ps1", "-mode", "value"],
+            vec!["-noni", "-File", "script.ps1", "-mode", "value"],
             vec!["-nop", "-OutputFormat", "XML", "-c", "'ready'"],
             vec!["-nop", "-c", "-"],
             vec!["-nop", "-c"],
@@ -424,6 +447,32 @@ mod tests {
             parse(&["-NOP", "-NoProfile", "-NONI", "-noni", "-NOLOGO", "-c", "7"]).unwrap();
         assert!(parsed.invocation_reason.is_none());
         assert_eq!(parsed.source.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn file_mode_preserves_argument_boundaries_and_stops_option_parsing() {
+        let arguments = [
+            "-nop",
+            "-noni",
+            "-File",
+            "script.ps1",
+            "-mode",
+            "value with spaces",
+            "-explain",
+        ];
+        let parsed = parse(&arguments).unwrap();
+        assert!(parsed.invocation_reason.is_none());
+        assert!(!parsed.explain);
+        assert_eq!(
+            parsed.file,
+            Some((
+                "script.ps1".into(),
+                ["-mode", "value with spaces", "-explain"]
+                    .map(OsString::from)
+                    .to_vec()
+            ))
+        );
+        assert_eq!(parsed.pwsh_arguments, arguments.map(OsString::from));
     }
 
     #[test]

@@ -139,10 +139,10 @@ impl Session {
                 "retained function and source limit exceeded",
             ));
         }
-        combined = language::lower(combined)?;
         let mut snapshot = self.context.clone();
         snapshot.cwd = crate::intrinsics::filesystem::initial_location(&snapshot)
             .map_err(|error| Unsupported::new(format!("initial location: {error}")))?;
+        combined = language::lower_files(combined, &snapshot)?;
         frontend::validate_stateful(&combined, &snapshot, &self.state.locals)?;
         Ok((combined, functions, snapshot.cwd))
     }

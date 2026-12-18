@@ -1492,6 +1492,9 @@ impl Evaluator<'_> {
         for (index, stage) in pipeline.stages.iter().enumerate() {
             self.step()?;
             let mut command_output = match stage {
+                Stage::Invoke { .. } => {
+                    return Err(EngineError::new("unlowered command invocation"))
+                }
                 Stage::Expression(expression) if index == 0 => CommandOutput {
                     values: enumerate(self.expression(expression)?),
                     ..CommandOutput::default()
@@ -1501,7 +1504,7 @@ impl Evaluator<'_> {
                         "expression must be the first pipeline stage",
                     ))
                 }
-                Stage::Block(script) => {
+                Stage::Block(script) | Stage::ScriptFile { body: script, .. } => {
                     if index != 0 {
                         return Err(EngineError::new(
                             "literal block cannot consume pipeline input",
@@ -1514,6 +1517,24 @@ impl Evaluator<'_> {
                     }
                     self.reserve(saved_size.0, saved_size.1)?;
                     let saved = self.locals.clone();
+                    if let Stage::ScriptFile { path, .. } = stage {
+                        for (name, value) in [
+                            ("pscommandpath", path.to_str()),
+                            (
+                                "psscriptroot",
+                                path.parent().and_then(std::path::Path::to_str),
+                            ),
+                        ] {
+                            self.locals.insert(
+                                name.into(),
+                                Value::String(
+                                    value
+                                        .ok_or_else(|| EngineError::new("non-Unicode script path"))?
+                                        .into(),
+                                ),
+                            );
+                        }
+                    }
                     self.block_depth = self
                         .block_depth
                         .checked_add(1)
@@ -1521,7 +1542,17 @@ impl Evaluator<'_> {
                     let child = self.script(script, true);
                     self.block_depth -= 1;
                     self.locals = saved;
-                    let child = child?;
+                    let mut child = child?;
+                    if let Stage::ScriptFile { entry, .. } = stage {
+                        if let Flow::Exit(code) = child.flow {
+                            self.last_exit = Some(code);
+                            self.success = code == 0;
+                            pipeline_success &= self.success;
+                            if !entry {
+                                child.flow = Flow::Next;
+                            }
+                        }
+                    }
                     if matches!(child.flow, Flow::Exit(_) | Flow::Stop(_)) {
                         run.flow = child.flow;
                     }
@@ -1682,6 +1713,8 @@ impl Evaluator<'_> {
                 let command = match stage {
                     Stage::Command(command) => crate::intrinsics::display_name(&command.name),
                     Stage::Block(_) => "ScriptBlock".into(),
+                    Stage::ScriptFile { path, .. } => path.display().to_string(),
+                    Stage::Invoke { .. } => "Invocation".into(),
                     Stage::Expression(_) => "Expression".into(),
                 };
                 for message in std::mem::take(&mut command_output.errors) {
@@ -1712,7 +1745,7 @@ impl Evaluator<'_> {
                 command_output.error_records.truncate(index);
             }
             let error_status_boundary = match stage {
-                Stage::Block(_) => true,
+                Stage::Block(_) | Stage::ScriptFile { .. } => true,
                 Stage::Command(command) => matches!(
                     crate::intrinsics::canonical(&command.name).as_str(),
                     "where-object" | "foreach-object"
@@ -4242,6 +4275,23 @@ fn pipeline_size(pipeline: &Pipeline, depth: usize) -> Result<(usize, usize), En
                 add_size(&mut total, expression_size(expression, depth - 1)?)?
             }
             Stage::Block(script) => add_size(&mut total, script_size(script, depth - 1)?)?,
+            Stage::ScriptFile { path, body, .. } => {
+                add_size(&mut total, (0, path.as_os_str().len().saturating_mul(2)))?;
+                add_size(&mut total, script_size(body, depth - 1)?)?;
+            }
+            Stage::Invoke { target, arguments } => {
+                add_size(&mut total, expression_size(target, depth - 1)?)?;
+                for argument in arguments {
+                    add_size(&mut total, (1, std::mem::size_of::<Argument>()))?;
+                    if let Argument::Named(name, _) = argument {
+                        add_size(&mut total, (0, name.len()))?;
+                    }
+                    if let Argument::Positional(value) | Argument::Named(_, Some(value)) = argument
+                    {
+                        add_size(&mut total, expression_size(value, depth - 1)?)?;
+                    }
+                }
+            }
             Stage::Command(command) => {
                 add_size(&mut total, (0, command.name.len()))?;
                 for argument in &command.arguments {

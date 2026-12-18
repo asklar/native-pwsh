@@ -10,6 +10,7 @@ pub mod model;
 mod native_api;
 pub(crate) mod operators;
 pub mod process;
+mod script_files;
 mod session;
 pub(crate) mod sinks;
 mod startup;
@@ -26,10 +27,84 @@ pub fn plan(source: &str, context: &Context) -> Result<NativePlan, Unsupported> 
     if source.len() > context.limits.max_source_bytes {
         return Err(Unsupported::new("source limit exceeded"));
     }
-    let script = frontend::parse(source)?;
     let mut snapshot = context.clone();
     snapshot.cwd = intrinsics::filesystem::initial_location(context)
         .map_err(|error| Unsupported::new(format!("initial location: {error}")))?;
+    let script = language::lower_files(frontend::parse_unbound(source)?, &snapshot)?;
+    frontend::validate(&script, &snapshot)?;
+    Ok(NativePlan {
+        script,
+        initial_cwd: snapshot.cwd,
+    })
+}
+
+pub fn plan_file(
+    path: &str,
+    arguments: &[std::ffi::OsString],
+    context: &Context,
+) -> Result<NativePlan, Unsupported> {
+    let argument_bytes = arguments
+        .iter()
+        .try_fold(path.len(), |bytes, value| {
+            bytes
+                .checked_add(value.len())
+                .filter(|bytes| *bytes <= context.limits.max_source_bytes)
+        })
+        .ok_or_else(|| Unsupported::new("script invocation argument byte limit exceeded"))?;
+    if argument_bytes > context.limits.max_source_bytes {
+        return Err(Unsupported::new(
+            "script invocation argument byte limit exceeded",
+        ));
+    }
+    let mut args = Vec::new();
+    for argument in arguments {
+        let value = argument
+            .to_str()
+            .ok_or_else(|| Unsupported::new("non-Unicode script argument"))?;
+        if let Some(name) = value.strip_prefix('-') {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(Unsupported::new(
+                    "script file argument form requires fallback",
+                ));
+            }
+            args.push(Argument::Named(name.into(), None));
+        } else {
+            args.push(Argument::Positional(Expr::Literal(Value::String(
+                value.into(),
+            ))));
+        }
+    }
+    let mut snapshot = context.clone();
+    snapshot.cwd = intrinsics::filesystem::initial_location(context)
+        .map_err(|error| Unsupported::new(format!("initial location: {error}")))?;
+    let mut script = language::lower_files(
+        Script {
+            statements: vec![Statement::Pipeline(Pipeline {
+                stages: vec![Stage::Command(Command {
+                    name: if std::path::Path::new(path).is_absolute() || path.contains(['/', '\\'])
+                    {
+                        path.into()
+                    } else {
+                        format!(".{}{path}", std::path::MAIN_SEPARATOR)
+                    },
+                    arguments: args,
+                })],
+                redirections: Vec::new(),
+            })],
+        },
+        &snapshot,
+    )?;
+    match script.statements.as_mut_slice() {
+        [Statement::Pipeline(Pipeline { stages, .. })] => match stages.as_mut_slice() {
+            [Stage::ScriptFile { entry, .. }] => *entry = true,
+            _ => return Err(Unsupported::new("-File requires a .ps1 script")),
+        },
+        _ => return Err(Unsupported::new("-File requires a .ps1 script")),
+    }
     frontend::validate(&script, &snapshot)?;
     Ok(NativePlan {
         script,

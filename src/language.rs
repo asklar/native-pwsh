@@ -9,9 +9,19 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Function {
     parameters: Vec<(String, Option<Expr>)>,
     body: Script,
+    script_path: Option<std::path::PathBuf>,
 }
 
-pub(crate) fn lower(mut script: Script) -> Result<Script, Unsupported> {
+#[cfg(test)]
+pub(crate) fn lower(script: Script) -> Result<Script, Unsupported> {
+    lower_inner(script, None)
+}
+
+pub(crate) fn lower_files(script: Script, context: &Context) -> Result<Script, Unsupported> {
+    lower_inner(script, Some(context))
+}
+
+fn lower_inner(mut script: Script, context: Option<&Context>) -> Result<Script, Unsupported> {
     let (_, source_cost) =
         crate::eval::script_size(&script, 64).map_err(|error| Unsupported::new(error.message))?;
     let mut functions = BTreeMap::new();
@@ -34,7 +44,14 @@ pub(crate) fn lower(mut script: Script) -> Result<Script, Unsupported> {
                 ));
             }
             definitions.push(name.clone());
-            functions.insert(name, Function { parameters, body });
+            functions.insert(
+                name,
+                Function {
+                    parameters,
+                    body,
+                    script_path: None,
+                },
+            );
         } else {
             started = true;
             executable.push(statement);
@@ -48,6 +65,7 @@ pub(crate) fn lower(mut script: Script) -> Result<Script, Unsupported> {
         nodes: 0,
         source_cost,
         expansion_bytes: 0,
+        loader: context.map(|context| crate::script_files::Loader::new(context, source_cost)),
     };
     binder.script(&mut script, 0, 0)?;
     // Unused definitions are still checked, including all their nested branches.
@@ -71,13 +89,14 @@ pub(crate) fn lower(mut script: Script) -> Result<Script, Unsupported> {
     Ok(script)
 }
 
-struct Binder {
+struct Binder<'a> {
     functions: BTreeMap<String, Function>,
     active: BTreeSet<String>,
     called: BTreeSet<String>,
     nodes: usize,
     source_cost: usize,
     expansion_bytes: usize,
+    loader: Option<crate::script_files::Loader<'a>>,
 }
 
 fn assignment(name: String, expression: Expr) -> Statement {
@@ -93,7 +112,7 @@ fn assignment(name: String, expression: Expr) -> Statement {
     }
 }
 
-impl Binder {
+impl Binder<'_> {
     fn tick(&mut self, depth: usize) -> Result<(), Unsupported> {
         self.nodes += 1;
         if depth > 48 || self.nodes > 16_384 {
@@ -199,7 +218,19 @@ impl Binder {
         }
         values.extend(function.body.statements);
         let mut body = Script { statements: values };
+        if let Some(path) = &function.script_path {
+            self.loader
+                .as_mut()
+                .expect("file function has loader")
+                .push_scope(path.clone());
+        }
         self.script(&mut body, depth + 1, 0)?;
+        if function.script_path.is_some() {
+            self.loader
+                .as_mut()
+                .expect("file function has loader")
+                .pop_scope();
+        }
         self.active.remove(name);
         Ok(body)
     }
@@ -277,6 +308,26 @@ impl Binder {
         loops: usize,
     ) -> Result<(), Unsupported> {
         for (index, stage) in pipeline.stages.iter_mut().enumerate() {
+            if let Stage::Invoke { target, arguments } = stage {
+                let name = self
+                    .loader
+                    .as_ref()
+                    .and_then(|loader| loader.target(target))
+                    .filter(|name| {
+                        std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("ps1"))
+                    })
+                    .ok_or_else(|| {
+                        Unsupported::new(
+                        "dynamic script target requires a proven literal or script-relative path",
+                    )
+                    })?;
+                *stage = Stage::Command(Command {
+                    name,
+                    arguments: std::mem::take(arguments),
+                });
+            }
             match stage {
                 Stage::Command(command) => {
                     for argument in &mut command.arguments {
@@ -304,10 +355,114 @@ impl Binder {
                             ));
                         }
                         *stage = Stage::Block(self.call(&name, &command.arguments, depth + 1)?);
+                    } else if std::path::Path::new(&command.name)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("ps1"))
+                    {
+                        if index != 0 {
+                            return Err(Unsupported::new(
+                                "script pipeline input requires advanced binding",
+                            ));
+                        }
+                        if command.arguments.iter().any(|argument| match argument {
+                            Argument::Positional(value) | Argument::Named(_, Some(value)) => {
+                                crate::frontend::function_argument_has_effects(value)
+                            }
+                            _ => false,
+                        }) {
+                            return Err(Unsupported::new(
+                                "script argument mutations require caller-frame binding",
+                            ));
+                        }
+                        let loader = self.loader.as_mut().ok_or_else(|| {
+                            Unsupported::new("script file loading requires invocation context")
+                        })?;
+                        let (path, mut parsed) = loader.load(&command.name)?;
+                        let (_, cost) = crate::eval::script_size(&parsed, 64)
+                            .map_err(|error| Unsupported::new(error.message))?;
+                        self.source_cost = self.source_cost.max(cost);
+                        let Statement::Function {
+                            parameters,
+                            mut body,
+                            ..
+                        } = parsed.statements.remove(0)
+                        else {
+                            unreachable!("script loader returns a parameterized body")
+                        };
+                        let saved = self.functions.clone();
+                        let called = self.called.clone();
+                        let mut local_names = Vec::new();
+                        let mut executable = Vec::new();
+                        let mut started = false;
+                        for statement in body.statements {
+                            if let Statement::Function {
+                                name,
+                                parameters,
+                                body,
+                            } = statement
+                            {
+                                if started
+                                    || local_names.contains(&name)
+                                    || crate::intrinsics::canonical(&name) != name
+                                {
+                                    return Err(Unsupported::new(
+                                        "script functions require unique static prefix definitions",
+                                    ));
+                                }
+                                local_names.push(name.clone());
+                                self.functions.insert(
+                                    name,
+                                    Function {
+                                        parameters,
+                                        body,
+                                        script_path: Some(path.clone()),
+                                    },
+                                );
+                            } else {
+                                started = true;
+                                executable.push(statement);
+                            }
+                        }
+                        body.statements = executable;
+                        let key = format!(":file{}", self.nodes);
+                        self.functions.insert(
+                            key.clone(),
+                            Function {
+                                parameters,
+                                body,
+                                script_path: Some(path.clone()),
+                            },
+                        );
+                        let mut body = self.call(&key, &command.arguments, depth + 1)?;
+                        for name in local_names {
+                            let checked = self.call(&name, &[], depth + 1)?;
+                            body.statements.push(Statement::If {
+                                branches: vec![(
+                                    Expr::Literal(Value::Bool(false)),
+                                    Script {
+                                        statements: vec![Statement::Pipeline(Pipeline {
+                                            stages: vec![Stage::Block(checked)],
+                                            redirections: Vec::new(),
+                                        })],
+                                    },
+                                )],
+                                otherwise: Script::default(),
+                            });
+                        }
+                        self.functions = saved;
+                        self.called = called;
+                        self.loader.as_mut().expect("loader retained").leave(&path);
+                        *stage = Stage::ScriptFile {
+                            path,
+                            body,
+                            entry: false,
+                        };
                     }
                 }
                 Stage::Expression(value) => self.expr(value, depth + 1, loops)?,
                 Stage::Block(value) => self.script(value, depth + 1, 0)?,
+                Stage::ScriptFile { body, .. } => self.script(body, depth + 1, 0)?,
+                Stage::Invoke { .. } => unreachable!("invocations lowered before traversal"),
             }
         }
         for redirect in &mut pipeline.redirections {
@@ -320,6 +475,12 @@ impl Binder {
 
     fn expr(&mut self, expr: &mut Expr, depth: usize, loops: usize) -> Result<(), Unsupported> {
         self.tick(depth)?;
+        if matches!(expr, Expr::Variable(Variable::Local(name)) if matches!(name.as_str(), "psscriptroot" | "pscommandpath"))
+        {
+            if let Some(value) = self.loader.as_ref().and_then(|loader| loader.target(expr)) {
+                *expr = Expr::Literal(Value::String(value));
+            }
+        }
         match expr {
             Expr::Call(target, arguments) => {
                 self.expr(target, depth + 1, loops)?;

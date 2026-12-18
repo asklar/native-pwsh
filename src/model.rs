@@ -423,6 +423,15 @@ pub enum Stage {
     Expression(Expr),
     Command(Command),
     Block(Script),
+    ScriptFile {
+        path: PathBuf,
+        body: Script,
+        entry: bool,
+    },
+    Invoke {
+        target: Expr,
+        arguments: Vec<Argument>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -578,6 +587,8 @@ impl Default for Limits {
 
 #[derive(Clone, Debug)]
 pub struct Context {
+    /// Optional reference PowerShell executable whose script policy is inspected.
+    pub script_policy_host: Option<PathBuf>,
     pub cwd: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
     pub limits: Limits,
@@ -602,6 +613,7 @@ impl Context {
     pub fn from_snapshot(cwd: PathBuf, environment: BTreeMap<OsString, OsString>) -> Self {
         let rendering = crate::formatter::capture_profile(&environment);
         Self {
+            script_policy_host: None,
             cwd,
             environment,
             limits: Limits::default(),
