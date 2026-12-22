@@ -20,7 +20,64 @@ invocations still start real pwsh, so both native benefit and fallback cost
 matter. The goal is faster agent commands without changing their supported
 PowerShell behavior.
 
-### Latest full benchmark: current native-pwsh versus real pwsh
+### 0.1.4 script-file performance
+
+The script-file implementation was measured at `bf6853b` against the published
+0.1.3 x64 executable and direct PowerShell 7.7.1. Times include launching a new
+process, validating/loading scripts, command work, captured output and exit.
+
+| Fixed workload | 0.1.4 median / p95 | 0.1.3 median / p95 | Direct pwsh median / p95 |
+|---|---:|---:|---:|
+| Inline `'ready'` | 28.4 / 36.6 ms | 28.4 / 33.5 ms | 565.7 / 625.9 ms |
+| `-File` with a simple parameter | 54.6 / 91.5 ms | 596.1 / 685.0 ms (fallback) | 574.2 / 620.0 ms |
+| Nested script call inside a larger command/pipeline | 57.4 / 102.8 ms | 668.3 / 803.6 ms (fallback) | 629.5 / 772.2 ms |
+| Script JSON property extraction | 58.0 / 62.1 ms | 1,982.7 / 2,118.2 ms (fallback) | 1,921.8 / 2,076.9 ms |
+| Inline recursive Length filter, 512 files | 141.3 / 153.4 ms | 140.4 / 165.8 ms | 1,946.0 / 2,108.7 ms |
+| Same recursive filter invoked through a script | 175.5 / 192.1 ms | 1,975.3 / 2,119.8 ms (fallback) | 1,966.0 / 3,104.3 ms |
+
+Each cell has **20 retained samples**, after three discarded warmups, in seeded
+interleaved workload/backend order: 360 timed observations total. Every output,
+exit status and required native/fallback route was checked. The filter is
+`gci -recurse | where-object -property Length -lt 3000`, with ordinary object
+formatting over 512 one-KiB files in 16 directories; scripts live outside the
+enumerated tree. 0.1.4 was forced native-only; 0.1.3's script rows deliberately
+measure its real pwsh fallback, not an older native script implementation.
+
+In this run, the two inline controls were close to 0.1.3, while supported scripts
+avoided its fallback cost. The script filter still cost more than its inline
+equivalent (175.5 versus 141.3 ms), including script loading/authorization,
+binding and the current bounded script-output capture. These six synthetic
+workloads do not establish universal performance or workload coverage.
+
+Conditions: Windows x64, optimized ThinLTO builds, Rust 1.100.0, an exclusively
+owned UTF-8 console, null stdin and captured streams, `-NoProfile
+-NonInteractive`, warm executable/filesystem caches and no cache flush.
+Module-analysis-cache reuse was disabled in owned TEMP. The same pinned
+PowerShell executable was used for fallback and script-policy inspection.
+`PSExecutionPolicyPreference=Bypass` applied only to these owned unsigned
+fixtures; default-policy differences are not measured. Other shared-host
+activity and thermals were uncontrolled; input/fixture hashes and the power
+policy were unchanged. p95 is a per-workload percentile, not a confidence
+interval. Raw memory/CPU counters describe the measured shell process only;
+they exclude fallback descendants and must not be used as process-tree totals.
+
+[Report and exact sources/identities](benchmarks/windows-x64-bf6853b-script-files.json),
+[all timed observations](benchmarks/windows-x64-bf6853b-script-files-samples.jsonl),
+[warmups](benchmarks/windows-x64-bf6853b-script-files-warmups.jsonl) and
+[qualification counters](benchmarks/windows-x64-bf6853b-script-files-qualification.jsonl)
+are retained separately from the historical full suite. Reproduce after a
+release build using explicit absolute executable paths and a new output folder:
+
+```powershell
+node tools\benchmark-script-files.cjs --candidate $native --released013 $release013 --pwsh $pwsh --output $output
+```
+
+`$release013` must be the extracted public 0.1.3 executable beside its build
+identity. The runner freezes copies, uses the existing native process-counter
+helper and retains private setup separately; do not publish its whole output
+directory or overwrite previous measurements.
+
+### Latest full-suite benchmark: historical revision `7538d0a`
 
 | Execution route | Cases | Samples per case/backend | native-pwsh | Direct pwsh |
 |---|---:|---:|---:|---:|

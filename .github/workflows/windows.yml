@@ -99,7 +99,7 @@ jobs:
             cargo test --locked --quiet --no-fail-fast
           }
           if ($LASTEXITCODE -ne 0) { throw 'Rust conformance failed' }
-          node --test tools\benchmark-viewer.test.cjs tools\benchmark-summary.test.cjs tools\benchmark-chart.test.cjs tools\export-benchmark.test.cjs tools\package-release.test.cjs tools\captured-reference.test.cjs tools\verify-noninteractive-perf.test.cjs tools\native-launch.test.cjs tools\version-launch.test.cjs tools\prepare-release.test.cjs
+          node --test tools\benchmark-viewer.test.cjs tools\benchmark-summary.test.cjs tools\benchmark-chart.test.cjs tools\export-benchmark.test.cjs tools\package-release.test.cjs tools\captured-reference.test.cjs tools\verify-noninteractive-perf.test.cjs tools\native-launch.test.cjs tools\version-launch.test.cjs tools\script-files-perf.test.cjs tools\prepare-release.test.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Benchmark and packaging tool tests failed' }
       - name: Package unsigned qualified artifact
         shell: pwsh

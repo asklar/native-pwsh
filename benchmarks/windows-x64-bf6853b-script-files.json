@@ -1,0 +1,334 @@
+{
+  "schema": "native-pwsh-script-performance-v1",
+  "revision": "bf6853b185b5b0db7a89e335554b257fdde214a5",
+  "baselineRevision": "b36b0b8e33940a82b1f8dd89b51efd1048fc28ad",
+  "design": {
+    "samples": 20,
+    "warmups": 3,
+    "seed": 1312018
+  },
+  "started": "2026-12-22T14:54:28.082Z",
+  "finished": "2026-12-22T15:00:07.190Z",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "pwshVersion": "7.7.1",
+  "inputs": {
+    "candidate": {
+      "sha256": "e02a2bfb2159b6e1a4630fbd2ad2c8b43f058506f448d4a9eb13c96f92fc3311"
+    },
+    "released013": {
+      "sha256": "6a72bd6a17c99b2b1c6d10f306c7715e88fc2fd1733c6af1eb8c448bcd1c725d"
+    },
+    "pwsh": {
+      "sha256": "1d95a10b09d3d2de2afbd95b2094a7de1c4c7196381b73c4a47cb3338109861d"
+    }
+  },
+  "hashes": {
+    "candidate": "e02a2bfb2159b6e1a4630fbd2ad2c8b43f058506f448d4a9eb13c96f92fc3311",
+    "released013": "6a72bd6a17c99b2b1c6d10f306c7715e88fc2fd1733c6af1eb8c448bcd1c725d",
+    "pwsh": "1d95a10b09d3d2de2afbd95b2094a7de1c4c7196381b73c4a47cb3338109861d",
+    "helper": "ba925149eb3bdda673221ccc935515ebaac6b5285f8650c6cb3b198b22cf52f6",
+    "harness": "390ccc98526fc9aa659fdb2581ba48df859549caf275608c99f8e6889788dd03",
+    "helperSource": "25a9b741ff86c64802a7e1ac3c8727190983763af150054889a0ecc802ec7001",
+    "node": "14319838b3f355e0398c13569a90270bce4fc68f25189f58c59b03dadae0e6d5",
+    "samples": "5e63acfc0162ee544e99c32d73fe73cbf0cb3418ffa82938d6bf99188208600d"
+  },
+  "cases": [
+    {
+      "id": "inline-literal",
+      "source": "'ready'",
+      "script": false
+    },
+    {
+      "id": "file-parameter",
+      "file": "hello.ps1",
+      "args": [
+        "-name",
+        "ready"
+      ],
+      "script": true
+    },
+    {
+      "id": "nested-script-pipeline",
+      "source": "'before'; & '..\\scripts\\parent.ps1' -name 'native' | ForEach-Object { \"[$_]\" }; 'after'",
+      "script": true
+    },
+    {
+      "id": "script-json",
+      "source": "& '..\\scripts\\json.ps1' -text '{\"answer\":42}'",
+      "script": true
+    },
+    {
+      "id": "inline-recursive-filter-512",
+      "source": "gci -recurse | where-object -property Length -lt 3000",
+      "script": false
+    },
+    {
+      "id": "script-recursive-filter-512",
+      "source": "& '..\\scripts\\filter.ps1'",
+      "script": true
+    }
+  ],
+  "scriptFixtures": {
+    "hello.ps1": "param($name='ready')\n$name\n",
+    "child.ps1": "param($name)\n\"hello $name\"\n",
+    "parent.ps1": "param($name)\n& \"$PSScriptRoot\\child.ps1\" -name $name\n",
+    "json.ps1": "param($text)\nConvertFrom-Json -InputObject $text | Select-Object -ExpandProperty answer\n",
+    "filter.ps1": "gci -recurse | where-object -property Length -lt 3000\n"
+  },
+  "qualification": [
+    {
+      "case": "inline-literal",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "inline-literal",
+      "backend": "released013",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "file-parameter",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "file-parameter",
+      "backend": "released013",
+      "route": "fallback",
+      "execution": false
+    },
+    {
+      "case": "nested-script-pipeline",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "nested-script-pipeline",
+      "backend": "released013",
+      "route": "fallback",
+      "execution": false
+    },
+    {
+      "case": "script-json",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "script-json",
+      "backend": "released013",
+      "route": "fallback",
+      "execution": false
+    },
+    {
+      "case": "inline-recursive-filter-512",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "inline-recursive-filter-512",
+      "backend": "released013",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "script-recursive-filter-512",
+      "backend": "candidate",
+      "route": "native",
+      "execution": false
+    },
+    {
+      "case": "script-recursive-filter-512",
+      "backend": "released013",
+      "route": "fallback",
+      "execution": false
+    }
+  ],
+  "host": {
+    "os": "10.0.26736",
+    "arch": "x64",
+    "node": "v26.13.0",
+    "logicalProcessors": 24
+  },
+  "conditions": {
+    "boundary": "Fresh process spawn through captured stdout/stderr and exit completion, measured by existing native perf-child counter wrapper; includes host launch and command work, not pure startup.",
+    "order": "Fixed seeded per-round workload and backend shuffle;20 samples/backend/workload after3 discarded warmups, all observations retained, no favorable reruns.",
+    "cache": "Warm executable/filesystem caches; no flush. Module-analysis-cache reuse disabled in owned TEMP. No user profile execution.",
+    "environment": "Owned UTF8 console, null stdin and captured streams; System32 PATH; explicit pinned fallback/authorization host; process execution policy Bypass for owned unsigned fixtures only. Does not measure default-policy configuration differences.",
+    "fixture": "Scripts are outside cwd tree;512 files in16directories,1024bytes each, all files selected;ordinary formatted output is compared exactly in memory and not published.",
+    "host": "No concurrent local build/test work scheduled during measurement; shared-host scheduling, background activity and thermals uncontrolled.",
+    "interpretation": "Released0.1.3 script cases intentionally measure fallback;candidate is forced native-only. This is6fixed workloads, not a workload coverage claim, full634suite rerun, cold-cache or ARM64 timing."
+  },
+  "inputHashesUnchanged": true,
+  "fixtureHashesUnchanged": true,
+  "powerPolicyUnchanged": true,
+  "results": [
+    {
+      "case": "inline-literal",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 28.39025,
+      "p95Ms": 36.5809,
+      "peakProcessCommitMedianBytes": 761856
+    },
+    {
+      "case": "inline-literal",
+      "backend": "released013",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 28.402549999999998,
+      "p95Ms": 33.4697,
+      "peakProcessCommitMedianBytes": 761856
+    },
+    {
+      "case": "inline-literal",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 565.7498,
+      "p95Ms": 625.9229,
+      "peakProcessCommitMedianBytes": 28012544
+    },
+    {
+      "case": "file-parameter",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 54.64335,
+      "p95Ms": 91.464,
+      "peakProcessCommitMedianBytes": 1552384
+    },
+    {
+      "case": "file-parameter",
+      "backend": "released013",
+      "route": "fallback",
+      "samples": 20,
+      "medianMs": 596.1295,
+      "p95Ms": 684.9673,
+      "peakProcessCommitMedianBytes": 1849344
+    },
+    {
+      "case": "file-parameter",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 574.1895,
+      "p95Ms": 620.0176,
+      "peakProcessCommitMedianBytes": 24244224
+    },
+    {
+      "case": "nested-script-pipeline",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 57.365899999999996,
+      "p95Ms": 102.7784,
+      "peakProcessCommitMedianBytes": 1554432
+    },
+    {
+      "case": "nested-script-pipeline",
+      "backend": "released013",
+      "route": "fallback",
+      "samples": 20,
+      "medianMs": 668.29015,
+      "p95Ms": 803.5834,
+      "peakProcessCommitMedianBytes": 1880064
+    },
+    {
+      "case": "nested-script-pipeline",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 629.4608499999999,
+      "p95Ms": 772.1637,
+      "peakProcessCommitMedianBytes": 29614080
+    },
+    {
+      "case": "script-json",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 58.04175,
+      "p95Ms": 62.0838,
+      "peakProcessCommitMedianBytes": 1552384
+    },
+    {
+      "case": "script-json",
+      "backend": "released013",
+      "route": "fallback",
+      "samples": 20,
+      "medianMs": 1982.73045,
+      "p95Ms": 2118.1557,
+      "peakProcessCommitMedianBytes": 1896448
+    },
+    {
+      "case": "script-json",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 1921.79325,
+      "p95Ms": 2076.943,
+      "peakProcessCommitMedianBytes": 54517760
+    },
+    {
+      "case": "inline-recursive-filter-512",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 141.31369999999998,
+      "p95Ms": 153.3503,
+      "peakProcessCommitMedianBytes": 3405824
+    },
+    {
+      "case": "inline-recursive-filter-512",
+      "backend": "released013",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 140.3862,
+      "p95Ms": 165.8006,
+      "peakProcessCommitMedianBytes": 3481600
+    },
+    {
+      "case": "inline-recursive-filter-512",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 1946.04565,
+      "p95Ms": 2108.7428,
+      "peakProcessCommitMedianBytes": 57290752
+    },
+    {
+      "case": "script-recursive-filter-512",
+      "backend": "candidate",
+      "route": "native",
+      "samples": 20,
+      "medianMs": 175.46055,
+      "p95Ms": 192.1299,
+      "peakProcessCommitMedianBytes": 3805184
+    },
+    {
+      "case": "script-recursive-filter-512",
+      "backend": "released013",
+      "route": "fallback",
+      "samples": 20,
+      "medianMs": 1975.2559,
+      "p95Ms": 2119.8247,
+      "peakProcessCommitMedianBytes": 1931264
+    },
+    {
+      "case": "script-recursive-filter-512",
+      "backend": "pwsh",
+      "route": "reference",
+      "samples": 20,
+      "medianMs": 1966.00875,
+      "p95Ms": 3104.3347,
+      "peakProcessCommitMedianBytes": 57247744
+    }
+  ]
+}
